@@ -1,0 +1,20 @@
+Smart Thermostat 17.11 — Alarm state and disarm safety
+December 9, 2026
+
+Native UI
+- Store live Alarmo state separately from saved panel configuration. Saved state is never authoritative; missing, failed, expired or mismatched state reads resolve to unknown. Reject stale asynchronous responses and responses for a different connection/entity.
+- Poll Alarmo every 5 seconds by default (existing environment override retained) and immediately on return to Thermostat. Polling is read-only. Keep the existing wake and per-tap verification. Ignore potential navigation ghost taps and invalidate pending alarm dialog opens when leaving Thermostat.
+- Show unknown/unavailable/checking in amber instead of green. Green is reserved for a confirmed disarmed state; armed remains red.
+- Require entry of all four PIN digits followed by a separate Disarm button. No automatic PIN submission. Clear PIN on rebuild, invalid entry, confirmation, cancel and close. Ignore keypad input when hidden, closing, busy or on a changed alarm connection. Prevent closing during an active alarm request.
+- Use appropriate longer API timeouts for live verification and alarm actions. Warn when the requested action cannot be confirmed; do not automatically retry it.
+
+Backend
+- Require a valid configured four-digit PIN, recent keypad confirmation and explicit submit for disarm. Older native clients without explicitSubmit cannot disarm; deploy native and backend files together.
+- Verify live alarm state before disarm. If already disarmed, skip the service call; if unknown/unavailable, reject without issuing a command.
+- Do not fabricate a successful alarm state when Home Assistant verification fails. Report the actual state or unknown, with actionVerified. Preserve HA-managed arming/pending transitions.
+- Audit rejected requests, service calls, skipped calls, service errors and verified/unverified results in the existing RAM-backed alarm audit log. Native runtime logs record observed state changes. No PINs logged.
+
+Validation
+- Both changed Python files compile; 13 isolated regression tests pass using synthetic credentials and mocked HA requests. Run: python -m unittest discover -s tests -p test_alarm_safety.py -v
+- Physical touchscreen behavior and live HA/Alarmo integration have not been tested in this environment. Test on a supervised device before relying on it. No evidence was supplied proving the original issue was an actual disarm rather than stale display state.
+- Deploy both server.py and native_app/main.py together and restart both services using the normal update procedure. Existing configuration is unchanged; no data migration is required.

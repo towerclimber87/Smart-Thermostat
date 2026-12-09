@@ -520,7 +520,7 @@ SCREEN_BRIGHTNESS_APPLY_DELAY_MS = int(os.environ.get("SMART_THERMOSTAT_SCREEN_B
 SCREEN_BRIGHTNESS_DISPLAY_OUTPUT = os.environ.get("SMART_THERMOSTAT_DISPLAY_OUTPUT", "DSI-1")
 SCREEN_BRIGHTNESS_BACKLIGHT_PATH = os.environ.get("SMART_THERMOSTAT_SCREEN_BACKLIGHT_PATH", "").strip()
 SCREEN_BRIGHTNESS_COMMAND = os.environ.get("SMART_THERMOSTAT_SCREEN_BRIGHTNESS_COMMAND", "").strip()
-ALARM_STATE_POLL_SECONDS = float(os.environ.get("SMART_THERMOSTAT_ALARM_POLL_SECONDS", "30"))
+ALARM_STATE_POLL_SECONDS = float(os.environ.get("SMART_THERMOSTAT_ALARM_POLL_SECONDS", "5"))
 
 # Local backend polling is adaptive. Fast refresh is reserved for an active
 # assistant, a sleeping panel waiting for motion, an armed Sync window, or a Pi
@@ -2833,6 +2833,9 @@ class AppState:
         # Home Assistant. Saved panel config is display cache only and must never
         # be treated as authoritative when opening alarm controls.
         self.alarm_state_refreshed_at = 0.0
+        self._alarm_live = {}
+        self._alarm_live_key = None
+        self._alarm_last_request = 0.0
 
     def pause_status_refresh(self, seconds: float = 2.5):
         self.status_refresh_epoch += 1
@@ -2903,39 +2906,59 @@ class AppState:
         if isinstance(thermo, dict):
             thermo["schedules"] = copy.deepcopy(schedules)
 
-    def fetch_alarm_state(self):
-        """Fetch the current Alarmo/HA alarm state without touching widgets."""
+    def alarm_connection_key(self):
         ha = self.ha()
         entity = ha.get("alarmEntity") or {}
-        if not isinstance(entity, dict):
-            return None
-        eid = str(entity.get("entityId") or entity.get("entity_id") or "").strip()
-        if not eid:
-            return None
-        data = self.api.post("/api/ha/alarm/states", self.ha_payload({"entityIds": [eid]}))
-        alarms = data.get("alarms") or []
-        if not alarms:
-            return None
-        return alarms[0]
+        eid = str(entity.get("entityId") or entity.get("entity_id") or "").strip() if isinstance(entity, dict) else ""
+        return (str(ha.get("url") or ""), str(ha.get("token") or ""), eid)
 
-    def apply_alarm_state(self, fresh: dict | None):
-        """Store a freshly fetched alarm state back into panel config."""
-        if not isinstance(fresh, dict) or not fresh:
+    def alarm_request(self):
+        return (time.monotonic(), self.alarm_connection_key())
+
+    def live_alarm_entity(self):
+        key = self.alarm_connection_key()
+        entity = self.ha().get("alarmEntity") or {}
+        name = (entity.get("name") or key[2]) if isinstance(entity, dict) else key[2]
+        result = {"entityId": key[2], "name": name, "state": "unknown"}
+        if self._alarm_live_key == key and time.monotonic() - self.alarm_state_refreshed_at <= max(15.0, ALARM_STATE_POLL_SECONDS * 2.5):
+            result.update(self._alarm_live)
+        return result
+
+    def fetch_alarm_state(self, request=None):
+        """Read HA only; the GUI thread owns the live cache."""
+        request = request or self.alarm_request()
+        _, (url, token, eid) = request
+        fresh = {"entityId": eid, "state": "unknown"}
+        if eid:
+            try:
+                data = self.api.post("/api/ha/alarm/states", {"url": url, "token": token, "entityIds": [eid]}, timeout=8.0)
+                for alarm in data.get("alarms") or []:
+                    if isinstance(alarm, dict) and alarm.get("entityId") == eid:
+                        fresh = dict(alarm)
+                        break
+            except Exception:
+                trace_runtime(f"alarm state read failed entity={eid}")
+        return {"request": request, "alarm": fresh}
+
+    def apply_alarm_state(self, response):
+        """Reject stale responses and never write runtime state into config."""
+        if not isinstance(response, dict) or not response.get("request"):
             return None
-        ha = self.ha()
-        entity = ha.get("alarmEntity") or {}
-        if not isinstance(entity, dict):
-            entity = {}
-        entity.update(fresh)
-        ha["alarmEntity"] = entity
+        stamp, key = response["request"]
+        if key != self.alarm_connection_key() or stamp < self._alarm_last_request:
+            return None
+        fresh = response.get("alarm") or {}
+        if fresh.get("entityId") != key[2]:
+            return None
+        previous = self.live_alarm_entity().get("state")
+        state = str(fresh.get("state") or "unknown").strip().lower()
+        self._alarm_live = dict(fresh, state=state)
+        self._alarm_live_key = key
+        self._alarm_last_request = stamp
         self.alarm_state_refreshed_at = time.monotonic()
-        return entity
-
-    def refresh_alarm_state(self):
-        """Read the current Alarmo/HA alarm state instead of trusting saved config."""
-        fresh = self.fetch_alarm_state()
-        self.apply_alarm_state(fresh)
-        return fresh
+        if previous != state:
+            trace_runtime(f"alarm state observed entity={key[2]} previous={previous} current={state}")
+        return self.live_alarm_entity()
 
     def save_config(self):
         record = self.api.save_config(self.config)
@@ -5442,7 +5465,7 @@ class ThermostatScreen(Page):
             hold_ms=1000,
             press_feedback=True,
         )
-        self.alarm_card = InfoTile("Alarmo", "DISARMED", "盾", good=True)
+        self.alarm_card = InfoTile("Alarmo", "UNKNOWN", "盾", good=False)
         self.kid_device_lock_card = KidDeviceLockCard(self)
         self.family_center_panel = FamilyCenterStatusPanel(self)
         self._door_action_pending = False
@@ -8064,9 +8087,7 @@ class ThermostatScreen(Page):
         )
 
     def cached_alarm_entity(self) -> dict:
-        ha = self.s.ha()
-        entity = ha.get("alarmEntity") or {}
-        return entity if isinstance(entity, dict) else {}
+        return self.s.live_alarm_entity()
 
     @staticmethod
     def alarm_state_is_armed(state: str) -> bool:
@@ -8079,6 +8100,9 @@ class ThermostatScreen(Page):
         return state == "disarmed" or ThermostatScreen.alarm_state_is_armed(state)
 
     def restore_alarm_card_from_cache(self):
+        if getattr(self, "_alarm_open_refresh_running", False):
+            self.mark_alarm_state_checking()
+            return
         entity = self.cached_alarm_entity()
         state = str(entity.get("state") or "unknown").lower()
         self.alarm_card.setValue(state.upper())
@@ -8089,7 +8113,7 @@ class ThermostatScreen(Page):
         self.alarm_card.setAlarmState("checking")
 
     def show_alarm_dialog(self):
-        if self.kid_mode_active():
+        if self.kid_mode_active() or not self.isVisible() or getattr(self.window(), "current_name", "Thermostat") != "Thermostat":
             return
         """Confirm live HA state before exposing any alarm control.
 
@@ -8100,6 +8124,8 @@ class ThermostatScreen(Page):
         until Home Assistant has answered this specific tap.
         """
         now = time.monotonic()
+        if now - getattr(self.window(), "_last_page_change_at", 0.0) < 0.45:
+            return
         if getattr(self, "_alarm_dialog_open", False):
             return
         if getattr(self, "_alarm_open_refresh_running", False):
@@ -8120,16 +8146,16 @@ class ThermostatScreen(Page):
         self.mark_alarm_state_checking()
         trace_runtime(f"alarm control requested entity={eid} cached_state={cached_state}")
 
+        request = self.s.alarm_request()
+
         def refresh_done(fresh):
             if generation != getattr(self, "_alarm_open_generation", 0):
                 return
             self._alarm_open_refresh_running = False
-            if not isinstance(fresh, dict) or not fresh:
-                self.restore_alarm_card_from_cache()
-                self.requestToast.emit("Unable to verify alarm status")
-                trace_runtime("alarm control blocked because live state was empty")
+            confirmed = self.s.apply_alarm_state(fresh)
+            self.restore_alarm_card_from_cache()
+            if not confirmed or not self.isVisible() or self.kid_mode_active() or getattr(self.window(), "current_name", "Thermostat") != "Thermostat":
                 return
-            confirmed = self.s.apply_alarm_state(fresh) or fresh
             self.apply_alarm_state_refresh(confirmed)
             live_state = str(confirmed.get("state") or "unknown").lower()
             trace_runtime(f"alarm state confirmed before controls cached={cached_state} live={live_state}")
@@ -8149,7 +8175,7 @@ class ThermostatScreen(Page):
             self.requestToast.emit("Unable to verify alarm status")
             trace_runtime(f"alarm control blocked because live refresh failed: {err}")
 
-        self.run_async("alarm-state-before-open", self.s.refresh_alarm_state, refresh_done, refresh_failed)
+        self.run_async("alarm-state-before-open", lambda: self.s.fetch_alarm_state(request), refresh_done, refresh_failed)
 
     def _open_verified_alarm_dialog(self, verified_entity: dict):
         now = time.monotonic()
@@ -8170,8 +8196,7 @@ class ThermostatScreen(Page):
         trace_runtime(f"verified alarm dialog opened entity={entity.get('entityId') or ''} state={dlg.current_state()}")
 
         def applied(alarm, action):
-            if alarm:
-                entity.update(alarm)
+            self.restore_alarm_card_from_cache()
             self.sync(self.s.config, self.s.thermostat)
 
         dlg.actionDone.connect(applied)
@@ -8191,18 +8216,15 @@ class ThermostatScreen(Page):
             if parent is not None and hasattr(parent, "_modal_touch_block_until"):
                 parent._modal_touch_block_until = time.monotonic() + 0.55
             trace_runtime("verified alarm dialog closed")
+            if parent is not None and hasattr(parent, "refresh_alarm_state"):
+                QTimer.singleShot(0, parent.refresh_alarm_state)
 
     def apply_alarm_state_refresh(self, fresh: dict | None):
         """Apply a Home Assistant-initiated alarm state change to visible controls."""
         if not isinstance(fresh, dict) or not fresh:
             return
-        ha = self.s.ha()
-        entity = ha.get("alarmEntity") or {}
-        if not isinstance(entity, dict):
-            entity = {}
-        entity.update(fresh)
-        ha["alarmEntity"] = entity
-        state = str(entity.get("state") or "disarmed")
+        entity = fresh
+        state = str(entity.get("state") or "unknown")
         self.alarm_card.setValue(state.upper())
         self.alarm_card.setAlarmState(state)
         dlg = getattr(self, "_alarm_dialog", None)
@@ -8317,10 +8339,7 @@ class ThermostatScreen(Page):
         self.update_alert_banner()
         self.retune_fx_timer()
         self.update()
-        ha = nested_get(config, "integrations", "homeAssistant", default={}) or {}
-        alarm = ha.get("alarmEntity") or {}
-        self.alarm_card.setValue(str(alarm.get("state") or "disarmed").upper())
-        self.alarm_card.setAlarmState(str(alarm.get("state") or "disarmed"))
+        self.restore_alarm_card_from_cache()
         kid_mode = self.kid_mode_active()
         self.alarm_card.setVisible(not kid_mode)
         # Kid Mode intentionally leaves the former Alarmo slot open. Device
@@ -8511,7 +8530,7 @@ class InfoTile(HoldCard):
             ring_color = QColor(255, 102, 130, 135)
             icon_color = QColor(255, 226, 235, 235)
             fill_color = QColor(255, 74, 111, 82)
-        elif "door" in title and open_state:
+        elif (alarmish and self.alarm_state != "disarmed") or ("door" in title and open_state):
             glow_color = QColor(255, 184, 86, 76)
             ring_color = QColor(255, 202, 120, 135)
             icon_color = QColor(255, 242, 214, 235)
@@ -8617,7 +8636,7 @@ class InfoTile(HoldCard):
         armed_alarm = "alarm" in self.title.lower() and (
             self.alarm_state.startswith("armed") or self.alarm_state in {"arming", "pending", "triggered"}
         )
-        open_door = "door" in self.title.lower() and str(self.value or "").lower() in {"open", "opened", "opening", "on"}
+        open_door = ("door" in self.title.lower() and str(self.value or "").lower() in {"open", "opened", "opening", "on"}) or ("alarm" in self.title.lower() and self.alarm_state != "disarmed" and not armed_alarm)
         pulse = 34 if (armed_alarm and self.flash_on) else 0
         glow = QRadialGradient(QPointF(r.center().x(), r.top() + 70), max(r.width(), r.height()) * 0.8)
         if armed_alarm:
@@ -20670,7 +20689,8 @@ class AlarmControlDialog(QDialog):
     def __init__(self, state: AppState, alarm_entity: dict, parent=None):
         super().__init__(parent)
         self.s = state
-        self.entity = alarm_entity or {}
+        self.entity = dict(alarm_entity or {})
+        self._alarm_connection = self.s.alarm_connection_key()
         self.code_buffer = ""
         self.remaining = 0
         self.countdown_total = 60
@@ -20716,7 +20736,7 @@ class AlarmControlDialog(QDialog):
         self.root.addWidget(self.title)
 
         self.body = QVBoxLayout()
-        self.body.setSpacing(16)
+        self.body.setSpacing(12)
         self.root.addLayout(self.body, 1)
 
         self.fit_to_parent()
@@ -20770,12 +20790,17 @@ class AlarmControlDialog(QDialog):
                 self._clear_layout(child_layout)
 
     def clear_body(self):
+        self.code_buffer = ""
+        self._disarm_button = None
+        self._keypad_active = False
         self._clear_layout(self.body)
 
     def prepare_for_close(self, reason: str = ""):
         if getattr(self, "_closing", False):
             return
         self._closing = True
+        self.code_buffer = ""
+        self._keypad_active = False
         try:
             if self.countdown_timer.isActive():
                 self.countdown_timer.stop()
@@ -20795,11 +20820,14 @@ class AlarmControlDialog(QDialog):
     def apply_fresh_alarm_state(self, fresh: dict | None):
         if not isinstance(fresh, dict) or not self.can_update_ui():
             return
+        before = self.current_state()
         self.entity.update(fresh)
-        self.render()
+        if before != self.current_state():
+            self.countdown_timer.stop()
+            self.render()
 
     def current_state(self) -> str:
-        return str(self.entity.get("state") or "disarmed").lower()
+        return str(self.entity.get("state") or "unknown").lower()
 
     def state_text(self) -> str:
         return self.current_state().replace("_", " ").upper()
@@ -20818,9 +20846,15 @@ class AlarmControlDialog(QDialog):
         if self.is_armed():
             self.fit_keypad_to_parent()
             self.render_keypad()
-        else:
+        elif self.current_state() == "disarmed":
             self.fit_to_parent()
             self.render_arm_options()
+        else:
+            self.fit_to_parent()
+            self.title.setText(self.header_html("STATUS UNKNOWN", "Alarm Unavailable", "#ffb65c"))
+            close = RoundButton("Close", active=False, min_h=58)
+            close.clicked.connect(self.reject)
+            self.body.addWidget(close)
 
     def header_html(self, eyebrow: str, title: str, accent: str = "#55f0ff") -> str:
         safe_name = html.escape(self.alarm_name())
@@ -20908,6 +20942,7 @@ class AlarmControlDialog(QDialog):
         # input. The Pi touchscreen can occasionally deliver that trailing
         # event to the newly displayed dialog.
         self._keypad_accept_after = time.monotonic() + 0.45
+        self._keypad_active = True
         state = self.current_state()
         accent = "#ff4979" if state != "triggered" else "#ff365b"
         title = "Alarm Triggered" if state == "triggered" else "Enter Code"
@@ -20915,7 +20950,7 @@ class AlarmControlDialog(QDialog):
 
         self.body.addWidget(self.make_status_panel(
             "Code required to disarm",
-            "Enter your four-digit alarm code.",
+            "Enter your four-digit alarm code, then tap Disarm.",
             accent,
         ))
 
@@ -20929,7 +20964,7 @@ class AlarmControlDialog(QDialog):
         self.code_display = QLabel("····")
         self.code_display.setAlignment(Qt.AlignCenter)
         self.code_display.setFont(font(38, QFont.Black))
-        self.code_display.setFixedHeight(78)
+        self.code_display.setFixedHeight(62)
         self.code_display.setStyleSheet("""
             QLabel {
                 color:#ffffff;
@@ -20953,89 +20988,76 @@ class AlarmControlDialog(QDialog):
             ("⌫", 3, 0), ("0", 3, 1), ("Cancel", 3, 2),
         ]
         for label, row, col in keys:
-            b = KeypadButton(label, active=(label not in {"⌫", "Cancel"}), min_h=64)
+            b = KeypadButton(label, active=(label not in {"⌫", "Cancel"}), min_h=52)
             b.setMinimumWidth(104)
+            b.setAutoDefault(False)
+            b.setDefault(False)
             if label == "Cancel":
                 b.setKind("danger")
                 b.clicked.connect(self.reject)
             elif label == "⌫":
-                b.pressed.connect(self.backspace_code)
+                b.clicked.connect(self.backspace_code)
             else:
-                b.pressed.connect(lambda d=label: self.add_code_digit(d))
+                b.clicked.connect(lambda _checked=False, d=label: self.add_code_digit(d))
             keypad.addWidget(b, row, col)
         keypad_row = QHBoxLayout()
         keypad_row.addStretch(1)
         keypad_row.addLayout(keypad)
+        # Keep the separate confirmation beside the keypad so it fits the
+        # appliance's compact display without adding another keypad row.
+        self._disarm_button = RoundButton("Disarm", active=True, kind="danger", min_h=58)
+        self._disarm_button.setMinimumWidth(108)
+        self._disarm_button.setAutoDefault(False)
+        self._disarm_button.setDefault(False)
+        self._disarm_button.clicked.connect(self.confirm_disarm)
+        keypad_row.addSpacing(12)
+        keypad_row.addWidget(self._disarm_button, 0, Qt.AlignVCenter)
         keypad_row.addStretch(1)
         self.body.addLayout(keypad_row, 1)
         self.update_code_display()
 
     def update_code_display(self):
-        entered = "•" * len(self.code_buffer)
-        remaining = "·" * max(0, 4 - len(self.code_buffer))
-        next_text = entered + remaining
-        if self.code_display.text() != next_text:
-            self.code_display.setText(next_text)
-            self.code_display.update()
+        if not self._keypad_active:
+            return
+        self.code_display.setText("•" * len(self.code_buffer) + "·" * max(0, 4 - len(self.code_buffer)))
+        self._disarm_button.setEnabled(len(self.code_buffer) == 4 and not self._alarm_action_running)
+
+    def keypad_input_allowed(self):
+        return (self._keypad_active and self.can_update_ui() and self.is_armed()
+                and time.monotonic() >= self._keypad_accept_after
+                and self._alarm_connection == self.s.alarm_connection_key())
 
     def add_code_digit(self, digit: str):
-        if time.monotonic() < getattr(self, "_keypad_accept_after", 0.0):
+        if not self.keypad_input_allowed() or len(self.code_buffer) >= 4 or digit not in "0123456789" or len(digit) != 1:
             return
-        if len(self.code_buffer) >= 4:
-            return
+        self.title.setText(self.header_html(self.state_text(), "Enter Code", "#ff4979"))
         self.code_buffer += digit
         self.update_code_display()
-        if len(self.code_buffer) == 4:
-            QTimer.singleShot(120, self.auto_disarm)
 
     def backspace_code(self):
-        if time.monotonic() < getattr(self, "_keypad_accept_after", 0.0):
+        if not self.keypad_input_allowed():
             return
         self.code_buffer = self.code_buffer[:-1]
         self.update_code_display()
 
-    def auto_disarm(self):
-        if len(self.code_buffer) != 4:
+    def confirm_disarm(self):
+        if not self.keypad_input_allowed() or len(self.code_buffer) != 4:
             return
         expected = str((self.s.config.get("alarm") or {}).get("disarmCode") or "").strip()
         if not expected or self.code_buffer != expected:
             self.invalid_disarm_code()
             return
-        confirmation = {
-            "method": "keypad",
-            "confirmedAt": int(time.time() * 1000),
-            "digits": len(self.code_buffer),
-        }
-        self.send_action("disarm", self.code_buffer, confirmation=confirmation)
+        code = self.code_buffer
+        self.code_buffer = ""
+        self.update_code_display()
+        self.send_action("disarm", code, confirmation={
+            "method": "keypad", "explicitSubmit": True,
+            "confirmedAt": int(time.time() * 1000), "digits": len(code),
+        })
 
     def invalid_disarm_code(self):
         self.code_buffer = ""
         self.title.setText(self.header_html("INVALID CODE", "Try Again", "#ff4979"))
-        self.code_display.setText("••••")
-        self.code_display.setStyleSheet("""
-            QLabel {
-                color:#ffffff;
-                background:rgba(255,54,91,0.18);
-                border:1px solid rgba(255,74,111,0.78);
-                border-radius:22px;
-                padding:10px 16px;
-                letter-spacing:16px;
-            }
-        """)
-        QTimer.singleShot(800, self.restore_keypad_after_invalid)
-
-    def restore_keypad_after_invalid(self):
-        self.title.setText(self.header_html(self.state_text(), "Enter Code", "#ff4979"))
-        self.code_display.setStyleSheet("""
-            QLabel {
-                color:#ffffff;
-                background:rgba(255,255,255,0.07);
-                border:1px solid rgba(255,73,121,0.55);
-                border-radius:22px;
-                padding:10px 16px;
-                letter-spacing:16px;
-            }
-        """)
         self.update_code_display()
 
     def begin_arm_away_countdown(self):
@@ -21098,6 +21120,8 @@ class AlarmControlDialog(QDialog):
             self.countdown_ring.setRemaining(self.remaining)
 
     def reject(self):
+        if self._alarm_action_running:
+            return
         trace_runtime(f"alarm dialog cancel pressed state={self.current_state()} remaining={getattr(self, 'remaining', 0)}")
         self.prepare_for_close("reject")
         super().reject()
@@ -21107,6 +21131,9 @@ class AlarmControlDialog(QDialog):
         super().done(result)
 
     def closeEvent(self, event):
+        if self._alarm_action_running:
+            event.ignore()
+            return
         self.prepare_for_close("closeEvent")
         super().closeEvent(event)
 
@@ -21118,9 +21145,11 @@ class AlarmControlDialog(QDialog):
         if getattr(self, "_closing", False):
             trace_runtime(f"alarm action ignored after close action={action}")
             return
-        if self._alarm_action_running:
+        if self._alarm_action_running or not self.isVisible() or self._alarm_connection != self.s.alarm_connection_key():
             return
         if action == "disarm":
+            if not self.keypad_input_allowed() or not isinstance(confirmation, dict) or confirmation.get("explicitSubmit") is not True:
+                return
             expected = str((self.s.config.get("alarm") or {}).get("disarmCode") or "").strip()
             entered = str(code or "").strip()
             # Disarm must only be reached from a successfully completed keypad
@@ -21138,6 +21167,9 @@ class AlarmControlDialog(QDialog):
         trace_runtime(f"alarm action sending action={action}")
         self._alarm_action_running = True
         self.set_busy(True)
+        request = self.s.alarm_request()
+        self.s._alarm_last_request = request[0]
+        self.s.apply_alarm_state({"request": request, "alarm": {"entityId": request[1][2], "state": "unknown"}})
         payload = self.s.ha_payload({
             "entityId": self.entity.get("entityId") or "",
             "action": action,
@@ -21148,10 +21180,10 @@ class AlarmControlDialog(QDialog):
 
         def worker():
             try:
-                result = self.s.api.post("/api/ha/alarm/action", payload)
-                self.alarmActionCompleted.emit({"action": action, "result": result, "error": None})
+                result = self.s.api.post("/api/ha/alarm/action", payload, timeout=25.0)
+                self.alarmActionCompleted.emit({"action": action, "result": result, "error": None, "request": request})
             except Exception as exc:
-                self.alarmActionCompleted.emit({"action": action, "result": None, "error": str(exc)})
+                self.alarmActionCompleted.emit({"action": action, "result": None, "error": str(exc), "request": request})
 
         threading.Thread(target=worker, name="alarm-action", daemon=True).start()
 
@@ -21160,22 +21192,21 @@ class AlarmControlDialog(QDialog):
         data = info if isinstance(info, dict) else {}
         action = str(data.get("action") or "")
         error = str(data.get("error") or "")
-        if getattr(self, "_closing", False) and not self.isVisible():
-            trace_runtime(f"alarm action completion ignored after close action={action} error={bool(error)}")
-            return
-        trace_runtime(f"alarm action completed action={action} error={bool(error)}")
-        if error:
-            self.set_busy(False)
-            if action == "disarm" and hasattr(self, "code_display"):
-                self.code_buffer = ""
-                self.update_code_display()
-            QMessageBox.warning(self, "Alarm Action Failed", error)
-            return
         result = data.get("result") if isinstance(data.get("result"), dict) else {}
         alarm = result.get("alarm") or {}
-        if alarm:
-            self.entity.update(alarm)
-        self.actionDone.emit(alarm or self.entity, action)
+        request = data.get("request")
+        applied = self.s.apply_alarm_state({"request": request, "alarm": alarm}) if alarm else None
+        if applied:
+            self.entity.update(applied)
+        trace_runtime(f"alarm action completed action={action} error={bool(error)} verified={bool(alarm.get('actionVerified'))}")
+        if self._closing or not self.isVisible():
+            return
+        if error or not applied or alarm.get("actionVerified") is not True:
+            self.actionDone.emit(applied or self.s.live_alarm_entity(), action)
+            QMessageBox.warning(self, "Alarm Action Not Confirmed", "Home Assistant did not confirm the requested alarm state. Check the alarm before trying again.")
+            self.reject()
+            return
+        self.actionDone.emit(applied, action)
         self.accept()
 
 
@@ -22999,6 +23030,11 @@ class MainWindow(Background):
             QTimer.singleShot(60, lambda: self.sync_visible_page("Thermostat"))
             return
         previous_name = self.current_name
+        if previous_name == "Thermostat" and name != previous_name:
+            thermostat_page = self.pages.get("Thermostat")
+            if isinstance(thermostat_page, ThermostatScreen):
+                thermostat_page._alarm_open_generation += 1
+                thermostat_page._alarm_open_refresh_running = False
         now = time.monotonic()
         if previous_name == "Audio" and name != "Audio" and not force and self.audio_page_is_music_playing():
             self._last_audio_manual_leave_at = now
@@ -23021,6 +23057,8 @@ class MainWindow(Background):
         # sit on saved config for several seconds after navigation.
         QTimer.singleShot(60, lambda n=name: self.sync_visible_page(n))
         QTimer.singleShot(140, lambda n=name: self.poll_visible_page_now(n))
+        if name == "Thermostat" and previous_name != name:
+            QTimer.singleShot(0, self.refresh_alarm_state)
         # Sync is a floating control whose visibility depends on current_name.
         # Reconcile it on every page transition instead of relying solely on
         # peer/active-state changes in update_sync_button_state().
@@ -23742,10 +23780,11 @@ class MainWindow(Background):
         if not self.configured_alarm_entity_id():
             return
         self._alarm_refresh_running = True
+        request = self.s.alarm_request()
 
         def worker():
             try:
-                fresh = self.s.fetch_alarm_state()
+                fresh = self.s.fetch_alarm_state(request)
                 self.alarmRefreshCompleted.emit({"alarm": fresh, "error": None})
             except Exception as exc:
                 self.alarmRefreshCompleted.emit({"alarm": None, "error": str(exc)})
@@ -23756,12 +23795,11 @@ class MainWindow(Background):
         self._alarm_refresh_running = False
         data = info if isinstance(info, dict) else {}
         page = self.pages.get("Thermostat")
-        fresh = data.get("alarm")
-        if not isinstance(fresh, dict) or not fresh:
+        fresh = self.s.apply_alarm_state(data.get("alarm"))
+        if not fresh:
             if isinstance(page, ThermostatScreen):
                 page.restore_alarm_card_from_cache()
             return
-        self.s.apply_alarm_state(fresh)
         if self.background_interaction_busy():
             self._interaction_runtime_sync_pending = True
             return

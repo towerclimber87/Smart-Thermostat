@@ -15230,6 +15230,8 @@ def _fetch_ha_alarm_state(ha_url: str, token: str, entity_id: str) -> dict:
     if not entity_id.startswith("alarm_control_panel."):
         raise ValueError("Entity must be an alarm_control_panel.* entity")
     item = _ha_json_request(ha_url, token, "GET", f"/api/states/{entity_id}")
+    if not isinstance(item, dict) or item.get("entity_id") != entity_id or not item.get("state"):
+        raise RuntimeError("Home Assistant did not return the requested alarm state")
     return _normalize_alarm_control_item(item)
 
 
@@ -15334,7 +15336,7 @@ def _call_alarm_service(
         except (TypeError, ValueError):
             digits = 0
         age_ms = abs(int(time.time() * 1000) - confirmed_at) if confirmed_at else 999_999_999
-        if method != "keypad" or digits != len(code_value) or age_ms > 15_000:
+        if method != "keypad" or confirm.get("explicitSubmit") is not True or digits != 4 or len(code_value) != 4 or age_ms > 15_000:
             _audit_alarm_action(
                 "rejected",
                 entityId=entity_id,
@@ -15342,10 +15344,28 @@ def _call_alarm_service(
                 source=source,
                 reason="fresh_keypad_confirmation_required",
                 confirmationMethod=method,
+                explicitSubmit=confirm.get("explicitSubmit") is True,
                 confirmationAgeMs=age_ms,
                 digits=digits,
             )
-            raise ValueError("Fresh keypad confirmation is required to disarm")
+            raise ValueError("Fresh keypad entry and explicit Disarm confirmation are required")
+
+        # Never issue a disarm based on a stale or unavailable panel state.
+        try:
+            before = _fetch_ha_alarm_state(ha_url, token, entity_id)
+        except Exception:
+            _audit_alarm_action("rejected", entityId=entity_id, action=action, source=source, reason="state_verification_failed")
+            raise ValueError("Unable to verify live alarm state; no disarm command sent")
+        before_state = str(before.get("state") or "unknown").lower()
+        if before_state == "disarmed":
+            _audit_alarm_action("service_skipped", entityId=entity_id, action=action, source=source, state=before_state, reason="already_disarmed")
+            return dict(before, actionVerified=True)
+        if not (before_state.startswith("armed_") or before_state in {"armed", "arming", "pending", "triggered"}):
+            _audit_alarm_action("rejected", entityId=entity_id, action=action, source=source, reason="state_not_controllable", state=before_state)
+            raise ValueError("Alarm state is not controllable; no disarm command sent")
+        if abs(int(time.time() * 1000) - confirmed_at) > 15_000:
+            _audit_alarm_action("rejected", entityId=entity_id, action=action, source=source, reason="confirmation_expired")
+            raise ValueError("Disarm confirmation expired; no disarm command sent")
 
     if code_value:
         payload["code"] = code_value
@@ -15357,19 +15377,29 @@ def _call_alarm_service(
         source=source,
         hasCode=bool(code_value),
     )
-    _ha_json_request(ha_url, token, "POST", f"/api/services/alarm_control_panel/{service}", payload)
+    try:
+        _ha_json_request(ha_url, token, "POST", f"/api/services/alarm_control_panel/{service}", payload)
+    except Exception:
+        _audit_alarm_action("service_error", entityId=entity_id, action=action, source=source, reason="ha_request_failed_or_timed_out")
+        raise
     _invalidate_ha_state_cache(ha_url, token)
     try:
         result = _fetch_ha_alarm_state(ha_url, token, entity_id)
     except Exception:
-        optimistic_state = "disarmed" if action == "disarm" else action.replace("arm_", "armed_")
-        result = {"entityId": entity_id, "name": entity_id, "domain": "alarm_control_panel", "state": optimistic_state}
+        result = {"entityId": entity_id, "name": entity_id, "domain": "alarm_control_panel", "state": "unknown"}
+    state = str(result.get("state") or "unknown").lower()
+    expected = "disarmed" if action == "disarm" else action.replace("arm_", "armed_")
+    # Arm may enter an HA-managed exit delay. Never count an unconfirmed
+    # disarm or an unknown state as success.
+    verified = state == expected or (action != "disarm" and state in {"arming", "pending"})
+    result["actionVerified"] = verified
     _audit_alarm_action(
         "service_result",
         entityId=entity_id,
         action=action,
         source=source,
-        state=str((result or {}).get("state") or "unknown"),
+        state=state,
+        verified=verified,
     )
     return result
 
