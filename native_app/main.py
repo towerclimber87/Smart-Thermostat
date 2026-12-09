@@ -1532,6 +1532,9 @@ class Page(QWidget):
             return
         window = self.window()
         if window is not None and getattr(window, "_thermal_protection_active", False):
+            if str(data.get("id") or "").startswith("family-center-status-"):
+                self._family_center_polling = False
+                self._family_center_next_poll_at = 0.0
             return
         on_success, on_error = callbacks
         if data.get("error"):
@@ -4873,6 +4876,7 @@ class FamilyCenterStatusPanel(QWidget):
         super().__init__(parent)
         self._kids: list[dict] = []
         self._error = ""
+        self._connection = "live"
         self._configured = False
         self._signature = ""
         self._display_scale_percent = 100
@@ -4896,9 +4900,19 @@ class FamilyCenterStatusPanel(QWidget):
             font(max(4, int(round(point_base * scale))), QFont.Black),
         )
 
+    def _stale_banner_height(self) -> int:
+        if self._connection != "reconnecting" or not self._kids:
+            return 0
+        scale = self._display_scale_percent / 100.0
+        return max(16, QFontMetrics(font(max(5, int(round(7 * scale))), QFont.Black)).height() + 4)
+
     def _content_size(self) -> tuple[int, int]:
+        width, height = self._body_content_size()
+        return width, height + self._stale_banner_height()
+
+    def _body_content_size(self) -> tuple[int, int]:
         scale = float(self._display_scale_percent) / 100.0
-        if self._kid_mode and self._kids and not self._error:
+        if self._kid_mode and self._kids:
             count = max(1, min(6, len(self._kids)))
             # Kid Mode owns the narrow right-side lane only.  Each child is a
             # compact row stacked vertically so Family Center never stretches
@@ -4911,9 +4925,9 @@ class FamilyCenterStatusPanel(QWidget):
             width = pad * 2 + tile_width
             height = pad * 2 + count * tile_height + max(0, count - 1) * gap
             return max(188, min(300, width)), max(82, height)
-        if self._error:
+        if self._connection != "live" and not self._kids:
             msg_font = font(max(5, int(round(7 * scale))), QFont.Black)
-            width = QFontMetrics(msg_font).horizontalAdvance("FAMILY CENTER UNAVAILABLE") + 18
+            width = QFontMetrics(msg_font).horizontalAdvance("FAMILY CENTER RECONNECTING") + 18
             return max(self.COMPACT_WIDTH, min(self.MAX_WIDTH, width)), self.COMPACT_HEIGHT
         if not self._kids:
             msg_font = font(max(5, int(round(7 * scale))), QFont.Black)
@@ -4994,9 +5008,9 @@ class FamilyCenterStatusPanel(QWidget):
         self._refresh_size()
         self.update()
 
-    def set_data(self, kids: list[dict] | None, *, configured: bool, error: str = ""):
+    def set_data(self, kids: list[dict] | None, *, configured: bool, error: str = "", connection: str = "live"):
         clean = [item for item in (kids or []) if isinstance(item, dict)][:6]
-        signature = repr((configured, error, clean))
+        signature = repr((configured, error, connection, clean))
         if signature == self._signature:
             self.setVisible(bool(configured))
             self._refresh_size()
@@ -5005,8 +5019,9 @@ class FamilyCenterStatusPanel(QWidget):
         self._configured = bool(configured)
         self._kids = clean
         self._error = str(error or "")
+        self._connection = connection
         if self._error:
-            self.setToolTip(self._error)
+            self.setToolTip("Last known information; not live." if connection == "reconnecting" and clean else self._error)
         else:
             names = ", ".join(str(k.get("name") or "Kid") for k in clean)
             self.setToolTip(f"Family Center: {names}" if names else "Family Center")
@@ -5019,6 +5034,7 @@ class FamilyCenterStatusPanel(QWidget):
         self._configured = False
         self._kids = []
         self._error = ""
+        self._connection = "live"
         self.setFixedSize(self.COMPACT_WIDTH, self.COMPACT_HEIGHT)
         self.hide()
         self.update()
@@ -5081,19 +5097,27 @@ class FamilyCenterStatusPanel(QWidget):
         p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 10, 10)
 
         scale = float(self._display_scale_percent) / 100.0
-        if self._error:
-            p.setPen(QColor("#f0c4a8")); p.setFont(font(max(5, int(round(7 * scale))), QFont.Black)); p.drawText(self.rect().adjusted(6,0,-6,0), Qt.AlignCenter, "FAMILY CENTER UNAVAILABLE")
+        if self._connection != "live" and not self._kids:
+            message = "FAMILY CENTER UNAVAILABLE" if self._connection == "unavailable" else "FAMILY CENTER RECONNECTING"
+            p.setPen(QColor("#f0c4a8")); p.setFont(font(max(5, int(round(7 * scale))), QFont.Black))
+            p.drawText(self.rect().adjusted(6,0,-6,0), Qt.AlignCenter, message)
             return
         if not self._kids:
             p.setPen(QColor("#aebbd0")); p.setFont(font(max(5, int(round(7 * scale))), QFont.Black)); p.drawText(self.rect().adjusted(6,0,-6,0), Qt.AlignCenter, "NO FAMILY PROFILES")
             return
 
+        banner_height = self._stale_banner_height()
+        body_height = self.height() - banner_height
+        if banner_height:
+            p.setPen(QColor("#ffc16b")); p.setFont(font(max(5, int(round(7 * scale))), QFont.Black))
+            p.drawText(QRectF(4, 0, self.width()-8, banner_height), Qt.AlignCenter, "RECONNECTING - LAST KNOWN")
+            p.translate(0, banner_height)
         if self._kid_mode:
             count = max(1, min(6, len(self._kids)))
             pad = max(4.0, round(5.0 * scale))
             gap = max(4.0, round(5.0 * scale))
             available_w = self.width() - pad * 2.0
-            available_h = self.height() - pad * 2.0 - gap * max(0, count - 1)
+            available_h = body_height - pad * 2.0 - gap * max(0, count - 1)
             tile_w = available_w
             tile_h = available_h / float(count)
 
@@ -5107,7 +5131,12 @@ class FamilyCenterStatusPanel(QWidget):
                 notice = kid.get("deviceLock") if isinstance(kid.get("deviceLock"), dict) else {}
                 locked = bool(notice.get("active"))
 
-                if locked:
+                if banner_height:
+                    border = QColor(207, 155, 76, 185)
+                    fill = QColor(48, 35, 17, 205)
+                    accent = QColor("#ffc16b")
+                    subtext = QColor("#ffe3b4")
+                elif locked:
                     border = QColor(255, 112, 128, 230)
                     fill = QColor(78, 13, 29, 220)
                     accent = QColor("#ff8192")
@@ -5168,7 +5197,10 @@ class FamilyCenterStatusPanel(QWidget):
                 status_top = icon_y + icon_size + max(2.0, 3.0 * scale)
                 status_h = max(18.0, tile.bottom() - status_top - max(5.0, 6.0 * scale))
                 status_rect = QRectF(x, status_top, inner_w, status_h)
-                if locked:
+                if banner_height:
+                    p.setPen(QColor("#ffc16b")); p.setFont(status_font)
+                    p.drawText(status_rect, Qt.AlignCenter, "LAST: LOCKED" if locked else "LAST: AVAILABLE")
+                elif locked:
                     p.setPen(QPen(QColor(255, 120, 136, 145), 1.0))
                     p.setBrush(QColor(120, 18, 39, 135))
                     p.drawRoundedRect(status_rect, 8, 8)
@@ -5200,7 +5232,7 @@ class FamilyCenterStatusPanel(QWidget):
             return
 
         row_count = max(1, len(self._kids))
-        row_h = self.height() / float(row_count)
+        row_h = body_height / float(row_count)
         scale, name_font, point_font = self._scaled_fonts(row_count)
         name_metrics = QFontMetrics(name_font)
         point_metrics = QFontMetrics(point_font)
@@ -5360,7 +5392,11 @@ class ThermostatScreen(Page):
         self._schedule_shortcut_signature = None
         self._family_center_polling = False
         self._family_center_next_poll_at = 0.0
-        self._family_center_config_signature = ""
+        self._family_center_config_signature = None
+        self._family_center_generation = 0
+        self._family_center_failures = 0
+        self._family_center_last_kids = []
+        self._family_center_last_success_at = None
         self.dial = ThermostatDial()
         self.dial.setMaximumSize(470, 470)
         self.mode_buttons: dict[str, RoundButton] = {}
@@ -8365,57 +8401,86 @@ class ThermostatScreen(Page):
         cfg = self.family_center_config()
         self.family_center_panel.set_display_scale(cfg.get("displayScalePercent", 100))
         self.family_center_panel.set_kid_mode(self.kid_mode_active())
-        configured = bool(cfg.get("url") and cfg.get("apiKey"))
-        if not configured:
-            self._family_center_config_signature = ""
+        signature = (cfg.get("url"), cfg.get("apiKey"))
+        configured = bool(all(signature))
+        if signature != self._family_center_config_signature:
+            self._family_center_config_signature = signature
+            self._family_center_generation += 1
             self._family_center_next_poll_at = 0.0
+            self._family_center_failures = 0
+            self._family_center_last_kids = []
+            self._family_center_last_success_at = None
+            self.family_center_panel.clear_and_hide()
+            self.kid_device_lock_card.set_kids([])
+            force = True
+        if not configured:
             self.family_center_panel.clear_and_hide()
             self.kid_device_lock_card.set_kids([])
             return
-        signature = f"{cfg.get('url')}|{cfg.get('apiKey')}"
-        if signature != self._family_center_config_signature:
-            self._family_center_config_signature = signature
-            self._family_center_next_poll_at = 0.0
-            force = True
         now = time.monotonic()
         if self._family_center_polling or (not force and now < self._family_center_next_poll_at):
             return
         self._family_center_polling = True
-        self._family_center_next_poll_at = now + 30.0
+        generation = self._family_center_generation
+        started = now
+        if self._family_center_last_success_at is None and not self._family_center_failures:
+            self.family_center_panel.set_data([], configured=True, connection="reconnecting")
+            self.position_family_center_panel()
+
+        def current_request():
+            self._family_center_polling = False
+            current_cfg = self.family_center_config()
+            return (generation == self._family_center_generation and
+                    signature == (current_cfg.get("url"), current_cfg.get("apiKey")))
+
+        def record_failure():
+            now = time.monotonic()
+            self._family_center_failures += 1
+            failures = self._family_center_failures
+            last = self._family_center_last_success_at
+            unavailable = failures >= 3 or (last is not None and now - last >= 60.0)
+            self._family_center_next_poll_at = now + min(30.0, 5.0 * failures)
+            kids = [] if unavailable else self._family_center_last_kids
+            self.family_center_panel.set_data(kids, configured=True,
+                error="Family Center refresh failed", connection="unavailable" if unavailable else "reconnecting")
+            self.kid_device_lock_card.set_kids([])
+            self.kid_device_lock_card.hide()
+            self.position_family_center_panel()
+            trace_runtime(f"Family Center poll failed consecutive={failures} elapsed={now-started:.2f}s")
 
         def success(data):
-            self._family_center_polling = False
-            payload = data if isinstance(data, dict) else {}
-            if not payload.get("configured"):
-                self.family_center_panel.clear_and_hide()
-                self.position_family_center_panel()
+            if not current_request():
                 return
-            family_kids = payload.get("kids") if isinstance(payload.get("kids"), list) else []
-            self.family_center_panel.set_data(
-                family_kids,
-                configured=True,
-                error=str(payload.get("error") or "") if not payload.get("ok", True) else "",
-            )
-            self.kid_device_lock_card.set_kids(family_kids)
+            payload = data if isinstance(data, dict) else {}
+            kids = payload.get("kids")
+            if payload.get("configured") is not True or payload.get("ok") is not True or not isinstance(kids, list):
+                record_failure()
+                return
+            now = time.monotonic()
+            if self._family_center_failures:
+                trace_runtime(f"Family Center reconnected after {self._family_center_failures} failed polls")
+            self._family_center_failures = 0
+            self._family_center_last_kids = kids
+            self._family_center_last_success_at = now
+            self._family_center_next_poll_at = now + 15.0
+            self.family_center_panel.set_data(kids, configured=True)
+            self.kid_device_lock_card.set_kids(kids)
             self.kid_device_lock_card.hide()
             self.position_family_center_panel()
 
-        def failed(message):
-            self._family_center_polling = False
-            self.family_center_panel.set_data([], configured=True, error=message)
-            self.kid_device_lock_card.set_kids([])
-            self.position_family_center_panel()
+        def failed(_message):
+            if current_request():
+                record_failure()
 
+        refresh_upstream = force or bool(self._family_center_failures)
         self.run_async(
             "family-center-status",
-            lambda: self.s.api.family_center_status(refresh=force),
+            lambda: self.s.api.family_center_status(refresh=refresh_upstream),
             success,
             failed,
         )
 
     def poll(self):
-        # Family Center is the only optional external card on this page. Its
-        # backend result is cached and this UI polls at most once every 30 sec.
         self.refresh_family_center()
 
 

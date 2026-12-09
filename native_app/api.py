@@ -18,15 +18,17 @@ class ApiClient:
     timeout: float = float(os.environ.get("SMART_THERMOSTAT_API_TIMEOUT", "1.5"))
     control_timeout: float = float(os.environ.get("SMART_THERMOSTAT_CONTROL_TIMEOUT", "4.0"))
 
+    family_center_timeout: float = float(os.environ.get("SMART_THERMOSTAT_FAMILY_CENTER_CLIENT_TIMEOUT", "12.0"))
+
     def _url(self, path: str) -> str:
         if not path.startswith("/"):
             path = "/" + path
         return self.base_url.rstrip("/") + path
 
-    def get(self, path: str) -> dict[str, Any]:
+    def get(self, path: str, *, timeout: float | None = None) -> dict[str, Any]:
         req = request.Request(self._url(path), headers={"Accept": "application/json"}, method="GET")
         try:
-            with request.urlopen(req, timeout=self.timeout) as resp:
+            with request.urlopen(req, timeout=self.timeout if timeout is None else timeout) as resp:
                 raw = resp.read().decode("utf-8")
         except error.URLError as exc:
             raise ApiError(str(exc)) from exc
@@ -90,7 +92,8 @@ class ApiClient:
         return self.get("/api/system/thermal")
 
     def family_center_status(self, *, refresh: bool = False) -> dict[str, Any]:
-        return self.get("/api/family-center/status" + ("?refresh=1" if refresh else ""))
+        return self.get("/api/family-center/status" + ("?refresh=1" if refresh else ""),
+                        timeout=self.family_center_timeout)
 
     def thermostat_update(self, changes: dict[str, Any]) -> dict[str, Any]:
         return self.post("/api/thermostat/control", {"thermostat": changes}, timeout=self.control_timeout)

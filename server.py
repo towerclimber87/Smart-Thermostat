@@ -139,8 +139,9 @@ _CONFIG_WEB_PORTAL_ENABLED_UNTIL = 0.0
 _CONFIG_WEB_PORTAL_STARTED_AT = 0.0
 _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT = 0.0
 _FAMILY_CENTER_CACHE_LOCK = threading.RLock()
-_FAMILY_CENTER_CACHE: tuple[float, str, dict] | None = None
-_FAMILY_CENTER_CACHE_TTL_SECONDS = max(5.0, float(os.environ.get("SMART_THERMOSTAT_FAMILY_CENTER_CACHE_SECONDS", "20") or "20"))
+_FAMILY_CENTER_CACHE: tuple[float, tuple[str, str], dict] | None = None
+_FAMILY_CENTER_FETCH_LOCK = threading.Lock()
+_FAMILY_CENTER_CACHE_TTL_SECONDS = max(5.0, float(os.environ.get("SMART_THERMOSTAT_FAMILY_CENTER_CACHE_SECONDS", "10") or "10"))
 _FAMILY_CENTER_REQUEST_TIMEOUT_SECONDS = max(1.0, float(os.environ.get("SMART_THERMOSTAT_FAMILY_CENTER_TIMEOUT_SECONDS", "4") or "4"))
 _ASSISTANT_LOCK = threading.RLock()
 _ASSISTANT_PROCESS_LOCK = threading.Lock()
@@ -3174,24 +3175,44 @@ def _family_center_status_payload(*, force: bool = False) -> dict:
     cfg = _family_center_config()
     url = cfg.get("url") or ""
     api_key = cfg.get("apiKey") or ""
-    configured = bool(url and api_key)
-    if not configured:
-        return {"ok": True, "configured": False, "kids": []}
-
-    cache_key = f"{url}|{api_key[:12]}|{len(api_key)}"
-    now = time.monotonic()
+    # Full credentials are used only for equality in RAM, never in logs or responses.
+    cache_key = (url, api_key)
     with _FAMILY_CENTER_CACHE_LOCK:
-        if not force and _FAMILY_CENTER_CACHE is not None:
+        if not url or not api_key:
+            _FAMILY_CENTER_CACHE = None
+            return {"ok": True, "configured": False, "kids": []}
+        if _FAMILY_CENTER_CACHE is not None:
             cached_at, cached_key, cached_payload = _FAMILY_CENTER_CACHE
-            if cached_key == cache_key and now - cached_at < _FAMILY_CENTER_CACHE_TTL_SECONDS:
+            if cached_key != cache_key:
+                _FAMILY_CENTER_CACHE = None
+            elif not force and time.monotonic() - cached_at < _FAMILY_CENTER_CACHE_TTL_SECONDS:
                 return _deepcopy_json(cached_payload)
 
+    # A timed-out client must not cause another pair of upstream requests to
+    # pile up while the first is still running. Never cache this transient error.
+    if not _FAMILY_CENTER_FETCH_LOCK.acquire(blocking=False):
+        return {"ok": False, "configured": True, "kids": [], "error": "Family Center refresh already in progress"}
+    try:
+        return _family_center_fetch_payload(url, api_key, cache_key)
+    finally:
+        _FAMILY_CENTER_FETCH_LOCK.release()
+
+
+def _family_center_fetch_payload(url: str, api_key: str, cache_key: tuple[str, str]) -> dict:
+    global _FAMILY_CENTER_CACHE
+    started = time.monotonic()
+    stage = "configuration"
     try:
         normalized_url = _normalize_family_center_url(url, allow_blank=False)
         _normalize_family_center_api_key(api_key, allow_blank=False)
+        stage = "kids"
         kids_payload = _family_center_http_json(normalized_url, api_key, "/api/v1/kids")
+        stage = "privileges"
         privileges_payload = _family_center_http_json(normalized_url, api_key, "/api/v1/privileges")
-        privileges = privileges_payload.get("privileges") if isinstance(privileges_payload.get("privileges"), list) else []
+        if not isinstance(kids_payload.get("kids"), list) or not isinstance(privileges_payload.get("privileges"), list):
+            raise ValueError("Family Center response missing kids or privileges list")
+        stage = "decode"
+        privileges = privileges_payload["privileges"]
         kids_out: list[dict] = []
         for kid in kids_payload.get("kids") if isinstance(kids_payload.get("kids"), list) else []:
             if not isinstance(kid, dict):
@@ -3227,13 +3248,27 @@ def _family_center_status_payload(*, force: bool = False) -> dict:
             })
         payload = {"ok": True, "configured": True, "kids": kids_out}
     except Exception as exc:
-        # Integration failures should never break the thermostat page. Keep the
-        # optional family strip visible (because it is configured) and provide a
-        # compact unavailable state while the next poll retries.
-        payload = {"ok": False, "configured": True, "kids": [], "error": str(exc)[:240]}
+        # Log only safe metadata, not URLs, API keys, response bodies or child data.
+        cause = exc.__cause__ or exc
+        http_status = getattr(cause, "code", None)
+        print(f"Family Center refresh failed stage={stage} type={type(cause).__name__} "
+              f"http={http_status if isinstance(http_status, int) else '-'} "
+              f"elapsed={time.monotonic() - started:.2f}s", flush=True)
+        with _FAMILY_CENTER_CACHE_LOCK:
+            if _FAMILY_CENTER_CACHE is not None and _FAMILY_CENTER_CACHE[1] == cache_key:
+                _FAMILY_CENTER_CACHE = None
+        return {"ok": False, "configured": True, "kids": [], "error": "Family Center refresh failed"}
 
+    # Only complete successes are cached, with their completion timestamp.
+    # A configuration change during the request must not publish old data.
     with _FAMILY_CENTER_CACHE_LOCK:
-        _FAMILY_CENTER_CACHE = (now, cache_key, _deepcopy_json(payload))
+        current = _family_center_config()
+        if (current.get("url"), current.get("apiKey")) != cache_key:
+            return {"ok": False, "configured": True, "kids": [], "error": "Family Center configuration changed"}
+        _FAMILY_CENTER_CACHE = (time.monotonic(), cache_key, _deepcopy_json(payload))
+    elapsed = time.monotonic() - started
+    if elapsed >= 1.5:
+        print(f"Family Center refresh succeeded elapsed={elapsed:.2f}s", flush=True)
     return payload
 
 

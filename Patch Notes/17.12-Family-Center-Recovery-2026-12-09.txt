@@ -1,0 +1,17 @@
+Smart Thermostat 17.12 — Family Center connection recovery
+2026-12-09
+
+Base: Smart-Thermostat-Development at f4e6f1d9b9a97c461acb4439ae49d4512457f84b (17.11).
+
+- Family Center alone now uses a 12-second local client timeout (configurable via SMART_THERMOSTAT_FAMILY_CENTER_CLIENT_TIMEOUT); other API timeouts are unchanged. Upstream timeout remains 4 seconds per request by default.
+- Normal refresh target is 15 seconds after completion. Failed polls retry after 5, 10, 15 seconds, increasing to a maximum of 30 seconds. Actual launch timing depends on existing UI sync/poll scheduling and thermal/modal protection.
+- Transient failures retain the last known child information with an amber RECONNECTING - LAST KNOWN banner. Kid Mode labels retained lock status as LAST: LOCKED or LAST: AVAILABLE. After three consecutive failures or a failed refresh when the last success is at least 60 seconds old, the panel reports FAMILY CENTER UNAVAILABLE and continues retries. Recovery automatically restores live data.
+- Backend caches complete successful responses only, for 10 seconds by default from completion; failed refreshes invalidate the corresponding cached response. Retries bypass cache. Malformed lists are treated as failures, not empty live data. Concurrent upstream requests are prevented. Changed or removed connection credentials invalidate data; pending UI responses from previous connection configurations are ignored.
+- Backend journal logs failure stage, exception type, HTTP status when available, and duration; slow successful requests are logged. Native journal logs consecutive failures and recovery. No API keys or child details are included in the new logs.
+- Family Center is read-only; Kids backend, device restriction policy, HVAC and 17.11 alarm safety logic remain unchanged. No settings migration required. Apply native and backend files together.
+
+Validation: Python compilation passed; 12 Family Center regression tests and 13 existing alarm safety tests passed with mocked requests. Qt rendering and live appliance/server operation not tested in this environment.
+
+Optional diagnostics if connection failures persist:
+  sudo journalctl -u smart-thermostat-backend.service --since '15 minutes ago' --no-pager | grep -i 'Family Center'
+  sudo journalctl -u smart-thermostat-native.service --since '15 minutes ago' --no-pager | grep -i 'Family Center'
