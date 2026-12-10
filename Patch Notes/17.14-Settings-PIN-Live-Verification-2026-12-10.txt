@@ -1,0 +1,13 @@
+17.14 — Settings PIN live verification — December 10, 2026
+Base: 17.13 (install over 17.13; this is an incremental patch).
+
+Observed: LivingroomClimate 17.13 rejected the touchscreen Settings PIN while the primary record, backup record and live /api/config all contained the expected PIN. The runtime log did not establish the exact trigger.
+
+Changes:
+- Settings, Info, secure screen unlock and Alarmo three-second assignment shortcut verify the entered Settings PIN against the local backend asynchronously. No cached/default PIN fallback in the touchscreen. The verified response refreshes the touchscreen config before entering Settings.
+- Distinguish backend/configuration errors from actual wrong PINs; log verification outcome without logging credentials. Preserve original alarm-disarm and per-entry code flows.
+- Count live Settings keypad digits on completed clicks, not both press and recovered release. Prevent concurrent verification and incomplete entry validation.
+- Boot configuration is no longer discarded when thermostat-status retrieval fails; config read timeout increased to five seconds. Skip config-writing Alexa migration if no valid config was loaded. Log startup config outcomes without credentials.
+- New loopback-only verification route uses persisted primary/backup records, read-only. Retains existing factory setup PIN only when both records are absent; existing unreadable files fail closed. No configuration reset or PIN rewrite is part of verification.
+
+Validation: 38 automated tests passed (30 existing, 8 added); Python syntax checked. Qt/Raspberry Pi touchscreen testing not available in this environment. No device configs or credentials packaged.

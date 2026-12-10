@@ -8212,8 +8212,7 @@ class ThermostatScreen(Page):
         if getattr(self, "_alarm_picker_busy", False) or getattr(self, "_alarm_dialog_open", False) or getattr(self, "_alarm_open_refresh_running", False):
             return
         window = self.window()
-        code = window.settings_code()
-        if CodeKeypadDialog.get_code(self, "Settings Locked", "Enter Settings Code", code) is None:
+        if not window.prompt_settings_code(self, "Settings Locked"):
             return
         def allowed():
             return self.isVisible() and getattr(window, "current_name", "Thermostat") == "Thermostat" and not self.kid_mode_active() and not self.screen_control_locked()
@@ -11976,9 +11975,14 @@ class AudioScreen(Page):
 
 
 class CodeKeypadDialog(QDialog):
-    def __init__(self, title: str, subtitle: str = "Enter Code", verify_code: str | None = None, parent=None):
+    verificationCompleted = pyqtSignal(object)
+
+    def __init__(self, title: str, subtitle: str = "Enter Code", verify_code: str | None = None, parent=None, *, verify_callback=None):
         super().__init__(parent)
         self.verify_code = None if verify_code is None else str(verify_code)
+        self.verify_callback = verify_callback
+        self._validating = False
+        self.verificationCompleted.connect(self._verification_completed)
         self.code_buffer = ""
         self.result_code = ""
         self.title_text = title
@@ -12029,14 +12033,19 @@ class CodeKeypadDialog(QDialog):
                 b.setKind("danger")
                 b.clicked.connect(self.reject)
             elif label == "⌫":
-                b.pressed.connect(self.backspace_code)
+                (b.clicked if self.verify_callback else b.pressed).connect(self.backspace_code)
             else:
-                b.pressed.connect(lambda d=label: self.add_code_digit(d))
+                if self.verify_callback:
+                    b.clicked.connect(lambda _checked=False, d=label: self.add_code_digit(d))
+                else:
+                    b.pressed.connect(lambda d=label: self.add_code_digit(d))
             keypad.addWidget(b, row, col)
         root.addLayout(keypad, 1)
         self.render_normal()
 
     def render_normal(self):
+        if self._validating:
+            return
         self.title.setText(
             f"<span style='color:#55f0ff; letter-spacing:3px; font-size:12px; font-weight:900'>{self.title_text.upper()}</span>"
             f"<br><span style='font-size:30px; font-weight:1000; color:#ffffff'>{self.subtitle_text}</span>"
@@ -12062,7 +12071,7 @@ class CodeKeypadDialog(QDialog):
             self.code_display.update()
 
     def add_code_digit(self, digit: str):
-        if len(self.code_buffer) >= 4:
+        if self._validating or len(self.code_buffer) >= 4:
             return
         self.code_buffer += digit
         self.update_code_display()
@@ -12070,14 +12079,53 @@ class CodeKeypadDialog(QDialog):
             QTimer.singleShot(120, self.accept_or_validate)
 
     def backspace_code(self):
+        if self._validating:
+            return
         self.code_buffer = self.code_buffer[:-1]
         self.update_code_display()
 
     def accept_or_validate(self):
+        if self._validating or len(self.code_buffer) != 4 or not self.isVisible():
+            return
+        if self.verify_callback is not None:
+            self._validating = True
+            entered = self.code_buffer
+            self.title.setText("Checking settings code…")
+
+            def worker():
+                try:
+                    result = {"valid": bool(self.verify_callback(entered)), "code": entered}
+                except Exception:
+                    result = {"error": True}
+                try:
+                    self.verificationCompleted.emit(result)
+                except RuntimeError:
+                    pass
+
+            threading.Thread(target=worker, name="settings-pin-verify", daemon=True).start()
+            return
         if self.verify_code is not None and self.code_buffer != self.verify_code:
             self.invalid_code()
             return
         self.result_code = self.code_buffer
+        self.accept()
+
+    def _verification_completed(self, result):
+        self._validating = False
+        if not self.isVisible():
+            return
+        if result.get("error"):
+            self.code_buffer = ""
+            self.update_code_display()
+            self.title.setText("Settings connection error<br>Try again")
+            trace_runtime("settings PIN verification unavailable")
+            return
+        if not result.get("valid"):
+            trace_runtime("settings PIN rejected by backend")
+            self.invalid_code()
+            return
+        self.result_code = result["code"]
+        trace_runtime("settings PIN verified by backend")
         self.accept()
 
     def invalid_code(self):
@@ -12100,8 +12148,8 @@ class CodeKeypadDialog(QDialog):
         QTimer.singleShot(750, self.render_normal)
 
     @staticmethod
-    def get_code(parent, title: str, subtitle: str = "Enter Code", verify_code: str | None = None) -> str | None:
-        dlg = CodeKeypadDialog(title, subtitle, verify_code, parent)
+    def get_code(parent, title: str, subtitle: str = "Enter Code", verify_code: str | None = None, *, verify_callback=None) -> str | None:
+        dlg = CodeKeypadDialog(title, subtitle, verify_code, parent, verify_callback=verify_callback)
         if dlg.exec_() == QDialog.Accepted:
             return dlg.result_code
         return None
@@ -21643,8 +21691,12 @@ class MainWindow(Background):
 
         def worker():
             ready = self.api.wait_until_ready(5)
-            config_record = self.api.get_config_record()
-            thermostat = self.api.thermostat_status()
+            config_record = self.api.get_config_record(timeout=5.0)
+            try:
+                thermostat = self.api.thermostat_status()
+            except Exception:
+                trace_runtime("startup thermostat status unavailable; retaining loaded configuration")
+                thermostat = None
             try:
                 system_info = self.api.get("/api/system/info")
             except Exception:
@@ -21662,12 +21714,19 @@ class MainWindow(Background):
                 if not data.get("ready"):
                     self.toast.show_message("Backend is not responding on 127.0.0.1:8080")
                 record = data.get("configRecord") if isinstance(data.get("configRecord"), dict) else {}
-                self.s.config = record.get("config") or {}
-                thermostat = data.get("thermostat") if isinstance(data.get("thermostat"), dict) else {}
-                self.s.ingest_thermostat(thermostat)
+                loaded_config = record.get("config")
+                if isinstance(loaded_config, dict):
+                    self.s.config = loaded_config
+                    trace_runtime("startup configuration loaded")
+                else:
+                    trace_runtime("startup configuration unavailable")
+                thermostat = data.get("thermostat")
+                if isinstance(thermostat, dict):
+                    self.s.ingest_thermostat(thermostat)
                 self.s.thermostat_schedules()
                 self.s.system_info = data.get("systemInfo") if isinstance(data.get("systemInfo"), dict) else {}
-                self.migrate_alexa_lockout_config()
+                if isinstance(loaded_config, dict):
+                    self.migrate_alexa_lockout_config()
                 self.apply_thermal_protection_state(self.s.thermostat)
                 self.sync_runtime_only()
                 self.sync_visible_page(self.current_name)
@@ -21691,6 +21750,7 @@ class MainWindow(Background):
 
         def failed(error):
             QApplication.restoreOverrideCursor()
+            trace_runtime("startup configuration request failed")
             self.toast.show_message(f"Startup problem: {error}", 6000)
 
         self.run_async("boot-load", worker, done, failed)
@@ -23220,14 +23280,25 @@ class MainWindow(Background):
 
 
 
-    def settings_code(self) -> str:
-        security = self.s.config.get("security") or {}
-        alarm = self.s.config.get("alarm") or {}
-        # Settings access and alarm disarm are separate credentials. Falling
-        # back to alarm.disarmCode made the Settings PIN appear to change after
-        # a reboot whenever security.settingsCode was absent.
-        code = str(security.get("settingsCode") or alarm.get("settingsCode") or "").strip()
-        return code if len(code) == 4 and code.isdigit() else "3762"
+    def prompt_settings_code(self, parent, title: str) -> bool:
+        # A Settings PIN is verified by the loopback backend at the time of
+        # entry. Never use a factory PIN inferred from an empty UI cache.
+        verified_config = {}
+
+        def verify(code):
+            result = self.s.api.verify_settings_pin(code)
+            if result["valid"]:
+                verified_config["config"] = result["config"]
+            return result["valid"]
+
+        entered = CodeKeypadDialog.get_code(parent, title, "Enter Settings Code", verify_callback=verify)
+        if entered is None:
+            return False
+        config = verified_config.get("config")
+        if not isinstance(config, dict):
+            return False
+        self.s.config = config
+        return True
 
     def alarm_disarm_code(self) -> str:
         alarm = self.s.config.get("alarm") or {}
@@ -23838,12 +23909,12 @@ class MainWindow(Background):
             self.set_navigation_locked(True, secure=False, show_toast=True)
             return
         secure = bool(getattr(self, "security_lock_active", False))
-        code = self.settings_code() if secure else self.alarm_disarm_code()
-        if code:
-            title = "Security Lock" if secure else "Screen Locked"
-            prompt = "Enter Settings Code" if secure else "Enter Alarm Disarm Code"
-            entered = CodeKeypadDialog.get_code(self, title, prompt, code)
-            if entered is None:
+        if secure:
+            if not self.prompt_settings_code(self, "Security Lock"):
+                return
+        else:
+            code = self.alarm_disarm_code()
+            if code and CodeKeypadDialog.get_code(self, "Screen Locked", "Enter Alarm Disarm Code", code) is None:
                 return
         self.set_navigation_locked(False, show_toast=True)
 
@@ -24507,12 +24578,9 @@ class MainWindow(Background):
             return
         self._settings_dialog_open = True
         try:
-            settings_code = self.settings_code()
-            if settings_code:
-                entered = CodeKeypadDialog.get_code(self, "Settings Locked", "Enter Settings Code", settings_code)
-                if entered is None:
-                    self._settings_reopen_block_until = time.monotonic() + 1.5
-                    return
+            if not self.prompt_settings_code(self, "Settings Locked"):
+                self._settings_reopen_block_until = time.monotonic() + 1.5
+                return
             if self.current_name == "Thermostat":
                 started = time.monotonic()
                 trace_runtime("settings unlock accepted; constructing thermostat settings dialog")
@@ -24553,13 +24621,10 @@ class MainWindow(Background):
             return
         self._info_dialog_open = True
 
-        settings_code = self.settings_code()
-        if settings_code:
-            entered = CodeKeypadDialog.get_code(self, "Info Locked", "Enter Settings Code", settings_code)
-            if entered is None:
-                self._info_dialog_open = False
-                self._info_reopen_block_until = time.monotonic() + 1.5
-                return
+        if not self.prompt_settings_code(self, "Info Locked"):
+            self._info_dialog_open = False
+            self._info_reopen_block_until = time.monotonic() + 1.5
+            return
 
         self.toast.show_message("Loading panel information…", 1800)
         self.run_async(

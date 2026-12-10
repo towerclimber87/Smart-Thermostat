@@ -3642,6 +3642,32 @@ def _panel_config_payload() -> dict:
 
 
 
+def _verify_settings_pin(payload: object) -> dict:
+    """Verify against persisted configuration, never against a UI snapshot."""
+    entered = payload.get("code") if isinstance(payload, dict) else None
+    if not isinstance(entered, str) or not re.fullmatch(r"[0-9]{4}", entered):
+        return {"ok": True, "valid": False}
+    with _PANEL_CONFIG_LOCK:
+        config = _read_panel_config_record().get("config")
+        if not isinstance(config, dict):
+            # Keep factory setup possible, but never use the factory PIN when
+            # existing configuration files are damaged or unreadable.
+            if PANEL_CONFIG_FILE.exists() or PANEL_CONFIG_BACKUP_FILE.exists():
+                raise RuntimeError("Saved settings configuration is unavailable")
+            config = {}
+            expected = "3762"
+        else:
+            security = config.get("security") or {}
+            expected = str(security.get("settingsCode") or "")
+            if not re.fullmatch(r"[0-9]{4}", expected):
+                raise RuntimeError("Saved settings PIN is unavailable")
+        valid = secrets.compare_digest(entered, expected)
+        result = {"ok": True, "valid": valid}
+        if valid:
+            result["config"] = config
+        return result
+
+
 HOUSE_SYNC_SECTION_SPECS = {
     "blinds": "blinds",
     "lights": "lights",
@@ -17338,11 +17364,11 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/config/alarm", "/api/config", "/api/thermostat/status", "/api/thermostat/control", "/api/thermostat/run-schedule", "/api/system/fetch-update", "/api/system/reboot", "/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-export-usb", "/api/system/config-import", "/api/system/config-import-usb", "/api/hardware/relay", "/api/hardware/rgb", "/api/hardware/release", "/api/hardware/motion", "/api/hardware/temperature-sensors", "/api/screen/lock-status", "/api/screen/lock-control", "/api/ha/covers", "/api/ha/cover/action", "/api/ha/cover/states", "/api/ha/entities", "/api/ha/entity/state", "/api/ha/alexa-lockout/devices", "/api/ha/weather/state", "/api/ha/media_players", "/api/ha/media/action", "/api/ha/media/group", "/api/ha/media/states", "/api/ha/audio/controls", "/api/ha/audio/control_states", "/api/ha/audio/control/action", "/api/ha/audio/switch_states", "/api/ha/audio/switch/action", "/api/ha/alarm/states", "/api/ha/alarm/action", "/api/ha/binary_sensor/states", "/api/ha/light/states", "/api/ha/light/action", "/api/ha/room/states", "/api/ha/room/action", "/api/device-internet/config", "/api/device-internet/config/sync", "/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync", "/api/sync/thermostats", "/api/sync/apply", "/api/house-sync/apply", "/api/sync/dispatch", "/api/sync/arm", "/api/assistant/process", "/api/assistant/playback", "/api/assistant/config", "/api/assistant/knowledge", "/api/settings/web", "/api/settings/web/room", "/api/settings/house-sync", "/api/ha/connection"}:
+        if path not in {"/api/security/settings/verify", "/api/config/alarm", "/api/config", "/api/thermostat/status", "/api/thermostat/control", "/api/thermostat/run-schedule", "/api/system/fetch-update", "/api/system/reboot", "/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-export-usb", "/api/system/config-import", "/api/system/config-import-usb", "/api/hardware/relay", "/api/hardware/rgb", "/api/hardware/release", "/api/hardware/motion", "/api/hardware/temperature-sensors", "/api/screen/lock-status", "/api/screen/lock-control", "/api/ha/covers", "/api/ha/cover/action", "/api/ha/cover/states", "/api/ha/entities", "/api/ha/entity/state", "/api/ha/alexa-lockout/devices", "/api/ha/weather/state", "/api/ha/media_players", "/api/ha/media/action", "/api/ha/media/group", "/api/ha/media/states", "/api/ha/audio/controls", "/api/ha/audio/control_states", "/api/ha/audio/control/action", "/api/ha/audio/switch_states", "/api/ha/audio/switch/action", "/api/ha/alarm/states", "/api/ha/alarm/action", "/api/ha/binary_sensor/states", "/api/ha/light/states", "/api/ha/light/action", "/api/ha/room/states", "/api/ha/room/action", "/api/device-internet/config", "/api/device-internet/config/sync", "/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync", "/api/sync/thermostats", "/api/sync/apply", "/api/house-sync/apply", "/api/sync/dispatch", "/api/sync/arm", "/api/assistant/process", "/api/assistant/playback", "/api/assistant/config", "/api/assistant/knowledge", "/api/settings/web", "/api/settings/web/room", "/api/settings/house-sync", "/api/ha/connection"}:
             self.send_error(404, "Not found")
             return
 
-        if path in {"/api/config", "/api/config/alarm"} and not _request_client_is_loopback(self):
+        if path in {"/api/config", "/api/config/alarm", "/api/security/settings/verify"} and not _request_client_is_loopback(self):
             return _json(self, 403, {"ok": False, "error": "Panel configuration is local-only."})
 
         try:
@@ -17430,6 +17456,12 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                     return _json(self, 200, _web_room_settings_update(payload))
                 except (ValueError, TypeError) as exc:
                     return _json(self, 409, {"ok": False, "error": str(exc)})
+
+            if path == "/api/security/settings/verify":
+                try:
+                    return _json(self, 200, _verify_settings_pin(payload))
+                except RuntimeError:
+                    return _json(self, 503, {"ok": False, "error": "Saved settings configuration is unavailable"})
 
             if path == "/api/config/alarm":
                 if not isinstance(payload, dict):

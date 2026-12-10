@@ -76,8 +76,16 @@ class ApiClient:
                 time.sleep(0.5)
         return False
 
-    def get_config_record(self) -> dict[str, Any]:
-        return self.get("/api/config")
+    def verify_settings_pin(self, code: str) -> dict[str, Any]:
+        result = self.post("/api/security/settings/verify", {"code": code}, timeout=5.0)
+        if not isinstance(result, dict) or result.get("ok") is not True or type(result.get("valid")) is not bool:
+            raise ApiError("Settings verification unavailable")
+        if result["valid"] and not isinstance(result.get("config"), dict):
+            raise ApiError("Settings configuration unavailable")
+        return result
+
+    def get_config_record(self, *, timeout: float | None = None) -> dict[str, Any]:
+        return self.get("/api/config", timeout=timeout)
 
     def save_config(self, config: dict[str, Any], *, authoritative_external_air: bool = False, authoritative_alarm_code: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {"config": config}
