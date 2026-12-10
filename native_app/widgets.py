@@ -776,7 +776,8 @@ class HoldCard(GlassPanel):
 
     def _fire_hold(self):
         self._held_fired = True
-        self.held.emit()
+        if not getattr(self, "hold_on_release", False):
+            self.held.emit()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -784,6 +785,13 @@ class HoldCard(GlassPanel):
             self._press_started_inside = self.rect().contains(event.pos())
             self._timer.start()
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if getattr(self, "hold_on_release", False) and not self.rect().contains(event.pos()):
+            self._timer.stop()
+            self._press_started_inside = False
+            self._held_fired = True  # cancel the tap too
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if self._timer.isActive():
@@ -800,6 +808,9 @@ class HoldCard(GlassPanel):
                 ).contains(QPointF(event.pos()))
             )
         )
+        if (getattr(self, "hold_on_release", False) and event.button() == Qt.LeftButton
+                and self._held_fired and self._press_started_inside and inside_or_touch_slop):
+            QTimer.singleShot(0, self.held.emit)
         if event.button() == Qt.LeftButton and not self._held_fired and inside_or_touch_slop:
             # The whole card is the tap target.  RoomControlCard uses this signal
             # for its on/off action; long-press remains reserved for assignment.

@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_DIR="${SMART_THERMOSTAT_UPDATE_APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$APP_DIR"
+if [[ "$(id -u)" -ne 0 ]]; then
+  exec sudo env SMART_THERMOSTAT_UPDATE_APP_DIR="$APP_DIR" /bin/bash "${BASH_SOURCE[0]}" "$@"
+fi
 
 APP_USER="${SUDO_USER:-}"
 if [[ -z "$APP_USER" || "$APP_USER" == "root" ]]; then
@@ -58,11 +61,11 @@ try:
         except Exception:
             continue
 except Exception as exc:
-    print(f'Could not inspect legacy USB mounts: {exc}')
+    raise RuntimeError(f'Could not inspect legacy USB mounts: {exc}') from exc
 for mount in sorted(mounts, key=lambda p: len(str(p)), reverse=True):
     print(f'Unmounting legacy USB mount: {mount}')
-    subprocess.run(['umount', str(mount)], check=False)
-shutil.rmtree(root, ignore_errors=True)
+    subprocess.run(['umount', str(mount)], check=True)
+shutil.rmtree(root)
 PY_CLEANUP
 }
 
@@ -91,37 +94,74 @@ repair_data_permissions() {
   find "$APP_DIR/data" -maxdepth 1 -type f -name '*.tmp' -delete 2>/dev/null || true
 }
 
-ts="$(date +%F-%H%M%S)"
-backup_dir="$BACKUP_ROOT/$ts"
-mkdir -p "$backup_dir"
-cleanup_legacy_usb_mounts
-repair_data_permissions
-for file in panel-config.json panel-config.backup.json thermostat-state.json thermostat-schedules.json thermostat-schedules.backup.json hvac-history.json; do
-  if [[ -f "data/$file" ]]; then
-    cp -av "data/$file" "$backup_dir/$file"
-  fi
-done
+# Fetch before pausing HVAC / touchscreen services, minimizing downtime.
+# Runtime settings must never be shipped in the incoming code revision.
+run_as_app_user git fetch origin Development
+if [[ -n "$(run_as_app_user git ls-tree -r --name-only origin/Development -- data/)" ]]; then
+  echo "Refusing update: remote revision contains device-local data/ files" >&2
+  exit 1
+fi
 
-# Git reset/clean is run as the panel user. Repair data ownership first so Git
-# can unlink tracked data files that may have been made root-owned by a previous
-# sudo restore.
+old_umask=$(umask)
+umask 077
+mkdir -p "$BACKUP_ROOT"
+backup_dir="$(mktemp -d "$BACKUP_ROOT/$(date +%F-%H%M%S)-XXXXXX")"
+restore_required=0
+services_paused=0
+restore_data() {
+  mkdir -p data || return 1
+  cp -a "$backup_dir/data/." data/ || return 1
+  diff -qr "$backup_dir/data" data || return 1
+  sync || return 1
+}
+finish_update() {
+  local rc=$?
+  trap - EXIT
+  if (( rc != 0 )); then
+    echo "Update failed (exit $rc). Settings backup: $backup_dir" >&2
+    if (( restore_required )); then
+      if ! restore_data; then
+        echo "ERROR: settings restore could not be verified; services remain stopped. Recover from $backup_dir/data" >&2
+        exit "$rc"
+      fi
+      repair_data_permissions
+    fi
+    if (( services_paused )); then
+      systemctl start smart-thermostat-backend.service smart-thermostat-native.service || true
+    fi
+  fi
+  exit "$rc"
+}
+trap finish_update EXIT
+services_paused=1
+systemctl stop smart-thermostat-native.service
+systemctl stop smart-thermostat-backend.service
+cleanup_legacy_usb_mounts
+mkdir -p data "$backup_dir/data"
+# Capture everything, including independently persisted shared settings and
+# any future configuration files. Do not clean or mutate data before backup.
+cp -a data/. "$backup_dir/data/"
+diff -qr data "$backup_dir/data"
+sync
+echo "Verified settings backup: $backup_dir/data"
+
+restore_required=1
 repair_data_permissions
 configure_git_deploy_exclusions
-run_as_app_user git fetch origin Development
 run_as_app_user git reset --hard origin/Development
-cleanup_legacy_usb_mounts
-repair_data_permissions
-run_as_app_user git clean -fd
+run_as_app_user git clean -fd -e /data/
 rm -rf "$APP_DIR/Supporting"
-
-mkdir -p data
-if compgen -G "$backup_dir/*" >/dev/null; then
-  cp -av "$backup_dir/." data/.
-fi
+restore_data
+restore_required=0
 repair_data_permissions
 chmod +x scripts/*.sh
-sudo ./scripts/install-native.sh
-sudo systemctl daemon-reload
-sudo systemctl restart smart-thermostat-backend.service smart-thermostat-native.service
+umask "$old_umask"
+# install-native already starts the services after configuration is restored.
+if [[ "$(id -u)" -eq 0 ]]; then
+  ./scripts/install-native.sh
+else
+  sudo ./scripts/install-native.sh
+fi
+services_paused=0
 sleep 8
 systemctl status smart-thermostat-backend.service smart-thermostat-native.service --no-pager -l

@@ -5373,6 +5373,60 @@ class KidDeviceLockCard(QWidget):
 
 
 
+def alarm_assignment_label(state):
+    selected = state.ha().get("alarmEntity") or {}
+    return str(selected.get("entityId") or selected.get("entity_id") or "Not assigned")
+
+
+def open_alarm_entity_picker(owner, run, on_saved, still_allowed):
+    """One picker for Security settings and the right-hand tile. No alarm actions."""
+    if getattr(owner, "_alarm_picker_busy", False):
+        return
+    owner._alarm_picker_busy = True
+    state = owner.s
+    payload = state.ha_payload({"domains": ["alarm_control_panel"]})
+    def failed(error):
+        owner._alarm_picker_busy = False
+        if owner.isVisible():
+            QMessageBox.warning(owner, "Alarm entity", str(error))
+
+    def loaded(result):
+        if not still_allowed():
+            owner._alarm_picker_busy = False
+            return
+        entities = [item for item in (result.get("entities") or []) if isinstance(item, dict)
+                    and str(item.get("entityId") or "").startswith("alarm_control_panel.")]
+        if not entities:
+            failed("No alarm panels found in Home Assistant. Existing assignment was not changed.")
+            return
+        dialog = EntityPickerDialog("Assign Alarm System", entities, owner)
+        current = alarm_assignment_label(state)
+        for row in range(dialog.list.count()):
+            item = dialog.list.item(row)
+            if (item.data(Qt.UserRole) or {}).get("entityId") == current:
+                dialog.list.setCurrentItem(item)
+                break
+        chosen = []
+        dialog.selected.connect(chosen.append)
+        if dialog.exec_() != QDialog.Accepted or not chosen or not still_allowed():
+            owner._alarm_picker_busy = False
+            return
+        eid = chosen[-1].get("entityId")
+        def saved(record):
+            owner._alarm_picker_busy = False
+            ha = state.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
+            ha["alarmEntity"] = record["alarmEntity"]
+            ha["alarmAvailableEntities"] = record["alarmAvailableEntities"]
+            # Invalidate earlier in-flight state requests, including same-ID reassignments.
+            state._alarm_last_request = time.monotonic()
+            state._alarm_live_key = None
+            state._alarm_live = {}
+            state.alarm_state_refreshed_at = 0.0
+            on_saved()
+        run("alarm-assign-save", lambda: state.api.post("/api/config/alarm", {"entityId": eid}, timeout=12), saved, failed)
+    run("alarm-assign-load", lambda: state.api.post("/api/ha/entities", payload, timeout=12), loaded, failed)
+
+
 class ThermostatScreen(Page):
     def __init__(self, app_state: AppState, parent=None):
         super().__init__(app_state, parent)
@@ -5501,7 +5555,10 @@ class ThermostatScreen(Page):
             hold_ms=1000,
             press_feedback=True,
         )
-        self.alarm_card = InfoTile("Alarmo", "UNKNOWN", "盾", good=False)
+        self.alarm_card = InfoTile("Alarmo", "UNKNOWN", "盾", good=False, hold_ms=3000, press_feedback=True)
+        self.alarm_card.hold_on_release = True
+        self.alarm_card._timer.setTimerType(Qt.PreciseTimer)
+        self.alarm_card.setToolTip("Tap for alarm controls; hold 3 seconds to assign an alarm entity")
         self.kid_device_lock_card = KidDeviceLockCard(self)
         self.family_center_panel = FamilyCenterStatusPanel(self)
         self._door_action_pending = False
@@ -5684,6 +5741,7 @@ class ThermostatScreen(Page):
         self.dial.targetChanged.connect(self.set_target_from_dial)
         # Doors already show their live state on the tile; no extra source toast is needed.
         self.alarm_card.clicked.connect(self.show_alarm_dialog)
+        self.alarm_card.held.connect(self.choose_alarm_entity)
 
         self.fx_phase = 0
         # Cache the full-screen procedural environment layer. The cache is
@@ -8141,15 +8199,33 @@ class ThermostatScreen(Page):
             return
         entity = self.cached_alarm_entity()
         state = str(entity.get("state") or "unknown").lower()
-        self.alarm_card.setValue(state.upper())
+        self.alarm_card.setValue(state.upper() if entity.get("entityId") else "NOT ASSIGNED")
         self.alarm_card.setAlarmState(state)
 
     def mark_alarm_state_checking(self):
         self.alarm_card.setValue("CHECKING")
         self.alarm_card.setAlarmState("checking")
 
+    def choose_alarm_entity(self):
+        if self.kid_mode_active() or self.reject_locked_control() or not self.isVisible():
+            return
+        if getattr(self, "_alarm_picker_busy", False) or getattr(self, "_alarm_dialog_open", False) or getattr(self, "_alarm_open_refresh_running", False):
+            return
+        window = self.window()
+        code = window.settings_code()
+        if CodeKeypadDialog.get_code(self, "Settings Locked", "Enter Settings Code", code) is None:
+            return
+        def allowed():
+            return self.isVisible() and getattr(window, "current_name", "Thermostat") == "Thermostat" and not self.kid_mode_active() and not self.screen_control_locked()
+        def saved():
+            self.restore_alarm_card_from_cache()
+            self.requestToast.emit("Alarm entity saved")
+            QTimer.singleShot(0, window.refresh_alarm_state)
+        if allowed():
+            open_alarm_entity_picker(self, self.run_async, saved, allowed)
+
     def show_alarm_dialog(self):
-        if self.kid_mode_active() or not self.isVisible() or getattr(self.window(), "current_name", "Thermostat") != "Thermostat":
+        if getattr(self, "_alarm_picker_busy", False) or self.kid_mode_active() or not self.isVisible() or getattr(self.window(), "current_name", "Thermostat") != "Thermostat":
             return
         """Confirm live HA state before exposing any alarm control.
 
@@ -16976,6 +17052,11 @@ class SettingsDialog(QDialog):
         return field
 
 
+    def choose_alarm_entity(self):
+        def saved():
+            self.alarm_assignment_field.setText(alarm_assignment_label(self.s))
+        open_alarm_entity_picker(self, self.run_settings_write, saved, self.isVisible)
+
     def edit_security_code(self):
         code = CodeKeypadDialog.get_code(self, "Security Code", "New 4-Digit Code")
         if code is None:
@@ -17000,7 +17081,7 @@ class SettingsDialog(QDialog):
 
         self.run_settings_write(
             "security-code",
-            lambda: self.s.api.save_config(config_snapshot),
+            lambda: self.s.api.save_config(config_snapshot, authoritative_alarm_code=True),
             done,
             failed,
         )
@@ -19710,6 +19791,13 @@ class SettingsDialog(QDialog):
         code_grid.addWidget(self.settings_code_field, 1, 1)
         code_grid.setColumnStretch(0, 1)
         code_grid.setColumnStretch(1, 1)
+        self.alarm_assignment_field = QLabel(alarm_assignment_label(self.s))
+        self.alarm_assignment_field.setWordWrap(True)
+        code_grid.addWidget(QLabel("Alarm system entity"), 2, 0, 1, 2)
+        code_grid.addWidget(self.alarm_assignment_field, 3, 0)
+        choose_alarm = RoundButton("Choose Entry", active=True, min_h=32)
+        choose_alarm.clicked.connect(self.choose_alarm_entity)
+        code_grid.addWidget(choose_alarm, 3, 1)
 
         unit = self.add_section("Thermostat Unit", 6, 2, 1, 2)
         unit_row = QHBoxLayout()

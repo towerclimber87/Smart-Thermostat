@@ -2793,11 +2793,20 @@ def _panel_config_record_from_path(path: Path) -> dict | None:
     if not isinstance(raw, dict):
         return None
 
-    version = int(raw.get("version", 1) or 1)
-    updated_at = int(raw.get("updatedAt", 0) or 0)
-    config = _normalize_panel_config(raw.get("config"))
-    if config is None and any(key in raw for key in ("thermostat", "alarm", "security", "blinds", "lights", "integrations")):
-        config = _normalize_panel_config(raw)
+    try:
+        version = int(raw.get("version", 1) or 1)
+        updated_at = int(raw.get("updatedAt", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    source = raw.get("config")
+    if not isinstance(source, dict) and any(key in raw for key in ("thermostat", "alarm", "security", "blinds", "lights", "integrations")):
+        source = raw
+    # A syntactically valid but empty config is not a known-good backup.
+    if not isinstance(source, dict) or not any(isinstance(source.get(key), dict) and source[key] for key in (
+        "thermostat", "alarm", "security", "blinds", "lights", "integrations", "audio", "hardware", "display", "roomControl"
+    )):
+        return None
+    config = _normalize_panel_config(source)
     if not isinstance(config, dict):
         return None
     return {"version": version, "updatedAt": updated_at, "config": config}
@@ -2890,7 +2899,36 @@ def _preserve_newer_room_code_policies(candidate: dict, existing_config: dict) -
                     incoming_control.pop(field, None)
 
 
-def _write_panel_config_record(config: dict, *, allow_external_air_source_change: bool = False) -> dict:
+def _preserve_panel_settings(candidate: dict, existing: dict, *, alarm_selection=False, alarm_code=False):
+    """Keep omitted sections and explicitly owned alarm fields on ordinary saves."""
+    for key, value in existing.items():
+        if key not in candidate or (isinstance(value, dict) and not isinstance(candidate.get(key), dict)):
+            candidate[key] = _deepcopy_json(value)
+    old_integrations = existing.get("integrations") or {}
+    integrations = candidate.setdefault("integrations", {})
+    if isinstance(old_integrations, dict) and isinstance(integrations, dict):
+        for key, value in old_integrations.items():
+            if key not in integrations or (isinstance(value, dict) and not isinstance(integrations[key], dict)):
+                integrations[key] = _deepcopy_json(value)
+        old_ha = old_integrations.get("homeAssistant") or {}
+        ha = integrations.setdefault("homeAssistant", {})
+        if isinstance(old_ha, dict) and isinstance(ha, dict):
+            for key, value in old_ha.items():
+                if key != "alexaLockoutEntities":  # deliberately removed by the existing migration
+                    ha.setdefault(key, _deepcopy_json(value))
+            if not alarm_selection:
+                for key in ("alarmEntity", "alarmAvailableEntities"):
+                    if key in old_ha:
+                        ha[key] = _deepcopy_json(old_ha[key])
+    old_alarm = existing.get("alarm") or {}
+    alarm = candidate.setdefault("alarm", {})
+    if not alarm_code and isinstance(old_alarm, dict) and isinstance(alarm, dict) and "disarmCode" in old_alarm:
+        alarm["disarmCode"] = old_alarm["disarmCode"]
+
+
+def _write_panel_config_record(config: dict, *, allow_external_air_source_change: bool = False,
+                               allow_alarm_selection: bool = False, allow_alarm_code: bool = False,
+                               full_restore: bool = False) -> dict:
     with _PANEL_CONFIG_LOCK:
         primary = _panel_config_record_from_path(PANEL_CONFIG_FILE)
         backup = _panel_config_record_from_path(PANEL_CONFIG_BACKUP_FILE)
@@ -2906,6 +2944,9 @@ def _write_panel_config_record(config: dict, *, allow_external_air_source_change
         incoming_security = candidate.get("security") if isinstance(candidate.get("security"), dict) else {}
         incoming_code = str(incoming_security.get("settingsCode") or "").strip()
         existing_config = existing.get("config") if isinstance(existing.get("config"), dict) else {}
+
+        if not full_restore:
+            _preserve_panel_settings(candidate, existing_config, alarm_selection=allow_alarm_selection, alarm_code=allow_alarm_code)
 
         # Kid Mode is owned by the live thermostat record. A Settings dialog or
         # browser page can hold an older panel-config snapshot and save it after
@@ -4124,7 +4165,7 @@ def _settings_entity_catalog() -> tuple[dict[str, list[dict]], dict[str, dict], 
     for key in (
         "currentTempEntity", "outdoorTempEntity", "weatherEntity",
         "externalHeatControlEntity", "externalCoolControlEntity", "externalFanControlEntity",
-        "doorEntity",
+        "doorEntity", "alarmEntity",
     ):
         add(ha.get(key))
     add(ha.get("selectedMediaPlayerId"))
@@ -4133,7 +4174,7 @@ def _settings_entity_catalog() -> tuple[dict[str, list[dict]], dict[str, dict], 
     for key in (
         "currentTempAvailableEntities", "weatherAvailableEntities",
         "externalAirControlAvailableEntities", "doorAvailableEntities",
-        "pauseFunctionAvailableEntities", "personAvailableEntities",
+        "pauseFunctionAvailableEntities", "personAvailableEntities", "alarmAvailableEntities",
     ):
         values = ha.get(key)
         if isinstance(values, list):
@@ -4189,6 +4230,7 @@ def _settings_entity_catalog() -> tuple[dict[str, list[dict]], dict[str, dict], 
         "switches": [],
         "brightnessTriggers": [],
         "mediaPlayers": [],
+        "alarms": [],
     }
     for item in by_id.values():
         domain = item.get("domain")
@@ -4208,6 +4250,8 @@ def _settings_entity_catalog() -> tuple[dict[str, list[dict]], dict[str, dict], 
             groups["brightnessTriggers"].append(item)
         if domain == "media_player":
             groups["mediaPlayers"].append(item)
+        if domain == "alarm_control_panel":
+            groups["alarms"].append(item)
         if domain == "climate" and item.get("entityId") in sync_allowed:
             groups["syncThermostats"].append(item)
     for values in groups.values():
@@ -4453,6 +4497,7 @@ def _config_settings_current() -> dict:
         "temperatureSensors": _temperature_sensor_config(),
         "audioSettings": {**_settings_audio_current(config),
                           "selectedMediaPlayerId": str(ha.get("selectedMediaPlayerId") or "")},
+        "alarmEntityId": _settings_entity_id(ha.get("alarmEntity")),
         "disarmCode": str(alarm.get("disarmCode") or ""),
         "settingsCode": str(security.get("settingsCode") or ""),
     }
@@ -4736,6 +4781,26 @@ def _ha_connection_settings_payload() -> dict:
             "connected": bool(str(ha.get("url") or "").strip() and str(ha.get("token") or "").strip())}
 
 
+def _alarm_assignment_payload(payload: dict) -> dict:
+    eid = str(payload.get("entityId") or "").strip()
+    if not re.fullmatch(r"alarm_control_panel\.[a-z0-9_]+", eid):
+        raise ValueError("Select a Home Assistant alarm entity")
+    url, token = _ha_credentials_from_panel_config()
+    if not url or not token:
+        raise ValueError("Home Assistant is not configured")
+    selected = _fetch_ha_alarm_state(url, token, eid)
+    with _PANEL_CONFIG_LOCK:
+        if (url, token) != _ha_credentials_from_panel_config():
+            raise ValueError("Home Assistant connection changed; reopen the picker")
+        config = _deepcopy_json(_read_panel_config_record().get("config") or {})
+        ha = config.setdefault("integrations", {}).setdefault("homeAssistant", {})
+        ha["alarmEntity"] = selected
+        ha["alarmAvailableEntities"] = _settings_prepend_entity(ha.get("alarmAvailableEntities"), selected)
+        record = _write_panel_config_record(config, allow_alarm_selection=True)
+    return {"ok": True, "alarmEntity": record["config"]["integrations"]["homeAssistant"]["alarmEntity"],
+            "alarmAvailableEntities": record["config"]["integrations"]["homeAssistant"]["alarmAvailableEntities"]}
+
+
 def _ha_connection_settings_save(payload: dict) -> dict:
     """Verify new HA credentials before saving; do not expose them in responses."""
     if not isinstance(payload, dict):
@@ -4927,7 +4992,18 @@ def _config_settings_save(payload: dict) -> dict:
     audio["autoNavigate"] = bool(audio_settings.get("autoNavigate"))
     audio["groups"] = _deepcopy_json(audio_settings.get("groups") or [])
     audio["presets"] = _deepcopy_json(audio_settings.get("presets") or {})
-    alarm["disarmCode"] = _settings_code(values, "disarmCode", str(alarm.get("disarmCode") or ""))
+    alarm_selection_changed = bool(values.get("alarmEntityChanged"))
+    alarm_code_changed = bool(values.get("alarmCodeChanged"))
+    if alarm_selection_changed:
+        eid = str(values.get("alarmEntityId") or "").strip()
+        if not re.fullmatch(r"alarm_control_panel\.[a-z0-9_]+", eid):
+            raise ValueError("Select a Home Assistant alarm entity")
+        url, token = _ha_credentials_from_panel_config()
+        selected = _fetch_ha_alarm_state(url, token, eid)
+        ha["alarmEntity"] = selected
+        ha["alarmAvailableEntities"] = _settings_prepend_entity(ha.get("alarmAvailableEntities"), selected)
+    if alarm_code_changed:
+        alarm["disarmCode"] = _settings_code(values, "disarmCode", str(alarm.get("disarmCode") or ""))
     security["settingsCode"] = _settings_code(values, "settingsCode", str(security.get("settingsCode") or ""))
 
     if current_temp_entity:
@@ -5020,11 +5096,11 @@ def _config_settings_save(payload: dict) -> dict:
 
     # Validate and commit only after every field has been normalized. If the
     # thermostat write unexpectedly fails, restore the prior config record.
-    saved_config = _write_panel_config_record(config, allow_external_air_source_change=True)
+    saved_config = _write_panel_config_record(config, allow_external_air_source_change=True, allow_alarm_selection=alarm_selection_changed, allow_alarm_code=alarm_code_changed)
     try:
         thermostat_result = _handle_thermostat_update(thermostat_changes)
     except Exception:
-        _write_panel_config_record(old_config, allow_external_air_source_change=True)
+        _write_panel_config_record(old_config, allow_external_air_source_change=True, allow_alarm_selection=alarm_selection_changed, allow_alarm_code=alarm_code_changed)
         raise
 
     _LOCAL_TEMP_SENSOR_CONFIG_CACHE["mtimeNs"] = None
@@ -5403,7 +5479,7 @@ def _config_transfer_html(server_port: int | str | None = None) -> str:
         <div class="settings-section"><h3>Person Tracking</h3><div class="field"><label>People shown on the main screen</label><select id="ts-tracked-people" multiple></select></div></div>
         <div class="settings-section"><h3>Outside Temperature</h3><div class="field"><label>Home Assistant sensor/weather entity</label><input id="ts-outdoor-entity" type="text" list="outdoor-entities" placeholder="sensor... or weather..."></div></div>
         <div class="settings-section"><h3>Thermostat Unit</h3><div class="form-grid"><div class="field"><label>Thermostat name</label><input id="ts-name" type="text" maxlength="80"></div><div class="field"><label>Fan mode</label><select id="ts-fan"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select></div></div></div>
-        <div class="settings-section"><h3>Security Codes</h3><div class="form-grid"><div class="field"><label>Alarm disarm code</label><input id="ts-disarm-code" type="password" inputmode="numeric" maxlength="4"></div><div class="field"><label>Settings access code</label><input id="ts-settings-code" type="password" inputmode="numeric" maxlength="4"></div></div></div>
+        <div class="settings-section"><h3>Security Codes</h3><div class="form-grid"><div class="field full"><label>Alarm system entity</label><select id="ts-alarm-entity"></select><span class="hint">Choose the alarm panel used by the touchscreen.</span></div><div class="field"><label>Alarm disarm code</label><input id="ts-disarm-code" type="password" inputmode="numeric" maxlength="4"></div><div class="field"><label>Settings access code</label><input id="ts-settings-code" type="password" inputmode="numeric" maxlength="4"></div></div></div>
         <div class="settings-section full"><h3>Screen Settings</h3><div class="form-grid"><div class="field"><label>Screen rotation</label><select id="ts-orientation"><option value="upright">Upright</option><option value="upside_down">Upside Down</option></select></div><div class="field"><label>Timeout adjustment step</label><select id="ts-screen-step"><option value="1">1 minute</option><option value="5">5 minutes</option></select></div><div class="field"><label class="check"><input id="ts-screen-inactivity" type="checkbox">Inactivity auto off</label><input id="ts-screen-inactivity-min" type="number" min="1" max="720" placeholder="Minutes"></div><div class="field"><label class="check"><input id="ts-screen-motion-sleep" type="checkbox">No-motion auto off</label><input id="ts-screen-motion-sleep-min" type="number" min="1" max="720" placeholder="Minutes"></div><div class="field"><label class="check"><input id="ts-screen-motion-wake" type="checkbox">Motion auto on</label></div><div class="field"><label>Normal brightness %</label><input id="ts-brightness-normal" type="number" min="8" max="100" step="1"></div><div class="field"><label class="check"><input id="ts-brightness-time-enabled" type="checkbox">Time-based brightness</label></div><div class="field"><label>Time brightness %</label><input id="ts-brightness-time-percent" type="number" min="8" max="100" step="1"></div><div class="field"><label>From</label><input id="ts-brightness-start" type="time"></div><div class="field"><label>Until</label><input id="ts-brightness-end" type="time"></div></div><div class="subsection-title">Home Assistant Brightness Rules</div><div class="button-row"><button id="ts-brightness-add" type="button" class="secondary">Add Entity Rule</button></div><div id="ts-brightness-rules" class="rule-list"></div><span class="hint">If multiple rules match, the lowest brightness wins. The same entity can have separate ON and OFF rules.</span></div>
       </div>
       <datalist id="temperature-entities"></datalist><datalist id="outdoor-entities"></datalist><datalist id="air-control-entities"></datalist><datalist id="door-entities"></datalist>
@@ -5648,7 +5724,7 @@ function setThermostatForm(s,e,telemetry) {{
   qs('ts-name').value=s.name||''; qs('ts-fan').value=s.fan||'auto'; qs('ts-kid-mode').checked=!!s.kidMode; qs('ts-orientation').value=s.screenOrientation||'upright'; qs('ts-away-heat').value=s.awayHeat; qs('ts-away-cool').value=s.awayCool; qs('ts-intimacy-temp').value=s.intimacyHoldTargetTemp;
   qs('ts-cool-min').value=s.coolMin; qs('ts-cool-max').value=s.coolMax; qs('ts-heat-min').value=s.heatMin; qs('ts-heat-max').value=s.heatMax; qs('ts-safety-low').value=s.safetyLow; qs('ts-safety-high').value=s.safetyHigh; qs('ts-cool-switch').value=s.autoCoolOutdoorTarget; qs('ts-heat-switch').value=s.autoHeatOutdoorTarget; qs('ts-heat-lock').checked=!!s.heatLocked; qs('ts-cool-lock').checked=!!s.coolLocked;
   qs('ts-auto-delay').value=s.autoChangeoverHours; qs('ts-manual-delay').value=s.manualChangeoverMinutes; qs('ts-cool-fan').value=s.coolFanRemainOnMinutes; qs('ts-differential').value=s.temperatureDifferential; qs('ts-heat-runtime').value=s.heatMinimumRuntimeMinutes; qs('ts-cool-runtime').value=s.coolMinimumRuntimeMinutes;
-  qs('ts-room-mode').value=s.roomTempControlMode||'internal'; qs('ts-heat-mode').value=s.heatControlMode||'internal'; qs('ts-cool-mode').value=s.coolControlMode||'internal'; qs('ts-fan-mode').value=s.fanControlMode||'internal'; qs('ts-room-entity').value=s.currentTempEntityId||''; qs('ts-heat-entity').value=s.externalHeatEntityId||''; qs('ts-cool-entity').value=s.externalCoolEntityId||''; qs('ts-fan-entity').value=s.externalFanEntityId||''; qs('ts-outdoor-entity').value=s.outdoorTempEntityId||''; window.doorIds=[...(s.doorEntityIds|| (s.doorEntityId?[s.doorEntityId]:[]))];renderDoorRows();qs('ts-door-delay').value=s.doorPauseDurationMinutes;qs('ts-door-limit').value=s.doorMaxResumesPerHour??0; qs('ts-disarm-code').value=s.disarmCode||''; qs('ts-settings-code').value=s.settingsCode||'';
+  qs('ts-room-mode').value=s.roomTempControlMode||'internal'; qs('ts-heat-mode').value=s.heatControlMode||'internal'; qs('ts-cool-mode').value=s.coolControlMode||'internal'; qs('ts-fan-mode').value=s.fanControlMode||'internal'; qs('ts-room-entity').value=s.currentTempEntityId||''; qs('ts-heat-entity').value=s.externalHeatEntityId||''; qs('ts-cool-entity').value=s.externalCoolEntityId||''; qs('ts-fan-entity').value=s.externalFanEntityId||''; qs('ts-outdoor-entity').value=s.outdoorTempEntityId||''; window.doorIds=[...(s.doorEntityIds|| (s.doorEntityId?[s.doorEntityId]:[]))];renderDoorRows();qs('ts-door-delay').value=s.doorPauseDurationMinutes;qs('ts-door-limit').value=s.doorMaxResumesPerHour??0; qs('ts-disarm-code').value=s.disarmCode||''; window.loadedAlarmCode=qs('ts-disarm-code').value; window.loadedAlarmEntity=s.alarmEntityId||''; const alarmSelect=qs('ts-alarm-entity'); const alarmChoices=[new Option('Select alarm entity','')]; for(const item of (e.alarms||[])){{alarmChoices.push(new Option((item.name||item.entityId)+' — '+item.entityId,item.entityId));}} if(window.loadedAlarmEntity&&!alarmChoices.some(x=>x.value===window.loadedAlarmEntity))alarmChoices.push(new Option(window.loadedAlarmEntity,window.loadedAlarmEntity)); alarmSelect.replaceChildren(...alarmChoices);alarmSelect.value=window.loadedAlarmEntity; qs('ts-settings-code').value=s.settingsCode||'';
   qs('ts-family-url').value=s.familyCenterUrl||''; qs('ts-family-key').value=''; qs('ts-family-display-scale').value=s.familyCenterDisplayScalePercent||100; qs('ts-family-clear-key').checked=false; qs('ts-family-key-status').textContent=s.familyCenterApiKeyConfigured?'API key is saved. Leave this blank to keep it.':'No API key is saved yet.';
   fillDatalist('temperature-entities',e.temperature||[]); fillDatalist('outdoor-entities',e.outdoor||[]); fillDatalist('air-control-entities',e.airControls||[]); fillDatalist('door-entities',e.doors||[]); fillMulti('ts-auto-away-people',e.people||[],s.autoAwayPersonIds); fillMulti('ts-tracked-people',e.people||[],s.trackedPersonIds); fillMulti('ts-sync',e.syncThermostats||[],s.syncThermostatIds); fillHouseSync(e.syncThermostats||[]);
   window.deviceSelected=s.deviceInternetSwitchIds||[];window.alexaSelected=s.alexaLockoutSwitchIds||[];renderChecklist('ts-device-list',e.switches||[],window.deviceSelected,value('ts-device-search'));renderChecklist('ts-alexa-list',e.switches||[],window.alexaSelected,value('ts-alexa-search'),true);
@@ -5657,7 +5733,7 @@ function setThermostatForm(s,e,telemetry) {{
   setAudioForm(s.audioSettings||{{}});
 }}
 async function loadThermostatSettings() {{ try{{setBox(qs('ts-status'),'Loading current thermostat settings...','muted');setBox(qs('audio-status'),'Loading Audio Settings...','muted'); const response=await fetch('/api/settings/web?fresh='+Date.now(),{{cache:'no-store',headers:{{'Accept':'application/json','Cache-Control':'no-cache'}}}}); const data=await response.json().catch(()=>({{}})); if(!response.ok||!data.ok)throw new Error(data.error||'Could not load settings.'); window.lastThermostatEntities=data.entities||{{}}; setThermostatForm(data.settings||{{}},window.lastThermostatEntities,data.temperatureTelemetry||{{}}); window.thermostatSettingsLoaded=true; const warning=(data.warnings||[]).join('\\n'); const msg=warning||'Current values loaded. Changes are not applied until Save is pressed.';setBox(qs('ts-status'),msg,warning?'muted':'ok');setBox(qs('audio-status'),msg,warning?'muted':'ok');}}catch(err){{setBox(qs('ts-status'),err.message||String(err),'bad');setBox(qs('audio-status'),err.message||String(err),'bad');}} }}
-function thermostatPayload() {{ return {{settings:{{ name:value('ts-name').trim(),fan:value('ts-fan'),kidMode:qs('ts-kid-mode').checked,screenOrientation:value('ts-orientation'),awayHeat:numberValue('ts-away-heat'),awayCool:numberValue('ts-away-cool'),intimacyHoldTargetTemp:numberValue('ts-intimacy-temp'),autoAwayPersonIds:selectedValues('ts-auto-away-people'),coolMin:numberValue('ts-cool-min'),coolMax:numberValue('ts-cool-max'),heatMin:numberValue('ts-heat-min'),heatMax:numberValue('ts-heat-max'),safetyLow:numberValue('ts-safety-low'),safetyHigh:numberValue('ts-safety-high'),autoCoolOutdoorTarget:numberValue('ts-cool-switch'),autoHeatOutdoorTarget:numberValue('ts-heat-switch'),heatLocked:qs('ts-heat-lock').checked,coolLocked:qs('ts-cool-lock').checked,autoChangeoverHours:numberValue('ts-auto-delay'),manualChangeoverMinutes:numberValue('ts-manual-delay'),coolFanRemainOnMinutes:numberValue('ts-cool-fan'),temperatureDifferential:numberValue('ts-differential'),heatMinimumRuntimeMinutes:numberValue('ts-heat-runtime'),coolMinimumRuntimeMinutes:numberValue('ts-cool-runtime'),roomTempControlMode:value('ts-room-mode'),heatControlMode:value('ts-heat-mode'),coolControlMode:value('ts-cool-mode'),fanControlMode:value('ts-fan-mode'),currentTempEntityId:value('ts-room-entity').trim(),externalHeatEntityId:value('ts-heat-entity').trim(),externalCoolEntityId:value('ts-cool-entity').trim(),externalFanEntityId:value('ts-fan-entity').trim(),outdoorTempEntityId:value('ts-outdoor-entity').trim(),syncThermostatIds:selectedValues('ts-sync'),trackedPersonIds:selectedValues('ts-tracked-people'),doorEntityIds:(window.doorIds||[]).map(x=>x.trim()).filter(Boolean),doorMaxResumesPerHour:numberValue('ts-door-limit'),doorPauseDurationMinutes:numberValue('ts-door-delay'),deviceInternetSwitchIds:window.deviceSelected||[],alexaLockoutSwitchIds:window.alexaSelected||[],familyCenterUrl:value('ts-family-url').trim(),familyCenterApiKey:value('ts-family-key').trim(),familyCenterDisplayScalePercent:numberValue('ts-family-display-scale'),familyCenterClearApiKey:qs('ts-family-clear-key').checked,temperatureSensors:{{primarySensor:Number(value('ts-sensor-primary')),sensor1OffsetF:numberValue('ts-sensor1-offset'),sensor2OffsetF:numberValue('ts-sensor2-offset'),maxDisagreementF:numberValue('ts-sensor-delta'),maxJumpF:numberValue('ts-sensor-jump')}},displaySettings:{{inactivityAutoOffEnabled:qs('ts-screen-inactivity').checked,inactivityAutoOffMinutes:numberValue('ts-screen-inactivity-min'),motionAutoSleepEnabled:qs('ts-screen-motion-sleep').checked,motionAutoSleepMinutes:numberValue('ts-screen-motion-sleep-min'),motionAutoWakeEnabled:qs('ts-screen-motion-wake').checked,timeoutAdjustmentStepMinutes:Number(value('ts-screen-step')),brightnessNormalPercent:numberValue('ts-brightness-normal'),brightnessTimeEnabled:qs('ts-brightness-time-enabled').checked,brightnessTimeStart:value('ts-brightness-start'),brightnessTimeEnd:value('ts-brightness-end'),brightnessTimePercent:numberValue('ts-brightness-time-percent'),brightnessEntityRules:window.brightnessRules}},audioSettings:readAudioSettings(),disarmCode:value('ts-disarm-code').trim(),settingsCode:value('ts-settings-code').trim()}} }}; }}
+function thermostatPayload() {{ return {{settings:{{ name:value('ts-name').trim(),fan:value('ts-fan'),kidMode:qs('ts-kid-mode').checked,screenOrientation:value('ts-orientation'),awayHeat:numberValue('ts-away-heat'),awayCool:numberValue('ts-away-cool'),intimacyHoldTargetTemp:numberValue('ts-intimacy-temp'),autoAwayPersonIds:selectedValues('ts-auto-away-people'),coolMin:numberValue('ts-cool-min'),coolMax:numberValue('ts-cool-max'),heatMin:numberValue('ts-heat-min'),heatMax:numberValue('ts-heat-max'),safetyLow:numberValue('ts-safety-low'),safetyHigh:numberValue('ts-safety-high'),autoCoolOutdoorTarget:numberValue('ts-cool-switch'),autoHeatOutdoorTarget:numberValue('ts-heat-switch'),heatLocked:qs('ts-heat-lock').checked,coolLocked:qs('ts-cool-lock').checked,autoChangeoverHours:numberValue('ts-auto-delay'),manualChangeoverMinutes:numberValue('ts-manual-delay'),coolFanRemainOnMinutes:numberValue('ts-cool-fan'),temperatureDifferential:numberValue('ts-differential'),heatMinimumRuntimeMinutes:numberValue('ts-heat-runtime'),coolMinimumRuntimeMinutes:numberValue('ts-cool-runtime'),roomTempControlMode:value('ts-room-mode'),heatControlMode:value('ts-heat-mode'),coolControlMode:value('ts-cool-mode'),fanControlMode:value('ts-fan-mode'),currentTempEntityId:value('ts-room-entity').trim(),externalHeatEntityId:value('ts-heat-entity').trim(),externalCoolEntityId:value('ts-cool-entity').trim(),externalFanEntityId:value('ts-fan-entity').trim(),outdoorTempEntityId:value('ts-outdoor-entity').trim(),syncThermostatIds:selectedValues('ts-sync'),trackedPersonIds:selectedValues('ts-tracked-people'),doorEntityIds:(window.doorIds||[]).map(x=>x.trim()).filter(Boolean),doorMaxResumesPerHour:numberValue('ts-door-limit'),doorPauseDurationMinutes:numberValue('ts-door-delay'),deviceInternetSwitchIds:window.deviceSelected||[],alexaLockoutSwitchIds:window.alexaSelected||[],familyCenterUrl:value('ts-family-url').trim(),familyCenterApiKey:value('ts-family-key').trim(),familyCenterDisplayScalePercent:numberValue('ts-family-display-scale'),familyCenterClearApiKey:qs('ts-family-clear-key').checked,temperatureSensors:{{primarySensor:Number(value('ts-sensor-primary')),sensor1OffsetF:numberValue('ts-sensor1-offset'),sensor2OffsetF:numberValue('ts-sensor2-offset'),maxDisagreementF:numberValue('ts-sensor-delta'),maxJumpF:numberValue('ts-sensor-jump')}},displaySettings:{{inactivityAutoOffEnabled:qs('ts-screen-inactivity').checked,inactivityAutoOffMinutes:numberValue('ts-screen-inactivity-min'),motionAutoSleepEnabled:qs('ts-screen-motion-sleep').checked,motionAutoSleepMinutes:numberValue('ts-screen-motion-sleep-min'),motionAutoWakeEnabled:qs('ts-screen-motion-wake').checked,timeoutAdjustmentStepMinutes:Number(value('ts-screen-step')),brightnessNormalPercent:numberValue('ts-brightness-normal'),brightnessTimeEnabled:qs('ts-brightness-time-enabled').checked,brightnessTimeStart:value('ts-brightness-start'),brightnessTimeEnd:value('ts-brightness-end'),brightnessTimePercent:numberValue('ts-brightness-time-percent'),brightnessEntityRules:window.brightnessRules}},audioSettings:readAudioSettings(),alarmEntityId:value('ts-alarm-entity'),alarmEntityChanged:value('ts-alarm-entity')!==window.loadedAlarmEntity,alarmCodeChanged:value('ts-disarm-code').trim()!==window.loadedAlarmCode,disarmCode:value('ts-disarm-code').trim(),settingsCode:value('ts-settings-code').trim()}} }}; }}
 async function saveAllSettings(source) {{ const button=qs(source==='audio'?'audio-save':'ts-save');const other=qs(source==='audio'?'ts-save':'audio-save');try{{button.disabled=true;other.disabled=true;setBox(qs('ts-status'),'Validating and saving thermostat, screen, sensor and audio settings...','muted');setBox(qs('audio-status'),'Validating and saving Audio Settings...','muted');const response=await fetch('/api/settings/web',{{method:'POST',cache:'no-store',headers:{{'Accept':'application/json','Content-Type':'application/json','Cache-Control':'no-cache'}},body:JSON.stringify(thermostatPayload())}});const data=await response.json().catch(()=>({{}}));if(!response.ok||!data.ok)throw new Error(data.error||'Could not save settings.');const verifyResponse=await fetch('/api/settings/web?fresh='+Date.now(),{{cache:'no-store',headers:{{'Accept':'application/json','Cache-Control':'no-cache'}}}});const verify=await verifyResponse.json().catch(()=>({{}}));if(!verifyResponse.ok||!verify.ok)throw new Error(verify.error||'Settings were saved, but the saved values could not be verified.');window.lastThermostatEntities=verify.entities||window.lastThermostatEntities||{{}};setThermostatForm(verify.settings||data.settings||{{}},window.lastThermostatEntities,verify.temperatureTelemetry||data.temperatureTelemetry||{{}});window.thermostatSettingsLoaded=true;const warning=[...(data.warnings||[]),...(verify.warnings||[])].filter((item,index,items)=>item&&items.indexOf(item)===index).join('\\n');const msg=(data.message||'Settings saved.')+(warning?'\\n'+warning:'');setBox(qs('ts-status'),msg,warning?'muted':'ok');setBox(qs('audio-status'),msg,warning?'muted':'ok');}}catch(err){{setBox(qs('ts-status'),err.message||String(err),'bad');setBox(qs('audio-status'),err.message||String(err),'bad');}}finally{{button.disabled=false;other.disabled=false;}} }}
 qs('ts-save').addEventListener('click',()=>saveAllSettings('thermostat'));qs('audio-save').addEventListener('click',()=>saveAllSettings('audio'));
 qs('ts-reload').addEventListener('click',()=>{{window.thermostatSettingsLoaded=false;loadThermostatSettings();}});qs('audio-reload').addEventListener('click',()=>{{window.thermostatSettingsLoaded=false;loadThermostatSettings();}});
@@ -6280,7 +6356,7 @@ def _config_import_payload(payload: object) -> dict:
                 else:
                     chosen_thermostat["schedules"] = []
             thermostat_record = _write_thermostat_record(chosen_thermostat, force=True) if isinstance(chosen_thermostat, dict) else None
-            panel_record = _write_panel_config_record(normalized, allow_external_air_source_change=True)
+            panel_record = _write_panel_config_record(normalized, allow_external_air_source_change=True, full_restore=True)
             if is_full and version == 2:
                 for key, path in independent:
                     value = records[key]
@@ -11621,134 +11697,17 @@ def _start_update_payload_unlocked() -> dict:
     except OSError:
         pass
 
-    script = f"""#!/usr/bin/env bash
-set -Eeuo pipefail
-
-exec >>{shlex.quote(str(log_path))} 2>&1
-
-echo "===== Smart Thermostat self-update started: $(date) ====="
-cd {shlex.quote(str(ROOT))}
-
-APP_USER="$(stat -c '%U' . 2>/dev/null || true)"
-if [[ -z "$APP_USER" || "$APP_USER" == "UNKNOWN" || "$APP_USER" == "root" ]]; then
-  APP_USER="$(logname 2>/dev/null || true)"
-fi
-if [[ -z "$APP_USER" || "$APP_USER" == "root" ]]; then
-  if id david >/dev/null 2>&1; then
-    APP_USER="david"
-  elif id pi >/dev/null 2>&1; then
-    APP_USER="pi"
-  else
-    APP_USER="root"
-  fi
-fi
-APP_HOME="$(getent passwd "$APP_USER" | cut -d: -f6)"
-if [[ -z "$APP_HOME" || ! -d "$APP_HOME" ]]; then
-  APP_HOME="$HOME"
-fi
-BACKUP_ROOT="$APP_HOME/thermostat-pi-data-backups"
-
-run_as_app_user() {{
-  if [[ "$(id -u)" -eq 0 && "$APP_USER" != "root" ]]; then
-    if command -v runuser >/dev/null 2>&1; then
-      runuser -u "$APP_USER" -- "$@"
-    else
-      su -s /bin/bash "$APP_USER" -c "$(printf '%q ' "$@")"
-    fi
-  else
-    "$@"
-  fi
-}}
-
-cleanup_legacy_usb_mounts() {{
-  local root="$PWD/data/usb-mounts"
-  [[ -d "$root" ]] || return 0
-  echo "Checking for old repo-local USB mounts under $root"
-  python3 - <<'PY_CLEANUP'
-from pathlib import Path
-import shutil, subprocess
-root = Path.cwd() / 'data' / 'usb-mounts'
-mounts = []
-try:
-    for line in Path('/proc/mounts').read_text(errors='ignore').splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        mount = Path(parts[1].replace('\\040', ' '))
-        try:
-            mount.resolve().relative_to(root.resolve())
-            mounts.append(mount)
-        except Exception:
-            continue
-except Exception as exc:
-    print(f'Could not inspect mounts: {{exc}}')
-for mount in sorted(mounts, key=lambda p: len(str(p)), reverse=True):
-    print(f'Unmounting legacy USB mount: {{mount}}')
-    subprocess.run(['umount', str(mount)], check=False)
-shutil.rmtree(root, ignore_errors=True)
-PY_CLEANUP
-}}
-
-configure_git_deploy_exclusions() {{
-  # Keep repo-only supporting documents out of the wall-panel checkout. The
-  # project can track a top-level Supporting/ folder in GitHub, but the tablet
-  # update path should never deploy it to the unit.
-  [[ -d ".git" ]] || return 0
-  mkdir -p .git/info
-  cat >.git/info/sparse-checkout <<'SPARSE_CHECKOUT'
-/*
-!/Supporting/
-!/Supporting/**
-SPARSE_CHECKOUT
-  chown "$APP_USER:$APP_USER" .git/info/sparse-checkout 2>/dev/null || true
-  run_as_app_user git config core.sparseCheckout true || true
-  run_as_app_user git config core.sparseCheckoutCone false || true
-  rm -rf Supporting
-}}
-
-backup_data_files() {{
-  mkdir -p "$BACKUP_ROOT/$ts"
-  for file in panel-config.json panel-config.backup.json thermostat-state.json thermostat-schedules.json thermostat-schedules.backup.json hvac-history.json; do
-    if [[ -f "data/$file" ]]; then
-      cp -av "data/$file" "$BACKUP_ROOT/$ts/$file"
-    fi
-  done
-}}
-
-restore_data_files() {{
-  mkdir -p data
-  if compgen -G "$BACKUP_ROOT/$ts/*" >/dev/null; then
-    cp -av "$BACKUP_ROOT/$ts/." data/.
-  fi
-}}
-
-ts=$(date +%F-%H%M%S)
-cleanup_legacy_usb_mounts
-backup_data_files
-
-# Match the terminal update path: git operations run as the project owner, not
-# root. This avoids Git safe-directory failures and root-owned checkout files.
-configure_git_deploy_exclusions
-run_as_app_user git fetch origin Development
-run_as_app_user git reset --hard origin/Development
-cleanup_legacy_usb_mounts
-run_as_app_user git clean -fd
-rm -rf Supporting
-
-restore_data_files
-chmod +x scripts/*.sh
-
-# This transient unit already runs as root. install-native.sh now resolves the
-# correct app user from the project folder owner before writing the services.
-./scripts/install-native.sh
-
-systemctl daemon-reload
-systemctl restart smart-thermostat-backend.service smart-thermostat-native.service
-
-sleep 8
-systemctl status smart-thermostat-backend.service smart-thermostat-native.service --no-pager -l || true
-echo "===== Smart Thermostat self-update finished: $(date) ====="
-"""
+    # Use exactly the same update implementation as the terminal path. Copy
+    # the running version outside the checkout so git reset cannot replace it
+    # halfway through deployment.
+    try:
+        updater = (ROOT / "scripts" / "safe-native-update.sh").read_text(encoding="utf-8")
+    except OSError as exc:
+        return {"ok": False, "error": f"Could not read updater: {exc}"}
+    script = ("#!/usr/bin/env bash\n"
+              f"exec >>{shlex.quote(str(log_path))} 2>&1\n"
+              f"export SMART_THERMOSTAT_UPDATE_APP_DIR={shlex.quote(str(ROOT))}\n"
+              + updater)
     try:
         script_path.write_text(script, encoding="utf-8")
         script_path.chmod(0o755)
@@ -17379,11 +17338,11 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/config", "/api/thermostat/status", "/api/thermostat/control", "/api/thermostat/run-schedule", "/api/system/fetch-update", "/api/system/reboot", "/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-export-usb", "/api/system/config-import", "/api/system/config-import-usb", "/api/hardware/relay", "/api/hardware/rgb", "/api/hardware/release", "/api/hardware/motion", "/api/hardware/temperature-sensors", "/api/screen/lock-status", "/api/screen/lock-control", "/api/ha/covers", "/api/ha/cover/action", "/api/ha/cover/states", "/api/ha/entities", "/api/ha/entity/state", "/api/ha/alexa-lockout/devices", "/api/ha/weather/state", "/api/ha/media_players", "/api/ha/media/action", "/api/ha/media/group", "/api/ha/media/states", "/api/ha/audio/controls", "/api/ha/audio/control_states", "/api/ha/audio/control/action", "/api/ha/audio/switch_states", "/api/ha/audio/switch/action", "/api/ha/alarm/states", "/api/ha/alarm/action", "/api/ha/binary_sensor/states", "/api/ha/light/states", "/api/ha/light/action", "/api/ha/room/states", "/api/ha/room/action", "/api/device-internet/config", "/api/device-internet/config/sync", "/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync", "/api/sync/thermostats", "/api/sync/apply", "/api/house-sync/apply", "/api/sync/dispatch", "/api/sync/arm", "/api/assistant/process", "/api/assistant/playback", "/api/assistant/config", "/api/assistant/knowledge", "/api/settings/web", "/api/settings/web/room", "/api/settings/house-sync", "/api/ha/connection"}:
+        if path not in {"/api/config/alarm", "/api/config", "/api/thermostat/status", "/api/thermostat/control", "/api/thermostat/run-schedule", "/api/system/fetch-update", "/api/system/reboot", "/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-export-usb", "/api/system/config-import", "/api/system/config-import-usb", "/api/hardware/relay", "/api/hardware/rgb", "/api/hardware/release", "/api/hardware/motion", "/api/hardware/temperature-sensors", "/api/screen/lock-status", "/api/screen/lock-control", "/api/ha/covers", "/api/ha/cover/action", "/api/ha/cover/states", "/api/ha/entities", "/api/ha/entity/state", "/api/ha/alexa-lockout/devices", "/api/ha/weather/state", "/api/ha/media_players", "/api/ha/media/action", "/api/ha/media/group", "/api/ha/media/states", "/api/ha/audio/controls", "/api/ha/audio/control_states", "/api/ha/audio/control/action", "/api/ha/audio/switch_states", "/api/ha/audio/switch/action", "/api/ha/alarm/states", "/api/ha/alarm/action", "/api/ha/binary_sensor/states", "/api/ha/light/states", "/api/ha/light/action", "/api/ha/room/states", "/api/ha/room/action", "/api/device-internet/config", "/api/device-internet/config/sync", "/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync", "/api/sync/thermostats", "/api/sync/apply", "/api/house-sync/apply", "/api/sync/dispatch", "/api/sync/arm", "/api/assistant/process", "/api/assistant/playback", "/api/assistant/config", "/api/assistant/knowledge", "/api/settings/web", "/api/settings/web/room", "/api/settings/house-sync", "/api/ha/connection"}:
             self.send_error(404, "Not found")
             return
 
-        if path == "/api/config" and not _request_client_is_loopback(self):
+        if path in {"/api/config", "/api/config/alarm"} and not _request_client_is_loopback(self):
             return _json(self, 403, {"ok": False, "error": "Panel configuration is local-only."})
 
         try:
@@ -17472,6 +17431,14 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                 except (ValueError, TypeError) as exc:
                     return _json(self, 409, {"ok": False, "error": str(exc)})
 
+            if path == "/api/config/alarm":
+                if not isinstance(payload, dict):
+                    return _json(self, 400, {"ok": False, "error": "Expected an alarm entity selection"})
+                try:
+                    return _json(self, 200, _alarm_assignment_payload(payload))
+                except ValueError as exc:
+                    return _json(self, 400, {"ok": False, "error": str(exc)})
+
             if path == "/api/config":
                 config_payload = payload.get("config", payload) if isinstance(payload, dict) else {}
                 if not isinstance(config_payload, dict):
@@ -17485,6 +17452,7 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                     record = _write_panel_config_record(
                         config_payload,
                         allow_external_air_source_change=bool(payload.get("authoritativeExternalAir")),
+                        allow_alarm_code=bool(payload.get("authoritativeAlarmCode")),
                     )
                 return _json(self, 200, {"ok": True, "version": record["version"], "updatedAt": record["updatedAt"], "config": record["config"]})
 

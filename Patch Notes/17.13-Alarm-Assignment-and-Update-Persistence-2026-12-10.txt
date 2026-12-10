@@ -1,0 +1,20 @@
+IHA Smart Thermostat 17.13 — 2026-12-10
+
+Alarm assignment
+- Settings > Thermostat > Security Codes: show the assigned Home Assistant alarm entity and Choose Entry.
+- Hold the right-hand Alarmo card for three seconds and release; enter the Settings PIN, then select an alarm_control_panel entity. Short taps still open the existing verified alarm controls. Dragging off the card cancels the gesture. Kid/guest/security lock restrictions remain in place.
+- The temporary web settings portal also offers an alarm entity dropdown under Security Codes.
+- Discovery and validation are read-only Home Assistant requests. No alarm arm/disarm service is called by assignment. A failed or canceled lookup never clears the old assignment. The live alarm cache is invalidated after selection; the 17.11 disarm confirmation safeguards remain unchanged.
+
+Settings persistence
+- Ordinary full-config writes preserve the saved alarm entity and disarm PIN unless changed by an explicit assignment/PIN edit or full backup restore. Retain omitted major settings sections and omitted HA fields; explicit full backup imports continue to work.
+- An empty config record or invalid record metadata no longer masks a valid local backup.
+- The screen updater and terminal updater now use the same implementation. Fetch before stopping the two panel services; back up all device-local data outside the repository, verify its contents, protect data/ from Git clean, restore and verify it before starting services. Refuse incoming code revisions that track device-local data. Preserve independent device Internet and shared volume-lock records as well as panel configuration, thermostat state, schedules, and future data files. Restore from the verified backup on a Git deployment failure, where possible. Backup folder is private and uses a unique timestamped name.
+
+First deployment from 17.12 or older
+The running old updater does not yet contain these protections. After committing this patch to Development, run the NEW scripts/safe-native-update.sh from a temporary file on each panel (see accompanying deployment instructions), rather than using the old Fetch Update button for the first deployment. After 17.13, normal Fetch Update uses the protected updater.
+
+Validation
+30 automated tests passed (including five new persistence/assignment tests), Python compilation, Bash syntax, generated web portal JavaScript syntax, and a disposable Git update simulation with tracked and untracked local settings, using simulated service commands. Physical touchscreen and actual Raspberry Pi service restart / HA network integration were not tested in this environment.
+
+No personal configuration exports, tokens, or PINs are included. The Bedroom's lost settings are not guessed or restored from the Office. Compare historical backups on that device if further recovery is required.

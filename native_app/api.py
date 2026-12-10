@@ -79,10 +79,12 @@ class ApiClient:
     def get_config_record(self) -> dict[str, Any]:
         return self.get("/api/config")
 
-    def save_config(self, config: dict[str, Any], *, authoritative_external_air: bool = False) -> dict[str, Any]:
+    def save_config(self, config: dict[str, Any], *, authoritative_external_air: bool = False, authoritative_alarm_code: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {"config": config}
         if authoritative_external_air:
             payload["authoritativeExternalAir"] = True
+        if authoritative_alarm_code:
+            payload["authoritativeAlarmCode"] = True
         return self.post("/api/config", payload)
 
     def thermostat_status(self) -> dict[str, Any]:
