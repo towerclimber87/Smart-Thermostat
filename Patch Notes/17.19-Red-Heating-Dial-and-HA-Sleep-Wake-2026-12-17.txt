@@ -1,0 +1,29 @@
+Smart Thermostat 17.19 - December 17, 2026
+
+Glassy thermostat dial
+- Replaced the brown/orange heating lens with a richer saturated red
+  (crimson) gradient and red tick/target accents.
+- Cool and OFF colors, the Original theme, dial touch handling, and
+  thermostat control logic are unchanged.
+
+Home Assistant brightness rule sleep/wake
+- A checked Sleep screen rule sleeps on the selected ON/OFF state and
+  wakes automatically on the confirmed opposite state (using the existing
+  5-second HA brightness-rule poll).
+- For overlapping sleep rules, wait for all active sleep owners to clear.
+  Unknown, unavailable, missing or failed state requests do not wake the
+  display or re-arm a trigger.
+- Touch can still wake the display early without a repeated sleep loop.
+  The moon button retains its separate touch-only sleep behavior. Idle or
+  motion-slept screens can be taken over by a matching HA sleep rule.
+- Disabling/removing the last active sleep rule releases its sleep.
+- Display power commands are ordered so a queued obsolete OFF command
+  cannot override a newer wake; delayed UI callbacks also ignore stale
+  sleep/wake generations.
+- Native and web settings guidance updated. No config migration, extra SD
+  writes, new services, dependencies or HVAC behavior changes.
+
+Validation: 68 automated regression tests passed, including actual red
+rendered pixel color, both themes, ON/OFF sleep and wake, manual sleep,
+overlapping triggers, unavailable HA states, and deferred power commands.
+Live HA and Raspberry Pi display hardware were not available for testing.

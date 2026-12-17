@@ -105,6 +105,12 @@ class GlassUiTests(unittest.TestCase):
         heat = dial.grab().toImage().pixelColor(211, 142)
         self.assertGreater(cool.blue(), cool.red())
         self.assertGreater(heat.red(), heat.blue())
+        # The glass lens must be a saturated red/crimson, not orange/brown.
+        self.assertTrue(heat.hsvHue() >= 345 or heat.hsvHue() <= 8, heat.getRgb())
+        self.assertGreaterEqual(heat.hsvSaturation(), 150)
+        shade = dial.grab().toImage().pixelColor(255, 242)
+        self.assertTrue(shade.hsvHue() >= 345 or shade.hsvHue() <= 8, shade.getRgb())
+        self.assertGreaterEqual(shade.hsvSaturation(), 180)
         self.assertEqual((dial.min_temp, dial.max_temp), (55, 75))
         spy = QSignalSpy(dial.targetChanged)
         QTest.mousePress(dial, Qt.LeftButton, pos=QPoint(210, 30))

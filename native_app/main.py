@@ -20591,7 +20591,7 @@ class SettingsDialog(QDialog):
         self.screen_brightness_rules_layout.setSpacing(5)
         display.layout().addWidget(rules_widget)
 
-        brightness_note = QLabel("Sleep screen overrides dimming on a matching rule, just like the moon button. Touch to wake; the same rule will not sleep again until its trigger changes back and matches again. Add separate ON and OFF rules if needed. Time ranges can cross midnight.")
+        brightness_note = QLabel("Sleep screen overrides dimming while its trigger matches. The screen wakes when the trigger changes back (all matching sleep rules must clear). Touch to wake early; the same rule will not sleep again until it re-arms. The moon button remains touch-only. Time ranges can cross midnight.")
         brightness_note.setWordWrap(True)
         brightness_note.setFont(font(7, QFont.Black))
         brightness_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
@@ -22030,9 +22030,14 @@ class MainWindow(Background):
         self._thermal_suspended_timers: dict[str, tuple[QTimer, int, bool, bool]] = {}
         self._display_sleeping = False
         self._display_sleep_generation = 0
+        self._display_power_command_sequence = 0
+        self._display_power_command_lock = threading.Lock()
         self._display_wake_block_until = 0.0
         self._motion_wake_block_until = 0.0
         self._manual_sleep_touch_only = False
+        # The moon button, idle/motion sleep and HA rules have distinct ownership.
+        self._display_sleep_source = ""
+        self._screen_sleep_rule_owners: set[tuple[str, str]] = set()
         self._last_user_activity_at = time.monotonic()
         self._last_motion_activity_at = self._last_user_activity_at
         self._screen_motion_poll_running = False
@@ -23470,14 +23475,23 @@ class MainWindow(Background):
         if not command:
             return
 
+        # Keep hardware commands ordered when a wake arrives during an OFF
+        # command. If a newer request already ran, skip the obsolete request;
+        # if an older one is in flight, the latest command runs after it.
+        self._display_power_command_sequence += 1
+        sequence = self._display_power_command_sequence
+
         def worker():
-            try:
-                subprocess.run(command, shell=True, check=False, timeout=2)
-            except Exception as exc:
+            with self._display_power_command_lock:
+                if sequence != self._display_power_command_sequence:
+                    return
                 try:
-                    print(f"Display power command failed: {exc}", flush=True)
-                except Exception:
-                    pass
+                    subprocess.run(command, shell=True, check=False, timeout=2)
+                except Exception as exc:
+                    try:
+                        print(f"Display power command failed: {exc}", flush=True)
+                    except Exception:
+                        pass
 
         threading.Thread(target=worker, name="screen-power-command", daemon=True).start()
 
@@ -23497,24 +23511,34 @@ class MainWindow(Background):
         self.position_sleep_controls()
         self.update()
 
-    def enter_display_sleep(self, manual: bool = False, *, touch_only: bool = False):
+    def enter_display_sleep(self, manual: bool = False, *, touch_only: bool = False, ha_rule: bool = False):
         if manual and getattr(self, "navigation_locked", False):
             self.toast.show_message(self.lock_restriction_message())
             return
-        touch_only = bool(manual or touch_only)
+        touch_only = bool(manual or touch_only or ha_rule)
+        source = "manual" if manual or (touch_only and not ha_rule) else "ha_rule" if ha_rule else "auto"
         if getattr(self, "_display_sleeping", False):
-            if touch_only:
+            # An HA trigger must not take over an explicit moon-button sleep.
+            # It can take ownership of an already idle/motion-slept display.
+            previous_source = self._display_sleep_source
+            manual_sleep = previous_source == "manual" or (
+                self._manual_sleep_touch_only and previous_source != "ha_rule")
+            if source == "manual" or (source == "ha_rule" and not manual_sleep):
+                self._display_sleep_source = source
                 self._manual_sleep_touch_only = True
+                if source == "manual":
+                    self._screen_sleep_rule_owners.clear()
                 self._update_screen_motion_poll_interval()
             return
+        self._display_sleep_source = source
+        self._screen_sleep_rule_owners.clear()
         self._display_sleeping = True
         self._display_sleep_generation = getattr(self, "_display_sleep_generation", 0) + 1
         generation = self._display_sleep_generation
         self._display_wake_block_until = 0.0
         self._motion_wake_block_until = time.monotonic() + (5.0 if touch_only else 0.0)
-        # Pressing the on-screen Sleep button is an explicit request to keep the
-        # display off. Preserve that state until a real touchscreen/mouse input
-        # wakes it; motion and other programmatic wake paths must be ignored.
+        # Manual sleep is touch-only. HA sleep also ignores unrelated wake paths,
+        # but its owning rules can explicitly release it on a confirmed change.
         self._manual_sleep_touch_only = touch_only
         self._update_screen_motion_poll_interval()
         self.position_sleep_controls()
@@ -23529,10 +23553,15 @@ class MainWindow(Background):
     def wake_display_screen(self, source: str = "programmatic"):
         if not getattr(self, "_display_sleeping", False):
             return
-        if getattr(self, "_manual_sleep_touch_only", False) and source != "touch":
+        if source == "ha_sleep_rule":
+            if getattr(self, "_display_sleep_source", "") != "ha_rule" or self._screen_sleep_rule_owners:
+                return
+        elif getattr(self, "_manual_sleep_touch_only", False) and source != "touch":
             return
         self._display_sleeping = False
         self._manual_sleep_touch_only = False
+        self._display_sleep_source = ""
+        self._screen_sleep_rule_owners.clear()
         self._display_wake_block_until = time.monotonic() + SCREEN_WAKE_INPUT_BLOCK_SECONDS
         self._last_user_activity_at = time.monotonic()
         self._last_motion_activity_at = self._last_user_activity_at
@@ -23549,8 +23578,11 @@ class MainWindow(Background):
             QTimer.singleShot(0, self.refresh_alarm_state)
         # Some display stacks reset gamma/backlight state after DPMS wake. Reapply
         # the last edge-gesture brightness shortly after the panel comes back.
-        QTimer.singleShot(250, lambda: self.set_screen_brightness_percent(getattr(self, "_screen_brightness_pct", SCREEN_BRIGHTNESS_DEFAULT_PERCENT), show_feedback=False))
-        QTimer.singleShot(int(SCREEN_WAKE_INPUT_BLOCK_SECONDS * 1000), self.finish_display_wake)
+        generation = self._display_sleep_generation
+        QTimer.singleShot(250, lambda: self.set_screen_brightness_percent(getattr(self, "_screen_brightness_pct", SCREEN_BRIGHTNESS_DEFAULT_PERCENT), show_feedback=False)
+                          if not self._display_sleeping and self._display_sleep_generation == generation else None)
+        QTimer.singleShot(int(SCREEN_WAKE_INPUT_BLOCK_SECONDS * 1000), lambda: self.finish_display_wake()
+                          if not self._display_sleeping and self._display_sleep_generation == generation else None)
 
     def finish_display_wake(self):
         self._display_wake_block_until = 0.0
@@ -23580,9 +23612,14 @@ class MainWindow(Background):
         sleep_keys = {(str(rule.get("entityId") or ""), str(rule.get("state") or "on"))
                       for rule in rules if rule.get("sleepScreen")}
         latches = self._screen_sleep_rule_latches
+        owners = self._screen_sleep_rule_owners
         latches.intersection_update(sleep_keys)
+        # Removing or disabling a rule explicitly releases its sleep ownership.
+        owners.intersection_update(sleep_keys)
         if not time_enabled and not rules:
             self._screen_brightness_automation_target = None
+            if self._display_sleeping and self._display_sleep_source == "ha_rule" and not owners:
+                self.wake_display_screen(source="ha_sleep_rule")
             return
 
         normal = int(clamp(settings.get("brightnessNormalPercent", SCREEN_BRIGHTNESS_DEFAULT_PERCENT), SCREEN_BRIGHTNESS_MIN_PERCENT, SCREEN_BRIGHTNESS_MAX_PERCENT))
@@ -23605,7 +23642,10 @@ class MainWindow(Background):
                 if actual == expected:
                     matching_sleep.add(key)
                 elif fresh_entity_states and actual in {"on", "off"}:
+                    # Only a confirmed opposite state releases an existing sleep
+                    # owner. Unknown, unavailable and missing states never do.
                     latches.discard(key)
+                    owners.discard(key)
                 continue
             if actual != expected:
                 continue
@@ -23617,15 +23657,27 @@ class MainWindow(Background):
 
         target = min(matching_targets) if matching_targets else normal
         self._screen_brightness_automation_target = target
-        if fresh_entity_states and matching_sleep - latches:
+        if self._display_sleeping and self._display_sleep_source == "ha_rule":
+            if fresh_entity_states:
+                # Evaluate the whole fresh snapshot before waking: if another
+                # sleep rule still matches (or takes over now), remain asleep.
+                owners.update(matching_sleep)
+                latches.update(matching_sleep)
+            if not owners:
+                self.wake_display_screen(source="ha_sleep_rule")
+        elif fresh_entity_states and matching_sleep - latches:
             if not (self.background_interaction_busy()
                     or getattr(self, "_settings_dialog_open", False)
                     or getattr(self, "_thermal_protection_active", False)
                     or self.assistant_overlay.is_active()
                     or time.monotonic() < getattr(self, "_display_wake_block_until", 0.0)):
-                self.enter_display_sleep(touch_only=True)
+                self.enter_display_sleep(ha_rule=True)
                 if self._display_sleeping:
+                    # Also latch a match during manual sleep, without taking
+                    # ownership or immediately re-sleeping after a touch wake.
                     latches.update(matching_sleep)
+                    if self._display_sleep_source == "ha_rule":
+                        owners.update(matching_sleep)
         if self._display_sleeping and self._manual_sleep_touch_only:
             return
         if int(getattr(self, "_screen_brightness_pct", target)) != target:
@@ -23636,9 +23688,8 @@ class MainWindow(Background):
         rules = settings.get("brightnessEntityRules") if isinstance(settings.get("brightnessEntityRules"), list) else []
         time_enabled = bool(settings.get("brightnessTimeEnabled", False))
         if not time_enabled and not rules:
-            self._screen_brightness_automation_target = None
             self._screen_brightness_rule_states = {}
-            self._screen_sleep_rule_latches.clear()
+            self.evaluate_screen_brightness_automation()
             return
 
         # Time rules do not need Home Assistant and should continue to evaluate
@@ -23694,7 +23745,7 @@ class MainWindow(Background):
         if data.get("context") is not None and data["context"] != current_context:
             return
         result = data.get("result") if isinstance(data.get("result"), dict) else {}
-        fresh = not data.get("error") and isinstance(result.get("controls"), list)
+        fresh = not data.get("error") and result.get("ok", True) is not False and isinstance(result.get("controls"), list)
         if fresh:
             controls = result["controls"]
             states: dict[str, str] = {}
@@ -24828,6 +24879,8 @@ class MainWindow(Background):
         if getattr(self, "_display_sleeping", False):
             self._display_sleeping = False
             self._manual_sleep_touch_only = False
+            self._display_sleep_source = ""
+            self._screen_sleep_rule_owners.clear()
             self._display_wake_block_until = 0.0
             self._run_display_power_command(SCREEN_SLEEP_ON_COMMAND)
         try:

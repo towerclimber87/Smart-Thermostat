@@ -1080,7 +1080,7 @@ class ThermostatDial(QWidget):
         radius_outer = tick_rect.width() / 2
         radius_inner = radius_outer - side * 0.08
         heat_active = (not self.off_mode) and str(self.active_mode or self.mode).lower() == "heat"
-        heat_color = QColor(255, 111, 96)
+        heat_color = QColor(255, 72, 83)
         cool_color = T.CYAN
         neutral_color = QColor(182, 196, 218)
         active_color = neutral_color if self.off_mode else (heat_color if heat_active else cool_color)
@@ -1165,9 +1165,11 @@ class ThermostatDial(QWidget):
             g.setColorAt(0.48, QColor("#14232d"))
             g.setColorAt(1, QColor("#09131d"))
         elif heat_active:
-            g.setColorAt(0, QColor("#71372e"))
-            g.setColorAt(0.47, QColor("#381b1d"))
-            g.setColorAt(1, QColor("#150d15"))
+            # Crimson glass: saturated red through the shadows, instead of
+            # the muted orange/brown tones of the previous heating lens.
+            g.setColorAt(0, QColor("#b62630"))
+            g.setColorAt(0.47, QColor("#780e20"))
+            g.setColorAt(1, QColor("#360810"))
         else:
             g.setColorAt(0, QColor("#23516a"))
             g.setColorAt(0.47, QColor("#102c40"))

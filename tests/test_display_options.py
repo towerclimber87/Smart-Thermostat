@@ -79,21 +79,38 @@ class NativeDisplayTests(unittest.TestCase):
                 self.app.processEvents()
 
     def make_panel(self, rules):
-        def sleep(**kwargs):
-            panel._display_sleeping = True
-            panel._manual_sleep_touch_only = kwargs.get("touch_only", False)
+        # Exercise the real sleep/wake paths and rule dispatcher. Only the
+        # hardware command, Qt single-shots and unrelated UI are replaced.
+        timer = Mock()
+        def enter(**kwargs):
+            with patch.object(main, "QTimer", SimpleNamespace(singleShot=timer)):
+                main.MainWindow.enter_display_sleep(panel, **kwargs)
+        def wake(**kwargs):
+            with patch.object(main, "QTimer", SimpleNamespace(singleShot=timer)):
+                main.MainWindow.wake_display_screen(panel, **kwargs)
         panel = SimpleNamespace(
             current_screen_display_settings=lambda: main.screen_display_settings({"display": {"brightnessEntityRules": rules}}),
-            _screen_sleep_rule_latches=set(), _screen_brightness_rule_states={},
+            _screen_sleep_rule_latches=set(), _screen_sleep_rule_owners=set(),
+            _screen_brightness_rule_states={}, _display_sleep_source="",
             _screen_brightness_pct=100, _display_sleeping=False, _manual_sleep_touch_only=False,
+            _display_sleep_generation=0, _display_wake_block_until=0.0,
             background_interaction_busy=Mock(return_value=False), assistant_overlay=SimpleNamespace(is_active=Mock(return_value=False)),
-            enter_display_sleep=Mock(side_effect=sleep), set_screen_brightness_percent=Mock(),
-            s=SimpleNamespace(ha=lambda: {"url": "http://ha", "token": "demo"}))
+            enter_display_sleep=Mock(side_effect=enter), wake_display_screen=Mock(side_effect=wake),
+            set_screen_brightness_percent=Mock(), _update_screen_motion_poll_interval=Mock(),
+            position_sleep_controls=Mock(), sleep_overlay=Mock(), _run_display_power_command=Mock(),
+            configured_alarm_entity_id=lambda: "", pages={}, finish_display_wake=Mock(),
+            timer=timer, s=SimpleNamespace(ha=lambda: {"url": "http://ha", "token": "demo"}))
         panel.evaluate_screen_brightness_automation = lambda **kwargs: main.MainWindow.evaluate_screen_brightness_automation(panel, **kwargs)
         return panel
 
     def update(self, panel, state):
-        main.MainWindow.handle_screen_brightness_rule_states_completed(panel, {"result": {"controls": [{"entityId": RULE["entityId"], "state": state}]}})
+        self.update_states(panel, {RULE["entityId"]: state})
+
+    def update_states(self, panel, states):
+        # The HA poll interval is longer than the post-wake input guard.
+        panel._display_wake_block_until = 0.0
+        main.MainWindow.handle_screen_brightness_rule_states_completed(panel, {"result": {
+            "ok": True, "controls": [{"entityId": entity, "state": state} for entity, state in states.items()]}})
 
     def test_sleep_once_per_real_state_transition(self):
         panel = self.make_panel([SLEEP])
@@ -101,18 +118,108 @@ class NativeDisplayTests(unittest.TestCase):
         panel.evaluate_screen_brightness_automation()
         panel.enter_display_sleep.assert_not_called()  # cached result not enough
         self.update(panel, "on")
-        panel.enter_display_sleep.assert_called_once_with(touch_only=True)
+        panel.enter_display_sleep.assert_called_once_with(ha_rule=True)
         panel.set_screen_brightness_percent.assert_not_called()
-        panel._display_sleeping = False  # simulate a touch wake
-        panel._manual_sleep_touch_only = False
+        panel.wake_display_screen(source="touch")
+        self.assertFalse(panel._display_sleeping)
         self.update(panel, "on")
         self.update(panel, "unavailable")
         main.MainWindow.handle_screen_brightness_rule_states_completed(panel, {"error": "offline"})
         self.update(panel, "on")
         self.assertEqual(panel.enter_display_sleep.call_count, 1)
         self.update(panel, "off")
+        self.assertEqual(panel.wake_display_screen.call_count, 1)  # already awake
         self.update(panel, "on")
         self.assertEqual(panel.enter_display_sleep.call_count, 2)
+
+    def test_ha_sleep_wakes_when_sensor_reverses_in_both_directions(self):
+        for trigger, opposite in (("on", "off"), ("off", "on")):
+            with self.subTest(trigger=trigger):
+                panel = self.make_panel([dict(SLEEP, state=trigger)])
+                self.update(panel, trigger)
+                self.assertTrue(panel._display_sleeping)
+                self.assertEqual(panel._display_sleep_source, "ha_rule")
+                self.assertEqual(panel._screen_sleep_rule_owners, {(RULE["entityId"], trigger)})
+                self.update(panel, opposite)
+                self.assertFalse(panel._display_sleeping)
+                self.assertFalse(panel._manual_sleep_touch_only)
+                self.assertEqual(panel._display_sleep_source, "")
+                self.assertFalse(panel._screen_sleep_rule_owners)
+                panel.wake_display_screen.assert_called_once_with(source="ha_sleep_rule")
+                panel._run_display_power_command.assert_called_once_with(main.SCREEN_SLEEP_ON_COMMAND)
+                panel.sleep_overlay.hide.assert_called_once()
+                self.update(panel, opposite)
+                self.assertEqual(panel.wake_display_screen.call_count, 1)
+                self.update(panel, trigger)
+                self.assertTrue(panel._display_sleeping)
+
+    def test_unavailable_missing_stale_and_failed_states_do_not_wake(self):
+        panel = self.make_panel([SLEEP])
+        self.update(panel, "on")
+        self.update(panel, "unavailable")
+        self.update(panel, "unknown")
+        self.update_states(panel, {})
+        main.MainWindow.handle_screen_brightness_rule_states_completed(panel, {"error": "offline"})
+        main.MainWindow.handle_screen_brightness_rule_states_completed(panel, {"result": {
+            "ok": False, "controls": [{"entityId": RULE["entityId"], "state": "off"}]}})
+        main.MainWindow.handle_screen_brightness_rule_states_completed(panel, {
+            "context": (("http://old-ha", "old"), frozenset([RULE["entityId"]])),
+            "result": {"controls": [{"entityId": RULE["entityId"], "state": "off"}]}})
+        self.assertTrue(panel._display_sleeping)
+        panel.wake_display_screen.assert_not_called()
+        self.update(panel, "off")
+        self.assertFalse(panel._display_sleeping)
+
+    def test_manual_moon_sleep_not_taken_over_or_woken_by_rule(self):
+        panel = self.make_panel([SLEEP])
+        panel.enter_display_sleep(manual=True)
+        self.assertEqual(panel._display_sleep_source, "manual")
+        self.update(panel, "on")
+        self.update(panel, "off")
+        self.assertTrue(panel._display_sleeping)
+        self.assertFalse(panel._screen_sleep_rule_owners)
+        panel.wake_display_screen.assert_not_called()
+        panel.wake_display_screen(source="ha_sleep_rule")
+        panel.wake_display_screen(source="motion")
+        self.assertTrue(panel._display_sleeping)
+        panel.wake_display_screen(source="touch")
+        self.assertFalse(panel._display_sleeping)
+
+    def test_auto_sleep_can_be_taken_over_by_ha_rule(self):
+        panel = self.make_panel([SLEEP])
+        panel.enter_display_sleep()
+        self.assertEqual(panel._display_sleep_source, "auto")
+        self.update(panel, "on")
+        self.assertEqual(panel._display_sleep_source, "ha_rule")
+        self.update(panel, "off")
+        self.assertFalse(panel._display_sleeping)
+
+    def test_multiple_active_rules_and_handoff_wait_until_all_clear(self):
+        second = dict(SLEEP, entityId="switch.second")
+        panel = self.make_panel([SLEEP, second])
+        first = RULE["entityId"]
+        other = second["entityId"]
+        self.update_states(panel, {first: "on", other: "off"})
+        self.assertTrue(panel._display_sleeping)
+        # One rule clears and another matches in a single poll.
+        self.update_states(panel, {first: "off", other: "on"})
+        self.assertTrue(panel._display_sleeping)
+        panel.wake_display_screen.assert_not_called()
+        self.update_states(panel, {first: "on", other: "on"})
+        self.update_states(panel, {first: "off", other: "unavailable"})
+        self.assertTrue(panel._display_sleeping)
+        self.update_states(panel, {first: "off", other: "off"})
+        self.assertFalse(panel._display_sleeping)
+        panel.wake_display_screen.assert_called_once_with(source="ha_sleep_rule")
+
+    def test_removing_last_sleep_rule_releases_its_sleep(self):
+        rules = [SLEEP]
+        panel = self.make_panel(rules)
+        self.update(panel, "on")
+        rules.clear()
+        panel.evaluate_screen_brightness_automation()
+        self.assertFalse(panel._display_sleeping)
+        panel.wake_display_screen.assert_called_once_with(source="ha_sleep_rule")
 
     def test_sleep_priority_and_interaction_deferral(self):
         dim = dict(RULE, entityId="switch.dim", brightnessPercent=20)
@@ -121,11 +228,13 @@ class NativeDisplayTests(unittest.TestCase):
         self.update(panel, "on")
         panel.enter_display_sleep.assert_not_called()
         panel.background_interaction_busy.return_value = False
-        main.MainWindow.handle_screen_brightness_rule_states_completed(panel, {"result": {"controls": [
-            {"entityId": RULE["entityId"], "state": "on"}, {"entityId": dim["entityId"], "state": "on"}]}})
-        panel.enter_display_sleep.assert_called_once_with(touch_only=True)
+        self.update_states(panel, {RULE["entityId"]: "on", dim["entityId"]: "on"})
+        panel.enter_display_sleep.assert_called_once_with(ha_rule=True)
         panel.set_screen_brightness_percent.assert_not_called()
         self.assertEqual(panel._screen_brightness_automation_target, 20)
+        self.update_states(panel, {RULE["entityId"]: "off", dim["entityId"]: "on"})
+        self.assertFalse(panel._display_sleeping)
+        panel.set_screen_brightness_percent.assert_called_once_with(20, show_feedback=False)
 
     def test_existing_brightness_rule_stays_numeric(self):
         panel = self.make_panel([RULE])
@@ -133,17 +242,38 @@ class NativeDisplayTests(unittest.TestCase):
         panel.enter_display_sleep.assert_not_called()
         panel.set_screen_brightness_percent.assert_called_once_with(35, show_feedback=False)
 
-    def test_sleep_action_ignores_motion_wake(self):
-        panel = SimpleNamespace(_display_sleeping=False, _display_sleep_generation=0, _manual_sleep_touch_only=False,
-                                navigation_locked=True, _update_screen_motion_poll_interval=Mock(),
-                                position_sleep_controls=Mock(), sleep_overlay=Mock(), _run_display_power_command=Mock())
-        with patch.object(main, "QTimer", SimpleNamespace(singleShot=Mock())):
-            main.MainWindow.enter_display_sleep(panel, touch_only=True)
+    def test_sleep_action_ignores_motion_and_assistant_wake(self):
+        panel = self.make_panel([SLEEP])
+        self.update(panel, "on")
+        self.assertTrue(panel._manual_sleep_touch_only)
+        for source in ("motion", "assistant", "programmatic", "ha_sleep_rule"):
+            panel.wake_display_screen(source=source)
             self.assertTrue(panel._display_sleeping)
-            self.assertTrue(panel._manual_sleep_touch_only)
-            main.MainWindow.wake_display_screen(panel, source="motion")
-            self.assertTrue(panel._display_sleeping)
-            panel._run_display_power_command.assert_not_called()
+        panel._run_display_power_command.assert_not_called()
+
+    def test_out_of_order_power_workers_cannot_apply_obsolete_off_command(self):
+        import threading
+        panel = SimpleNamespace(_display_power_command_sequence=0,
+                                _display_power_command_lock=threading.Lock())
+        pending = []
+        def thread_factory(*, target, **kwargs):
+            return SimpleNamespace(start=lambda: pending.append(target))
+        # Replace only main's threading binding, not the stdlib module globally.
+        with patch.object(main, "threading", SimpleNamespace(Thread=thread_factory)), patch.object(main.subprocess, "run") as run:
+            main.MainWindow._run_display_power_command(panel, "off")
+            main.MainWindow._run_display_power_command(panel, "on")
+            pending[1]()
+            pending[0]()
+            run.assert_called_once_with("on", shell=True, check=False, timeout=2)
+
+    def test_delayed_off_callback_cannot_turn_screen_off_after_rule_wake(self):
+        panel = self.make_panel([SLEEP])
+        self.update(panel, "on")
+        delayed_off = panel.timer.call_args_list[0].args[1]
+        self.update(panel, "off")
+        delayed_off()  # old queued off command must be ignored
+        panel._run_display_power_command.assert_called_once_with(main.SCREEN_SLEEP_ON_COMMAND)
+        self.assertFalse(panel._display_sleeping)
 
 if __name__ == "__main__":
     unittest.main()
