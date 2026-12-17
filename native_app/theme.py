@@ -44,7 +44,109 @@ def css_color(c: QColor) -> str:
     return f"rgba({c.red()},{c.green()},{c.blue()},{c.alpha()})"
 
 
-def button_style(active: bool = False, danger: bool = False, green: bool = False, purple: bool = False) -> str:
+# Theme selection is panel-local and changed only on the Qt main thread.
+# All functionality lives in the current widgets; this toggles rendering.
+_DISPLAY_THEME = "glassy"
+_THEME_COLORS = {
+    "glassy": {key: QColor(getattr(T, key)) for key in (
+        "BG", "BG2", "PANEL", "PANEL_STRONG", "PANEL_DARK", "BORDER",
+        "BORDER_DASH", "TEXT_DIM", "TEXT_MUTED", "GLASS_ACCENT")},
+    "original": {
+        "BG": QColor("#070b16"), "BG2": QColor("#101726"),
+        "PANEL": QColor(37,47,65,176), "PANEL_STRONG": QColor(49,61,78,198),
+        "PANEL_DARK": QColor(17,24,39,218), "BORDER": QColor(121,139,164,76),
+        "BORDER_DASH": QColor(111,138,160,90), "TEXT_DIM": QColor("#b8c1d3"),
+        "TEXT_MUTED": QColor("#8793a9"), "GLASS_ACCENT": QColor("#46e8ff"),
+    },
+}
+
+
+def normalize_theme(value) -> str:
+    return "original" if str(value or "").strip().lower() == "original" else "glassy"
+
+
+def current_theme() -> str:
+    return _DISPLAY_THEME
+
+
+def original_theme() -> bool:
+    return _DISPLAY_THEME == "original"
+
+
+def set_ui_theme(value) -> bool:
+    global _DISPLAY_THEME
+    selected = normalize_theme(value)
+    if selected == _DISPLAY_THEME:
+        return False
+    _DISPLAY_THEME = selected
+    for key, color in _THEME_COLORS[selected].items():
+        setattr(T, key, QColor(color))
+    return True
+
+
+def themed_stylesheet(widget, glassy, original):
+    """Register two local styles for live updates without recreating controls."""
+    widget._display_theme_styles = (glassy, original)
+    widget.setStyleSheet(original if original_theme() else glassy)
+
+
+def themed_font(widget, glassy, original):
+    widget._display_theme_fonts = (glassy, original)
+    widget.setFont(original if original_theme() else glassy)
+
+
+def refresh_themed_widget(widget):
+    styles = getattr(widget, "_display_theme_styles", None)
+    if styles and widget.styleSheet() in styles:
+        widget.setStyleSheet(styles[1 if original_theme() else 0])
+    fonts = getattr(widget, "_display_theme_fonts", None)
+    if fonts:
+        widget.setFont(fonts[1 if original_theme() else 0])
+    refresh = getattr(widget, "refresh_theme", None)
+    if callable(refresh):
+        refresh()
+    widget.update()
+
+
+def _original_button_style(active: bool = False, danger: bool = False, green: bool = False, purple: bool = False) -> str:
+    if danger:
+        bg = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #ffb457, stop:1 #ff766f)"
+        color = "#120d0c"
+        border = "rgba(255,255,255,0.22)"
+    elif green:
+        bg = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #51ffc8, stop:1 #44c596)"
+        color = "#061713"
+        border = "rgba(255,255,255,0.20)"
+    elif purple:
+        bg = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #ead0ff, stop:1 #a86eff)"
+        color = "#16091f"
+        border = "rgba(255,255,255,0.22)"
+    elif active:
+        bg = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #45e3ff, stop:1 #4ba7ff)"
+        color = "#031322"
+        border = "rgba(255,255,255,0.24)"
+    else:
+        bg = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 rgba(73,83,101,0.70), stop:1 rgba(29,36,52,0.72))"
+        color = "#dbe3f4"
+        border = "rgba(157,176,207,0.22)"
+    return f"""
+    QPushButton {{
+        background: {bg};
+        color: {color};
+        border: 1px solid {border};
+        border-radius: 20px;
+        padding: 9px 16px;
+        font-family: Arial;
+        font-weight: 900;
+    }}
+    QPushButton:pressed {{ padding-top: 11px; padding-bottom: 7px; }}
+    QPushButton:disabled {{ color: rgba(210,220,235,0.35); background: rgba(45,52,69,0.35); }}
+    """
+
+
+def button_style(active: bool = False, danger: bool = False, green: bool = False, purple: bool = False, *, theme: str | None = None) -> str:
+    if (normalize_theme(theme) if theme is not None else current_theme()) == "original":
+        return _original_button_style(active, danger, green, purple)
     # The tinted glass stays dark enough for text to remain readable on both
     # warm and cool backdrops. Keep the distinct action/state color families.
     if danger:
@@ -77,11 +179,18 @@ def button_style(active: bool = False, danger: bool = False, green: bool = False
     """
 
 
-def slider_style(orientation: str, track: int, handle: int, margin: int, accent: str = "#9ef3db") -> str:
+def slider_style(orientation: str, track: int, handle: int, margin: int, accent: str = "#9ef3db", *, theme: str | None = None) -> str:
     vertical = orientation == "vertical"
     thickness = "width" if vertical else "height"
     fill, empty = ("add-page", "sub-page") if vertical else ("sub-page", "add-page")
     margins = f"0 -{margin}px" if vertical else f"-{margin}px 0"
+    if (normalize_theme(theme) if theme is not None else current_theme()) == "original":
+        return f"""
+QSlider::groove:{orientation} {{ {thickness}:{track}px; border-radius:{track // 2}px; background:rgba(146,154,171,0.38); }}
+QSlider::{fill}:{orientation} {{ {thickness}:{track}px; border-radius:{track // 2}px; background:#49e6ff; }}
+QSlider::{empty}:{orientation} {{ {thickness}:{track}px; border-radius:{track // 2}px; background:rgba(110,92,180,0.35); }}
+QSlider::handle:{orientation} {{ width:{handle}px; height:{handle}px; margin:{margins}; border-radius:{handle // 2}px; background:#f8f5ff; border:2px solid rgba(100,130,155,0.55); }}
+"""
     return f"""
 QSlider::groove:{orientation} {{ {thickness}:{track}px; border-radius:{track // 2}px; background:rgba(174,199,204,0.23); }}
 QSlider::{fill}:{orientation} {{ {thickness}:{track}px; border-radius:{track // 2}px; background:{accent}; }}

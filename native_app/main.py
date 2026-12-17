@@ -137,7 +137,7 @@ from PyQt5.QtWidgets import (
 )
 
 from api import ApiClient, ApiError
-from theme import T, SLIDER_H, button_style, font, slider_style
+from theme import T, SLIDER_H, button_style, font, slider_style, current_theme, original_theme, normalize_theme, set_ui_theme, themed_stylesheet, themed_font, refresh_themed_widget
 from widgets import (
     Background,
     ambient_glass_background,
@@ -566,8 +566,7 @@ def screen_display_settings(config: dict | None) -> dict:
             value = int(default)
         return int(clamp(value, SCREEN_BRIGHTNESS_MIN_PERCENT, SCREEN_BRIGHTNESS_MAX_PERCENT))
 
-    def as_bool(key: str, default: bool) -> bool:
-        value = display.get(key, default)
+    def bool_value(value, default: bool) -> bool:
         if isinstance(value, bool):
             return value
         if isinstance(value, (int, float)):
@@ -578,6 +577,9 @@ def screen_display_settings(config: dict | None) -> dict:
         if text in {"0", "false", "no", "off", "disabled"}:
             return False
         return bool(default)
+
+    def as_bool(key: str, default: bool) -> bool:
+        return bool_value(display.get(key, default), default)
 
     def as_time(key: str, default: str) -> str:
         hour, minute = parse_schedule_time_24h(display.get(key, default), *parse_schedule_time_24h(default))
@@ -611,9 +613,11 @@ def screen_display_settings(config: dict | None) -> dict:
             "domain": str(raw.get("domain") or entity_id.split(".", 1)[0]),
             "state": state,
             "brightnessPercent": int(clamp(brightness, SCREEN_BRIGHTNESS_MIN_PERCENT, SCREEN_BRIGHTNESS_MAX_PERCENT)),
+            "sleepScreen": bool_value(raw.get("sleepScreen"), False),
         })
 
     return {
+        "theme": normalize_theme(display.get("theme")),
         "inactivityAutoOffEnabled": as_bool("inactivityAutoOffEnabled", SCREEN_SLEEP_IDLE_SECONDS > 0),
         "inactivityAutoOffMinutes": as_minutes("inactivityAutoOffMinutes", DEFAULT_SCREEN_INACTIVITY_MINUTES),
         "motionAutoSleepEnabled": as_bool("motionAutoSleepEnabled", False),
@@ -853,6 +857,8 @@ class ScheduleClockButton(QPushButton):
         self.setFocusPolicy(Qt.NoFocus)
 
     def paintEvent(self, event):
+        if original_theme():
+            return ScheduleClockButton._original_paintEvent(self, event)
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         outer = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
@@ -882,6 +888,69 @@ class ScheduleClockButton(QPushButton):
         surface = QPainterPath()
         surface.addRoundedRect(outer, 17, 17)
         p.fillPath(surface, halo)
+
+        center = QPointF(outer.center().x() - 2.0, outer.center().y() - 1.0)
+        radius = min(outer.width(), outer.height()) * 0.27
+        clock_rect = QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2)
+
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(icon, 2.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawEllipse(clock_rect)
+
+        tick_pen = QPen(icon, 1.45, Qt.SolidLine, Qt.RoundCap)
+        tick_pen.setColor(QColor(icon.red(), icon.green(), icon.blue(), 176))
+        p.setPen(tick_pen)
+        for angle_deg in (0, 90, 180, 270):
+            angle = math.radians(angle_deg - 90)
+            outer_pt = QPointF(center.x() + math.cos(angle) * (radius - 3.1), center.y() + math.sin(angle) * (radius - 3.1))
+            inner_pt = QPointF(center.x() + math.cos(angle) * (radius - 6.0), center.y() + math.sin(angle) * (radius - 6.0))
+            p.drawLine(inner_pt, outer_pt)
+
+        p.setPen(QPen(icon, 2.25, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(center, QPointF(center.x(), center.y() - radius * 0.52))
+        p.setPen(QPen(accent, 2.55, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(center, QPointF(center.x() + radius * 0.50, center.y() + radius * 0.18))
+        p.setBrush(QBrush(accent))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(QRectF(center.x() - 2.2, center.y() - 2.2, 4.4, 4.4))
+
+        badge_radius = 8.2
+        badge_center = QPointF(outer.right() - 13.2, outer.bottom() - 12.8)
+        p.setBrush(QBrush(accent))
+        p.setPen(QPen(QColor(255, 255, 255, 216), 1.1))
+        p.drawEllipse(QRectF(badge_center.x() - badge_radius, badge_center.y() - badge_radius, badge_radius * 2, badge_radius * 2))
+        p.setPen(QPen(QColor(2, 18, 34, 235), 2.0, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(badge_center.x() - 3.5, badge_center.y()), QPointF(badge_center.x() + 3.5, badge_center.y()))
+        p.drawLine(QPointF(badge_center.x(), badge_center.y() - 3.5), QPointF(badge_center.x(), badge_center.y() + 3.5))
+
+    def _original_paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        outer = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        pressed = self.isDown()
+
+        bg = QLinearGradient(outer.topLeft(), outer.bottomRight())
+        if pressed:
+            bg.setColorAt(0.0, QColor(64, 201, 242, 218))
+            bg.setColorAt(1.0, QColor(76, 129, 232, 222))
+            border = QColor(171, 245, 255, 236)
+            icon = QColor(2, 18, 34, 236)
+            accent = QColor(255, 255, 255, 242)
+        else:
+            bg.setColorAt(0.0, QColor(74, 87, 109, 188))
+            bg.setColorAt(1.0, QColor(24, 33, 51, 224))
+            border = QColor(130, 229, 255, 120)
+            icon = QColor(235, 246, 255, 232)
+            accent = QColor(71, 224, 255, 238)
+
+        p.setBrush(QBrush(bg))
+        p.setPen(QPen(border, 1.5))
+        p.drawRoundedRect(outer, 17, 17)
+
+        halo = QRadialGradient(outer.center(), max(outer.width(), outer.height()) * 0.55)
+        halo.setColorAt(0.0, QColor(71, 224, 255, 34 if not pressed else 58))
+        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(outer, halo)
 
         center = QPointF(outer.center().x() - 2.0, outer.center().y() - 1.0)
         radius = min(outer.width(), outer.height()) * 0.27
@@ -1087,7 +1156,7 @@ class CoverArtLabel(QLabel):
     def show_fallback(self, text: str = "NP"):
         self.clear()
         self.setText(text or "NP")
-        self.setStyleSheet(f"""
+        themed_stylesheet(self, f"""
             QLabel {{
                 background:qlineargradient(x1:0,y1:0,x2:1,y2:1,
                     stop:0 rgba(161,211,192,0.95),
@@ -1095,6 +1164,15 @@ class CoverArtLabel(QLabel):
                     stop:1 rgba(45,57,69,0.98));
                 color:#edf9f2;
                 border:2px solid rgba(224,248,237,0.42);
+                border-radius:{max(24, self._card_size // 8)}px;
+            }}
+        """, f"""
+            QLabel {{
+                background:qlineargradient(x1:0,y1:0,x2:1,y2:1,
+                    stop:0 rgba(73,229,255,0.96),
+                    stop:1 rgba(109,77,208,0.96));
+                color:rgba(8,26,45,0.92);
+                border:1px solid rgba(255,255,255,0.24);
                 border-radius:{max(24, self._card_size // 8)}px;
             }}
         """)
@@ -1309,6 +1387,8 @@ class ModernAudioButton(QAbstractButton):
         super().mouseReleaseEvent(event)
 
     def _palette(self) -> tuple[QColor, QColor, QColor, QColor, QColor]:
+        if original_theme():
+            return ModernAudioButton._original__palette(self, )
         if self.kind == "danger":
             icon = QColor(255, 116, 120)
             bg1 = QColor(72, 55, 65, 188)
@@ -1332,6 +1412,34 @@ class ModernAudioButton(QAbstractButton):
         if self.active:
             bg1 = QColor(67, 143, 135, 219)
             bg2 = QColor(27, 53, 63, 230)
+            border = QColor(icon.red(), icon.green(), icon.blue(), 160)
+        text = QColor(245, 248, 255)
+        return icon, bg1, bg2, border, text
+
+    def _original__palette(self) -> tuple[QColor, QColor, QColor, QColor, QColor]:
+        if self.kind == "danger":
+            icon = QColor(255, 116, 120)
+            bg1 = QColor(72, 55, 65, 188)
+            bg2 = QColor(32, 32, 44, 218)
+            border = QColor(255, 116, 120, 82)
+        elif self.kind == "purple":
+            icon = QColor(211, 154, 255)
+            bg1 = QColor(68, 63, 93, 190)
+            bg2 = QColor(31, 34, 51, 218)
+            border = QColor(211, 154, 255, 82)
+        elif self.kind == "warm":
+            icon = QColor(255, 218, 86)
+            bg1 = QColor(69, 73, 73, 190)
+            bg2 = QColor(31, 36, 49, 218)
+            border = QColor(255, 218, 86, 82)
+        else:
+            icon = QColor(80, 232, 255)
+            bg1 = QColor(67, 83, 101, 186)
+            bg2 = QColor(26, 34, 51, 220)
+            border = QColor(80, 232, 255, 70)
+        if self.active:
+            bg1 = QColor(42, 126, 151, 220)
+            bg2 = QColor(39, 48, 86, 230)
             border = QColor(icon.red(), icon.green(), icon.blue(), 160)
         text = QColor(245, 248, 255)
         return icon, bg1, bg2, border, text
@@ -1771,6 +1879,8 @@ class SleepButton(QAbstractButton):
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, event):
+        if original_theme():
+            return SleepButton._original_paintEvent(self, event)
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
@@ -1805,6 +1915,41 @@ class SleepButton(QAbstractButton):
         p.drawEllipse(QRectF(cx + 13, cy - 16, 3.6, 3.6))
         p.drawEllipse(QRectF(cx + 18, cy + 1, 2.8, 2.8))
 
+    def _original_paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        r = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+
+        g = QLinearGradient(r.topLeft(), r.bottomRight())
+        g.setColorAt(0.0, QColor(38, 58, 91, 235))
+        g.setColorAt(0.54, QColor(20, 31, 55, 230))
+        g.setColorAt(1.0, QColor(9, 14, 27, 238))
+        p.setBrush(QBrush(g))
+        p.setPen(QPen(QColor(126, 171, 255, 118), 1.35))
+        p.drawRoundedRect(r, 20, 20)
+
+        glow = QRadialGradient(r.center(), 34)
+        glow.setColorAt(0.0, QColor(120, 170, 255, 72))
+        glow.setColorAt(0.68, QColor(80, 140, 255, 18))
+        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(self.rect(), glow)
+
+        # Sleek crescent-moon icon. Draw a light circle, then cut it with the
+        # button background so it reads as sleep without using a plain letter.
+        cx = r.center().x() - 1
+        cy = r.center().y() - 1
+        moon_color = QColor(235, 244, 255, 232)
+        cut_color = QColor(18, 29, 52, 255)
+        p.setPen(Qt.NoPen)
+        p.setBrush(moon_color)
+        p.drawEllipse(QRectF(cx - 12, cy - 14, 28, 28))
+        p.setBrush(cut_color)
+        p.drawEllipse(QRectF(cx - 3, cy - 17, 28, 31))
+
+        p.setBrush(QColor(114, 170, 255, 190))
+        p.drawEllipse(QRectF(cx + 13, cy - 16, 3.6, 3.6))
+        p.drawEllipse(QRectF(cx + 18, cy + 1, 2.8, 2.8))
+
 
 class SyncButton(QAbstractButton):
     """Thermostat sync control beside the schedule manager."""
@@ -1830,6 +1975,8 @@ class SyncButton(QAbstractButton):
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, event):
+        if original_theme():
+            return SyncButton._original_paintEvent(self, event)
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
@@ -1854,6 +2001,65 @@ class SyncButton(QAbstractButton):
         p.setBrush(QBrush(g))
         p.setPen(QPen(border, 1.35))
         p.drawRoundedRect(r, 17, 17)
+
+        glow = QRadialGradient(r.center(), 35)
+        glow.setColorAt(0.0, QColor(70, 230, 255, 84 if active else 44))
+        glow.setColorAt(0.70, QColor(64, 150, 255, 28 if active else 12))
+        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(self.rect(), glow)
+
+        cx = r.center().x()
+        cy = r.center().y() - 5
+        p.setPen(QPen(icon, 2.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        # Two clean circular arrows; drawn manually so no icon font is required.
+        p.drawArc(QRectF(cx - 17, cy - 14, 26, 26), 35 * 16, 245 * 16)
+        p.drawArc(QRectF(cx - 9, cy - 12, 26, 26), 215 * 16, 245 * 16)
+        p.setBrush(icon)
+        p.setPen(Qt.NoPen)
+        path1 = QPainterPath()
+        path1.moveTo(cx + 9, cy - 14)
+        path1.lineTo(cx + 16, cy - 13)
+        path1.lineTo(cx + 12, cy - 7)
+        path1.closeSubpath()
+        p.drawPath(path1)
+        path2 = QPainterPath()
+        path2.moveTo(cx - 9, cy + 14)
+        path2.lineTo(cx - 16, cy + 13)
+        path2.lineTo(cx - 12, cy + 7)
+        path2.closeSubpath()
+        p.drawPath(path2)
+
+        p.setFont(font(6, QFont.Black, 10))
+        p.setPen(text)
+        label = f"{int(self._remaining)}" if active and self._remaining > 0 else "SYNC"
+        p.drawText(QRectF(3, r.bottom() - 16, r.width() - 6, 14), Qt.AlignCenter, label)
+
+    def _original_paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        r = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        active = bool(self._active)
+
+        g = QLinearGradient(r.topLeft(), r.bottomRight())
+        if active:
+            g.setColorAt(0.0, QColor(68, 235, 255, 238))
+            g.setColorAt(0.58, QColor(62, 145, 255, 235))
+            g.setColorAt(1.0, QColor(41, 70, 173, 238))
+            border = QColor(222, 253, 255, 230)
+            icon = QColor(4, 17, 34, 238)
+            text = QColor(3, 17, 31, 230)
+        else:
+            g.setColorAt(0.0, QColor(42, 63, 95, 230))
+            g.setColorAt(0.56, QColor(19, 31, 55, 228))
+            g.setColorAt(1.0, QColor(9, 14, 27, 238))
+            border = QColor(108, 221, 255, 118)
+            icon = QColor(232, 246, 255, 232)
+            text = QColor(162, 220, 238, 218)
+
+        p.setBrush(QBrush(g))
+        p.setPen(QPen(border, 1.35))
+        p.drawRoundedRect(r, 20, 20)
 
         glow = QRadialGradient(r.center(), 35)
         glow.setColorAt(0.0, QColor(70, 230, 255, 84 if active else 44))
@@ -2757,7 +2963,7 @@ class Header(QWidget):
         self.time_pill.setFont(font(10, QFont.Black))
         self.time_pill.setMinimumWidth(78)
         self.time_pill.setFixedHeight(34)
-        self.time_pill.setStyleSheet("background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(200,222,220,0.18),stop:1 rgba(34,53,58,0.67)); color:#f6f8ff; border:1px solid rgba(200,225,225,0.30); border-radius:16px; padding:4px 10px;")
+        themed_stylesheet(self.time_pill, "background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(200,222,220,0.18),stop:1 rgba(34,53,58,0.67)); color:#f6f8ff; border:1px solid rgba(200,225,225,0.30); border-radius:16px; padding:4px 10px;", "background:rgba(65,73,92,0.52); color:#f6f8ff; border:1px solid rgba(155,174,208,0.22); border-radius:16px; padding:4px 10px;")
         self.info = IconCircle("i", "info", 44, active=False)
         self.info.setFont(font(20, QFont.Black))
         self.gear = IconCircle("⚙", "settings", 44, active=False)
@@ -3483,8 +3689,11 @@ class ThermostatNoticeActionDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setWindowTitle("Notice")
         self.setFixedSize(760, 336)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
 
@@ -3625,8 +3834,11 @@ class TextKeyboardDialog(QDialog):
         self.setModal(True)
         self.setWindowTitle(title)
         self.setFixedSize(660, 430)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         root = QVBoxLayout(self)
@@ -3783,8 +3995,15 @@ class ScheduleEditDialog(QDialog):
         # controls could visually collide with the person/bottom sections.
         self.setMinimumSize(640, 420)
         self.resize(860, 560)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+            QScrollArea { background:transparent; border:0; }
+            QScrollBar:vertical { background:rgba(255,255,255,0.06); width:9px; border-radius:4px; }
+            QScrollBar::handle:vertical { background:rgba(85,240,255,0.45); border-radius:4px; min-height:28px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
             QScrollArea { background:transparent; border:0; }
             QScrollBar:vertical { background:rgba(255,255,255,0.06); width:9px; border-radius:4px; }
@@ -4278,8 +4497,15 @@ class ScheduleManagerDialog(QDialog):
         self.setWindowTitle("Schedules")
         self.setMinimumSize(640, 420)
         self.resize(820, 560)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+            QScrollArea { background:transparent; border:0; }
+            QScrollBar:vertical { background:rgba(255,255,255,0.06); width:9px; border-radius:4px; }
+            QScrollBar::handle:vertical { background:rgba(85,240,255,0.45); border-radius:4px; min-height:28px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
             QScrollArea { background:transparent; border:0; }
             QScrollBar:vertical { background:rgba(255,255,255,0.06); width:9px; border-radius:4px; }
@@ -5478,10 +5704,16 @@ class ThermostatScreen(Page):
         self.status_badge.setStyleSheet("color:#f6f8ff; background:transparent; border:0; padding:0;")
         self.outdoor = QLabel("OUTDOOR --°   WIND --")
         self.outdoor.setFont(font(9, QFont.Black, 20))
-        self.outdoor.setStyleSheet("""
+        themed_stylesheet(self.outdoor, """
             color:#dce7fb;
             background:rgba(157,186,187,0.17);
             border:1px solid rgba(203,229,226,0.30);
+            border-radius:14px;
+            padding:7px 14px;
+        """, """
+            color:#dce7fb;
+            background:rgba(65,73,92,0.55);
+            border:1px solid rgba(155,174,208,0.24);
             border-radius:14px;
             padding:7px 14px;
         """)
@@ -5608,7 +5840,7 @@ class ThermostatScreen(Page):
         left_title.setSpacing(8)
         left_title.addWidget(self.outdoor, 0, Qt.AlignLeft)
         self.title_label = QLabel(self.thermostat_title_text())
-        self.title_label.setFont(font(40, QFont.DemiBold))
+        themed_font(self.title_label, font(40, QFont.DemiBold), font(49, QFont.Black))
         self.title_label.setStyleSheet("color:#ffffff;")
         left_title.addWidget(self.title_label)
         title_row.addLayout(left_title)
@@ -5690,7 +5922,7 @@ class ThermostatScreen(Page):
         self.schedule_shortcuts.horizontalScrollBar().rangeChanged.connect(
             lambda minimum, maximum: self.schedule_shortcuts.setFixedHeight(54 if maximum > minimum else 44)
         )
-        self.schedule_shortcuts.setStyleSheet("""
+        themed_stylesheet(self.schedule_shortcuts, """
             QScrollArea#thermostatScheduleShortcuts {
                 background:transparent;
                 border:0;
@@ -5705,6 +5937,11 @@ class ThermostatScreen(Page):
             }
             QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0; }
             QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background:transparent; }
+        """, """
+            QScrollArea#thermostatScheduleShortcuts {
+                background:transparent;
+                border:0;
+            }
         """)
         self.schedule_shortcuts_content = QWidget()
         self.schedule_shortcuts_content.setStyleSheet("background:transparent; border:0;")
@@ -6483,6 +6720,8 @@ class ThermostatScreen(Page):
         """Adult glass backdrop: blue when cool, warm coral when hot."""
         # Interpolate the visual temperature anchors only; no HVAC thresholds,
         # limits, mode decisions or safety behavior depend on these colors.
+        if original_theme():
+            return ThermostatScreen._original__render_environment_background(self, width, height, current, neutral_off, safety_alert, phase)
         anchors = (
             (58.0, (40, 123, 204), (51, 98, 158)),
             (66.0, (44, 130, 202), (67, 126, 171)),
@@ -6509,6 +6748,203 @@ class ThermostatScreen(Page):
             strength=strength, phase=phase,
         )
 
+    def _original__render_environment_background(
+        self,
+        width: int,
+        height: int,
+        current: float,
+        neutral_off: bool,
+        safety_alert: bool,
+        phase: int,
+    ) -> QPixmap:
+        """Draw the cached lightweight neo-futurist environment layer."""
+        pixmap = QPixmap(width, height)
+        pixmap.fill(Qt.transparent)
+        p = QPainter(pixmap)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
+        r = QRectF(0, 0, width, height)
+        w = float(width)
+        h = float(height)
+        palette = self._temperature_environment_palette(current, neutral_off)
+        base0 = palette["base0"]
+        base1 = palette["base1"]
+        base2 = palette["base2"]
+        primary = palette["primary"]
+        secondary = palette["secondary"]
+        highlight = palette["highlight"]
+        visual_scale = 0.58 if neutral_off else 1.0
+        if safety_alert:
+            visual_scale = min(1.15, visual_scale + 0.15)
+
+        # Deep graphite/navy base. The color stops themselves interpolate with
+        # room temperature, so every status refresh can move smoothly from an
+        # icy cyan/blue environment to magenta, orange, and red.
+        base = QLinearGradient(0, 0, w, h)
+        base.setColorAt(0.0, base0)
+        base.setColorAt(0.42, base1)
+        base.setColorAt(0.76, base2)
+        base.setColorAt(1.0, QColor(2, 4, 12))
+        p.fillRect(r, base)
+
+        # A very faint micro-grid gives the background depth without the busy
+        # circuit-board appearance. It is fewer than thirty static lines.
+        grid = self._alpha_color(highlight, int(12 * visual_scale))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(grid, 1.0))
+        for index in range(1, 18):
+            x = w * index / 18.0
+            p.drawLine(QPointF(x, h * 0.10), QPointF(x, h * 0.94))
+        for index in range(2, 12):
+            y = h * index / 12.0
+            p.drawLine(QPointF(w * 0.02, y), QPointF(w * 0.98, y))
+
+        # Broad aurora fields. These are simple radial gradients—not blurred
+        # images or shaders—and are only redrawn when the cache key changes.
+        left_field = QRadialGradient(QPointF(w * 0.38, h * 0.48), w * 0.58)
+        left_field.setColorAt(0.0, self._alpha_color(primary, int(92 * visual_scale)))
+        left_field.setColorAt(0.36, self._alpha_color(primary, int(48 * visual_scale)))
+        left_field.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(r, left_field)
+
+        right_field = QRadialGradient(QPointF(w * 0.68, h * 0.46), w * 0.56)
+        right_field.setColorAt(0.0, self._alpha_color(secondary, int(86 * visual_scale)))
+        right_field.setColorAt(0.42, self._alpha_color(secondary, int(42 * visual_scale)))
+        right_field.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(r, right_field)
+
+        lower_field = QRadialGradient(QPointF(w * 0.54, h * 0.93), w * 0.56)
+        lower_field.setColorAt(0.0, self._alpha_color(highlight, int(34 * visual_scale)))
+        lower_field.setColorAt(0.48, self._alpha_color(secondary, int(18 * visual_scale)))
+        lower_field.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(r, lower_field)
+
+        # Temperature-reactive halo behind the main thermostat. This gives the
+        # dial the requested focal-point wow factor without changing its layout.
+        center = QPointF(w * 0.50, h * 0.515)
+        halo_radius = min(w, h) * 0.48
+        halo = QRadialGradient(center, halo_radius)
+        halo.setColorAt(0.0, QColor(0, 0, 0, 0))
+        halo.setColorAt(0.28, QColor(0, 0, 0, 0))
+        halo.setColorAt(0.43, self._alpha_color(primary, int(88 * visual_scale)))
+        halo.setColorAt(0.55, self._alpha_color(secondary, int(46 * visual_scale)))
+        halo.setColorAt(0.74, self._alpha_color(secondary, int(14 * visual_scale)))
+        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(r, halo)
+
+        # A few clean holographic arcs frame the dial. They are ordinary vector
+        # arcs and remain static unless the optional low-rate pulse is enabled.
+        pulse = 0.78 + 0.22 * math.sin(phase * 0.18) if phase else 0.88
+        ring_base = min(w, h) * 0.405
+        arc_specs = (
+            (ring_base, primary, 204, 152, 1.7, 78),
+            (ring_base + 18, secondary, 326, 154, 1.3, 58),
+            (ring_base + 34, highlight, 24, 122, 1.0, 38),
+        )
+        p.setBrush(Qt.NoBrush)
+        for radius, color, start_deg, span_deg, pen_width, alpha in arc_specs:
+            arc_rect = QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2)
+            p.setPen(QPen(self._alpha_color(color, int(alpha * visual_scale * pulse)), pen_width, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(arc_rect, int(start_deg * 16), int(span_deg * 16))
+
+        def draw_light_path(path: QPainterPath, color: QColor, alpha: int = 58, width_px: float = 1.25):
+            outer_alpha = max(4, int(alpha * 0.18 * visual_scale))
+            p.setPen(QPen(self._alpha_color(color, outer_alpha), width_px * 6.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(path)
+            p.setPen(QPen(self._alpha_color(color, int(alpha * visual_scale)), width_px, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(path)
+
+        # Sparse, flowing contour routes replace the old dense PCB traces. The
+        # curves are deterministic and use only six QPainterPaths.
+        contours: list[tuple[QPainterPath, QColor, int, float]] = []
+
+        path = QPainterPath(QPointF(-w * 0.06, h * 0.43))
+        path.cubicTo(QPointF(w * 0.10, h * 0.22), QPointF(w * 0.20, h * 0.62), QPointF(w * 0.36, h * 0.39))
+        path.cubicTo(QPointF(w * 0.46, h * 0.23), QPointF(w * 0.55, h * 0.18), QPointF(w * 0.67, h * 0.31))
+        path.cubicTo(QPointF(w * 0.78, h * 0.44), QPointF(w * 0.86, h * 0.20), QPointF(w * 1.06, h * 0.34))
+        contours.append((path, primary, 66, 1.35))
+
+        path = QPainterPath(QPointF(-w * 0.05, h * 0.73))
+        path.cubicTo(QPointF(w * 0.14, h * 0.58), QPointF(w * 0.22, h * 0.91), QPointF(w * 0.40, h * 0.76))
+        path.cubicTo(QPointF(w * 0.52, h * 0.66), QPointF(w * 0.64, h * 0.61), QPointF(w * 0.74, h * 0.72))
+        path.cubicTo(QPointF(w * 0.84, h * 0.82), QPointF(w * 0.92, h * 0.58), QPointF(w * 1.05, h * 0.70))
+        contours.append((path, secondary, 62, 1.45))
+
+        path = QPainterPath(QPointF(w * 0.12, -h * 0.05))
+        path.cubicTo(QPointF(w * 0.22, h * 0.09), QPointF(w * 0.23, h * 0.35), QPointF(w * 0.31, h * 0.39))
+        path.cubicTo(QPointF(w * 0.38, h * 0.43), QPointF(w * 0.39, h * 0.18), QPointF(w * 0.48, h * 0.14))
+        path.cubicTo(QPointF(w * 0.58, h * 0.10), QPointF(w * 0.62, h * 0.29), QPointF(w * 0.72, h * 0.26))
+        contours.append((path, highlight, 42, 1.05))
+
+        path = QPainterPath(QPointF(w * 0.36, h * 1.06))
+        path.cubicTo(QPointF(w * 0.39, h * 0.86), QPointF(w * 0.49, h * 0.93), QPointF(w * 0.55, h * 0.82))
+        path.cubicTo(QPointF(w * 0.63, h * 0.69), QPointF(w * 0.69, h * 0.91), QPointF(w * 0.78, h * 0.81))
+        path.cubicTo(QPointF(w * 0.86, h * 0.72), QPointF(w * 0.89, h * 0.90), QPointF(w * 1.03, h * 0.84))
+        contours.append((path, primary, 48, 1.10))
+
+        path = QPainterPath(QPointF(w * 0.55, h * 0.08))
+        path.cubicTo(QPointF(w * 0.69, h * 0.02), QPointF(w * 0.68, h * 0.24), QPointF(w * 0.79, h * 0.28))
+        path.cubicTo(QPointF(w * 0.88, h * 0.31), QPointF(w * 0.88, h * 0.49), QPointF(w * 1.04, h * 0.45))
+        contours.append((path, secondary, 48, 1.15))
+
+        path = QPainterPath(QPointF(-w * 0.04, h * 0.89))
+        path.cubicTo(QPointF(w * 0.18, h * 0.83), QPointF(w * 0.24, h * 1.00), QPointF(w * 0.44, h * 0.93))
+        path.cubicTo(QPointF(w * 0.61, h * 0.87), QPointF(w * 0.78, h * 0.98), QPointF(w * 1.04, h * 0.91))
+        contours.append((path, highlight, 34, 0.95))
+
+        for contour, color, alpha, line_width in contours:
+            draw_light_path(contour, color, alpha, line_width)
+
+        # Restrained glow nodes and tiny particles provide depth. All positions
+        # are deterministic, so the static default never flickers or drifts.
+        node_specs = (
+            (0.115, 0.350, primary, True), (0.265, 0.675, secondary, False),
+            (0.355, 0.390, highlight, True), (0.585, 0.214, secondary, False),
+            (0.680, 0.312, primary, True), (0.792, 0.718, highlight, True),
+            (0.865, 0.286, secondary, False), (0.925, 0.835, primary, True),
+        )
+        p.setPen(Qt.NoPen)
+        for index, (x_ratio, y_ratio, color, strong) in enumerate(node_specs):
+            point = QPointF(w * x_ratio, h * y_ratio)
+            node_pulse = (0.80 + 0.20 * math.sin(phase * 0.21 + index)) if phase else 0.92
+            if strong:
+                radius = 18.0 + 4.0 * node_pulse
+                node_halo = QRadialGradient(point, radius)
+                node_halo.setColorAt(0.0, self._alpha_color(color, int(122 * visual_scale * node_pulse)))
+                node_halo.setColorAt(0.34, self._alpha_color(color, int(44 * visual_scale * node_pulse)))
+                node_halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+                p.setBrush(QBrush(node_halo))
+                p.drawEllipse(point, radius, radius)
+            p.setBrush(self._alpha_color(color, int((170 if strong else 112) * visual_scale)))
+            dot_radius = 2.3 if strong else 1.6
+            p.drawEllipse(point, dot_radius, dot_radius)
+
+        for index in range(28):
+            x = w * (((index * 73 + 19) % 997) / 997.0)
+            y = h * (0.13 + 0.76 * (((index * 151 + 31) % 991) / 991.0))
+            color = primary if index % 3 else secondary
+            alpha = int((18 + (index % 4) * 5) * visual_scale)
+            p.setBrush(self._alpha_color(color, alpha))
+            radius = 0.7 + (index % 3) * 0.25
+            p.drawEllipse(QPointF(x, y), radius, radius)
+
+        # Glass sheen and vignette preserve contrast for the existing title,
+        # cards, buttons, and dial without changing their placement.
+        sheen = QLinearGradient(0, 0, 0, h)
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 13 if not neutral_off else 8))
+        sheen.setColorAt(0.20, QColor(255, 255, 255, 3))
+        sheen.setColorAt(0.56, QColor(255, 255, 255, 0))
+        sheen.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(r, sheen)
+
+        vignette = QRadialGradient(QPointF(w * 0.50, h * 0.49), max(w, h) * 0.82)
+        vignette.setColorAt(0.0, QColor(0, 0, 0, 0))
+        vignette.setColorAt(0.57, QColor(0, 0, 0, 0))
+        vignette.setColorAt(1.0, QColor(0, 0, 0, 92 if not neutral_off else 104))
+        p.fillRect(r, vignette)
+
+        p.end()
+        return pixmap
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
@@ -6531,6 +6967,7 @@ class ThermostatScreen(Page):
         # visible transitions whenever the reported temperature meaningfully changes.
         kid_mode = self.kid_mode_active()
         cache_key = (
+            current_theme(),
             w,
             h,
             round(current, 1),
@@ -7404,7 +7841,25 @@ class ThermostatScreen(Page):
             b.setToolTip(full_name)
             b.setFixedHeight(34)
             b.setFixedWidth(max(82, min(166, 38 + len(display_name) * 8)))
-            b.setStyleSheet(self._quiet_segment_style(False, compact=True))
+            themed_stylesheet(b, self._quiet_segment_style(False, compact=True), """
+                QPushButton {
+                    background:qlineargradient(x1:0,y1:0,x2:1,y2:1,
+                        stop:0 rgba(255,255,255,0.12),
+                        stop:1 rgba(49,63,88,0.76));
+                    color:#eef8ff;
+                    border:1px solid rgba(130,229,255,0.42);
+                    border-radius:17px;
+                    padding:0 10px;
+                    font-family:Arial;
+                    font-weight:900;
+                    font-size:11px;
+                }
+                QPushButton:pressed {
+                    background:rgba(71,224,255,0.34);
+                    border-color:rgba(71,224,255,0.82);
+                    color:#ffffff;
+                }
+            """)
             b.clicked.connect(lambda checked=False, s=copy.deepcopy(sched): self.apply_schedule_now(s))
             b.setEnabled(not self.screen_control_locked())
             self.schedule_shortcuts_lay.addWidget(b)
@@ -7477,14 +7932,14 @@ class ThermostatScreen(Page):
         rail = QFrame()
         rail.setObjectName(name)
         rail.setAttribute(Qt.WA_StyledBackground, True)
-        rail.setStyleSheet(f"""
+        themed_stylesheet(rail, f"""
             QFrame#{name} {{
                 background:qlineargradient(x1:0,y1:0,x2:1,y2:1,
                     stop:0 rgba(255,255,255,0.075), stop:1 rgba(7,17,25,0.38));
                 border:1px solid rgba(213,240,234,0.20);
                 border-radius:{19 if name == "routineRail" else 22}px;
             }}
-        """)
+        """, "QFrame#routineRail {background:transparent;border:0;}")
         lay = QHBoxLayout(rail)
         lay.setContentsMargins(4, 3, 4, 3)
         lay.setSpacing(3)
@@ -8666,6 +9121,8 @@ class InfoTile(HoldCard):
             p.drawText(icon_rect, Qt.AlignCenter, self.symbol)
 
     def paintEvent(self, event):
+        if original_theme():
+            return InfoTile._original_paintEvent(self, event)
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
@@ -8710,6 +9167,97 @@ class InfoTile(HoldCard):
             g.setColorAt(0.0, QColor(54, 121, 110, 192 if self.good else 150))
             g.setColorAt(0.48, QColor(16, 53, 60, 214))
             g.setColorAt(1.0, QColor(17, 34, 39, 225))
+            border_color = QColor(80, 245, 202, 136 if self.good else 78)
+        if pressed:
+            # Darken the face and strengthen the border so the response remains
+            # obvious on the wall panel even without haptics.
+            darker = QLinearGradient(r.topLeft(), r.bottomRight())
+            if armed_alarm:
+                darker.setColorAt(0.0, QColor(80, 13, 32, 238))
+                darker.setColorAt(1.0, QColor(17, 8, 23, 244))
+            elif open_door:
+                darker.setColorAt(0.0, QColor(84, 45, 13, 236))
+                darker.setColorAt(1.0, QColor(12, 15, 26, 242))
+            else:
+                darker.setColorAt(0.0, QColor(13, 67, 61, 232))
+                darker.setColorAt(1.0, QColor(8, 17, 29, 242))
+            g = darker
+            border_color = QColor(
+                min(255, border_color.red() + 36),
+                min(255, border_color.green() + 36),
+                min(255, border_color.blue() + 36),
+                min(235, border_color.alpha() + 66),
+            )
+        p.setBrush(QBrush(g))
+        p.setPen(QPen(border_color, 1.6))
+        p.drawRoundedRect(r, 28, 28)
+
+        self.draw_icon(p, r.center().x(), r.top() + 50, 68)
+
+        p.setFont(font(15, QFont.Black))
+        p.setPen(QColor(246, 251, 255))
+        p.drawText(QRectF(r.left() + 16, r.top() + 99, r.width() - 32, 24), Qt.AlignCenter, self.title)
+
+        badge_text = str(self.value or "").upper()
+        fm = p.fontMetrics()
+        badge_w = max(86, min(r.width() - 34, fm.horizontalAdvance(badge_text) + 28))
+        badge = QRectF(r.center().x() - badge_w / 2, r.top() + 127, badge_w, 24)
+        if armed_alarm:
+            badge_color = QColor(202, 42, 76, 226)
+        elif open_door:
+            badge_color = QColor(210, 126, 40, 220)
+        else:
+            badge_color = QColor(38, 160, 126, 214 if self.good else 145)
+        p.setBrush(badge_color)
+        p.setPen(Qt.NoPen)
+        p.drawRoundedRect(badge, 12, 12)
+        p.setFont(font(9, QFont.Black, 18))
+        p.setPen(QColor(230, 255, 247))
+        p.drawText(badge, Qt.AlignCenter, badge_text)
+
+    def _original_paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        pressed = self.press_feedback and (self._press_visual_down or self._press_feedback_active)
+        if pressed:
+            # Match the touchscreen keypad feedback: the card physically sinks
+            # while touched and briefly remains illuminated after release.
+            r = r.adjusted(4, 5, -4, -3)
+
+        armed_alarm = "alarm" in self.title.lower() and (
+            self.alarm_state.startswith("armed") or self.alarm_state in {"arming", "pending", "triggered"}
+        )
+        open_door = ("door" in self.title.lower() and str(self.value or "").lower() in {"open", "opened", "opening", "on"}) or ("alarm" in self.title.lower() and self.alarm_state != "disarmed" and not armed_alarm)
+        pulse = 34 if (armed_alarm and self.flash_on) else 0
+        glow = QRadialGradient(QPointF(r.center().x(), r.top() + 70), max(r.width(), r.height()) * 0.8)
+        if armed_alarm:
+            glow.setColorAt(0.0, QColor(255, 45, 92, 98 + pulse))
+            glow.setColorAt(0.62, QColor(115, 17, 39, 64 + pulse))
+        elif open_door:
+            glow.setColorAt(0.0, QColor(255, 178, 73, 78))
+            glow.setColorAt(0.62, QColor(122, 70, 22, 44))
+        else:
+            glow.setColorAt(0.0, QColor(42, 255, 187, 68 if self.good else 32))
+            glow.setColorAt(0.62, QColor(27, 102, 86, 40))
+        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(r, glow)
+
+        g = QLinearGradient(r.topLeft(), r.bottomRight())
+        if armed_alarm:
+            g.setColorAt(0.0, QColor(122, 23, 49, 232))
+            g.setColorAt(0.48, QColor(66, 16, 37, 224))
+            g.setColorAt(1.0, QColor(23, 12, 29, 236))
+            border_color = QColor(255, 67, 111, 178 + min(pulse, 40))
+        elif open_door:
+            g.setColorAt(0.0, QColor(126, 73, 23, 222))
+            g.setColorAt(0.48, QColor(58, 41, 27, 218))
+            g.setColorAt(1.0, QColor(18, 22, 35, 232))
+            border_color = QColor(255, 190, 91, 148)
+        else:
+            g.setColorAt(0.0, QColor(24, 102, 89, 216 if self.good else 166))
+            g.setColorAt(0.48, QColor(16, 53, 60, 214))
+            g.setColorAt(1.0, QColor(12, 23, 39, 232))
             border_color = QColor(80, 245, 202, 136 if self.good else 78)
         if pressed:
             # Darken the face and strengthen the border so the response remains
@@ -8995,7 +9543,7 @@ class RoomScreen(Page):
             if item.widget(): item.widget().deleteLater()
         active = nested_get(self.config, "roomControl", "room", default="living")
         room = nested_get(self.config, "roomControl", "rooms", active, default={}) or {}
-        self.title.setText(f"<span style='color:#a9ebd9; letter-spacing:2px; font-size:11px; font-weight:700'>ROOM CONTROL</span><br><span style='font-size:34px; font-weight:700; color:#ffffff'>{room.get('label') or active}</span>")
+        self.title.set_theme_title("ROOM CONTROL", room.get("label") or active)
         controls = room.get("controls") or []
         for idx, control in enumerate(controls):
             card = RoomControlCard(control)
@@ -9480,7 +10028,7 @@ class LightsScreen(Page):
             if item.widget(): item.widget().deleteLater()
         active = nested_get(self.config, "lights", "room", default="living")
         room = nested_get(self.config, "lights", "rooms", active, default={}) or {}
-        self.title.setText(f"<span style='color:#a9ebd9; letter-spacing:2px; font-size:11px; font-weight:700'>LIGHT CONTROL</span><br><span style='font-size:34px; font-weight:700; color:#ffffff'>{room.get('label') or active}</span>")
+        self.title.set_theme_title("LIGHT CONTROL", room.get("label") or active)
         for idx, light in enumerate(room.get("lights") or []):
             card = LightCard(light)
             card.powerClicked.connect(self.toggle_light)
@@ -9980,8 +10528,8 @@ class BlindCard(GlassPanel):
         self.open_btn = RoundButton("Open", active=False, min_h=38, parent=self)
         self.close_btn = RoundButton("Close", active=False, min_h=38, parent=self)
         self.preview = BlindPreview(parent=self)
-        self.open_btn.setStyleSheet(button_style(True) + "QPushButton{border-radius:18px;padding:0;} QPushButton:pressed{padding:0;}" )
-        self.close_btn.setStyleSheet(button_style(False) + "QPushButton{border-radius:18px;padding:0;} QPushButton:pressed{padding:0;}" )
+        themed_stylesheet(self.open_btn, button_style(True, theme="glassy") + "QPushButton{border-radius:18px;padding:0;} QPushButton:pressed{padding:0;}", button_style(False, theme="original") + "QPushButton{background:#ffe8a6;color:#2b2116;border-radius:18px;}")
+        themed_stylesheet(self.close_btn, button_style(False, theme="glassy") + "QPushButton{border-radius:18px;padding:0;} QPushButton:pressed{padding:0;}", button_style(False, theme="original") + "QPushButton{background:#f2eee4;color:#2b2116;border-radius:18px;}")
         self.open_btn.clicked.connect(lambda: self.openClicked.emit(self.blind))
         self.close_btn.clicked.connect(lambda: self.closeClicked.emit(self.blind))
         self.preview.positionPreviewed.connect(self.preview_position)
@@ -10117,7 +10665,7 @@ class BlindsScreen(Page):
             if item.widget(): item.widget().deleteLater()
         active = nested_get(self.config, "blinds", "room", default="living")
         room = nested_get(self.config, "blinds", "rooms", active, default={}) or {}
-        self.title.setText(f"<span style='color:#a9ebd9; letter-spacing:2px; font-size:11px; font-weight:700'>SHADE CONTROL</span><br><span style='font-size:34px; font-weight:700; color:#ffffff'>{room.get('label') or active}</span>")
+        self.title.set_theme_title("SHADE CONTROL", room.get("label") or active)
         for idx, blind in enumerate(room.get("blinds") or []):
             card = BlindCard(blind)
             card.openClicked.connect(lambda b: self.blind_action(b, "open"))
@@ -10285,7 +10833,7 @@ class AudioScreen(Page):
         now = QLabel("NOW PLAYING")
         now.setAlignment(Qt.AlignCenter)
         now.setFont(font(9, QFont.Black, 28))
-        now.setStyleSheet("color:#a9ebd9; letter-spacing:3px;")
+        themed_stylesheet(now, "color:#a9ebd9; letter-spacing:3px;", "color:#46e8ff; letter-spacing:5px;")
         lay.addWidget(now)
 
         self.now_card = GlassPanel(radius=30)
@@ -10315,7 +10863,7 @@ class AudioScreen(Page):
         text_col.setSpacing(8)
         self.track = QLabel("Nothing\nPlaying")
         self.track.setWordWrap(True)
-        self.track.setFont(font(34, QFont.DemiBold))
+        themed_font(self.track, font(34, QFont.DemiBold), font(38, QFont.Black))
         self.track.setStyleSheet("color:#f6f8ff; line-height:0.96;")
         self.artist_label = QLabel("Livingroom Sonos")
         self.artist_label.setWordWrap(True)
@@ -10404,7 +10952,7 @@ class AudioScreen(Page):
         self.source = QComboBox()
         self.source.setMinimumWidth(145)
         self.source.setMinimumHeight(48)
-        self.source.setStyleSheet("QComboBox{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(123,163,166,0.26),stop:1 rgba(17,34,40,0.93)); color:#f6f8ff; border:1px solid rgba(194,230,224,0.32); border-radius:16px; padding:8px 10px; font-weight:900;} QAbstractItemView{background:#1b3035;color:#fff; selection-background-color:#a9ebd9; selection-color:#102a2d;}")
+        themed_stylesheet(self.source, "QComboBox{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(123,163,166,0.26),stop:1 rgba(17,34,40,0.93)); color:#f6f8ff; border:1px solid rgba(194,230,224,0.32); border-radius:16px; padding:8px 10px; font-weight:900;} QAbstractItemView{background:#1b3035;color:#fff; selection-background-color:#a9ebd9; selection-color:#102a2d;}", "QComboBox{background:rgba(22,36,52,0.88); color:#f6f8ff; border:1px solid rgba(71,224,255,0.20); border-radius:16px; padding:8px 10px; font-weight:900;} QAbstractItemView{background:#182235;color:#fff; selection-background-color:#45e5ff; selection-color:#071420;}")
         self.source.activated[str].connect(lambda text: self.media_action("source", text))
         source_col.addWidget(source_text)
         source_col.addWidget(self.source)
@@ -10451,7 +10999,12 @@ class AudioScreen(Page):
         self.volume = TouchFriendlySlider(Qt.Horizontal)
         self.volume.setRange(0, 100)
         self.volume.setMinimumHeight(58)
-        self.volume.setStyleSheet(slider_style("horizontal", 18, 46, 14))
+        themed_stylesheet(self.volume, slider_style("horizontal", 18, 46, 14, theme="glassy"), """
+            QSlider::groove:horizontal { height:18px; border-radius:9px; background:rgba(160,170,190,0.23); }
+            QSlider::sub-page:horizontal { height:18px; border-radius:9px; background:#49e6ff; }
+            QSlider::add-page:horizontal { height:18px; border-radius:9px; background:rgba(110,92,180,0.42); }
+            QSlider::handle:horizontal { width:46px; height:46px; margin:-14px 0; border-radius:23px; background:#f8f5ff; border:1px solid rgba(255,255,255,0.42); }
+        """)
         self.tv_power = ModernAudioButton("tv", "TV Power", min_h=64, holdable=True)
         self.tv_power.setMinimumWidth(126)
         self.projector = ModernAudioButton("projector", "Projector", min_h=64, holdable=True)
@@ -10499,7 +11052,12 @@ class AudioScreen(Page):
             sl.setValue(50)
             sl.setMinimumWidth(68)
             sl.setMinimumHeight(168)
-            sl.setStyleSheet(slider_style("vertical", 18, 46, 14))
+            themed_stylesheet(sl, slider_style("vertical", 18, 46, 14, theme="glassy"), """
+                QSlider::groove:vertical { width:18px; border-radius:9px; background:rgba(160,170,190,0.23); }
+                QSlider::add-page:vertical { width:18px; border-radius:9px; background:#49e6ff; }
+                QSlider::sub-page:vertical { width:18px; border-radius:9px; background:rgba(110,92,180,0.42); }
+                QSlider::handle:vertical { height:46px; width:46px; margin:0 -14px; border-radius:23px; background:#f8f5ff; border:1px solid rgba(255,255,255,0.42); }
+            """)
             v.addWidget(label)
             v.addWidget(sl, 1, Qt.AlignHCenter)
             self.eq_sliders[key] = (sl, label)
@@ -12071,8 +12629,11 @@ class PeopleSelectionDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         self.loadCompleted.connect(self._handle_people_loaded)
@@ -12271,8 +12832,11 @@ class AlexaLockoutSelectionDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         self.loadCompleted.connect(self._handle_loaded)
@@ -12832,8 +13396,21 @@ class DeviceInternetSelectionDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+            QLineEdit {
+                background:rgba(7,13,25,0.96);
+                color:#ffffff;
+                border:1px solid rgba(100,229,255,0.42);
+                border-radius:11px;
+                padding:8px 12px;
+                font-weight:900;
+                font-size:14px;
+                min-height:28px;
+            }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
             QLineEdit {
                 background:rgba(7,13,25,0.96);
@@ -13137,8 +13714,14 @@ class DeviceInternetScheduleEditDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(700, 500)
         self.resize(980, 650)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+            QScrollArea { background:transparent; border:0; }
+            QScrollBar:vertical { background:rgba(255,255,255,0.06); width:10px; border-radius:5px; }
+            QScrollBar::handle:vertical { background:rgba(85,240,255,0.45); min-height:28px; border-radius:5px; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
             QScrollArea { background:transparent; border:0; }
             QScrollBar:vertical { background:rgba(255,255,255,0.06); width:10px; border-radius:5px; }
@@ -13435,8 +14018,11 @@ class ThermostatSyncSelectionDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         self.loadCompleted.connect(self._handle_peers_loaded)
@@ -13690,8 +14276,11 @@ class HouseSyncSelectionDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         self.loadCompleted.connect(self._handle_peers_loaded)
@@ -14026,8 +14615,11 @@ class LightColorDialog(QDialog):
         self.setWindowTitle(title)
         self.setModal(True)
         self.resize(900, 520)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         root = QVBoxLayout(self)
@@ -14159,8 +14751,11 @@ class RoomManagerSettingsDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(760, 500)
         self.resize(1280, 800)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
 
@@ -14765,8 +15360,11 @@ class SimplePageSettingsDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(640, 420)
         self.resize(1280, 800)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         root = QVBoxLayout(self)
@@ -15089,8 +15687,13 @@ class AudioVolumeLockDialog(QDialog):
         self.setWindowTitle("Volume Lock")
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.resize(1040, 650)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+            QCheckBox { color:#eef5ff; font-size:14px; font-weight:900; spacing:8px; min-height:30px; }
+            QCheckBox::indicator { width:24px; height:24px; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
             QCheckBox { color:#eef5ff; font-size:14px; font-weight:900; spacing:8px; min-height:30px; }
             QCheckBox::indicator { width:24px; height:24px; }
@@ -16078,9 +16681,49 @@ class SettingsDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(760, 500)
         self.resize(1280, 800)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog {
                 background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #293d40,stop:0.48 #172c32,stop:1 #101a22);
+                color:#f7fbff;
+            }
+            QLabel {
+                color:#f7fbff;
+                font-family:Arial;
+            }
+            QLineEdit {
+                background:rgba(7,13,25,0.96);
+                color:#ffffff;
+                border:1px solid rgba(100,229,255,0.30);
+                border-radius:9px;
+                padding:5px 8px;
+                font-weight:900;
+                font-size:12px;
+                min-height:22px;
+            }
+            QScrollArea {
+                background:transparent;
+                border:0;
+            }
+            QScrollArea > QWidget > QWidget {
+                background:transparent;
+            }
+            QScrollBar:vertical {
+                background:rgba(255,255,255,0.05);
+                width:12px;
+                margin:0;
+                border-radius:6px;
+            }
+            QScrollBar::handle:vertical {
+                background:rgba(70,223,255,0.72);
+                min-height:42px;
+                border-radius:6px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height:0;
+            }
+        """, """
+            QDialog {
+                background:#07101f;
                 color:#f7fbff;
             }
             QLabel {
@@ -18738,7 +19381,7 @@ class SettingsDialog(QDialog):
 
     def adjust_brightness_rule_percent(self, index: int, direction: int):
         rules = self.screen_brightness_rules()
-        if index < 0 or index >= len(rules):
+        if index < 0 or index >= len(rules) or rules[index].get("sleepScreen"):
             return
         try:
             current = int(round(float(rules[index].get("brightnessPercent", 40))))
@@ -18746,6 +19389,12 @@ class SettingsDialog(QDialog):
             current = 40
         rules[index]["brightnessPercent"] = int(clamp(current + (5 * int(direction)), SCREEN_BRIGHTNESS_MIN_PERCENT, SCREEN_BRIGHTNESS_MAX_PERCENT))
         self.mark_display_settings_dirty()
+
+    def toggle_brightness_rule_sleep(self, index: int, checked: bool):
+        rules = self.screen_brightness_rules()
+        if 0 <= index < len(rules):
+            rules[index]["sleepScreen"] = bool(checked)
+            self.mark_display_settings_dirty()
 
     def toggle_brightness_rule_state(self, index: int):
         rules = self.screen_brightness_rules()
@@ -18866,6 +19515,7 @@ class SettingsDialog(QDialog):
             "domain": str(entity.get("domain") or entity_id.split(".", 1)[0]),
             "state": state,
             "brightnessPercent": 40 if state == "on" else int(self.screen_setting_values.get("brightnessNormalPercent", SCREEN_BRIGHTNESS_DEFAULT_PERCENT)),
+            "sleepScreen": False,
         })
         self.mark_display_settings_dirty()
 
@@ -18880,7 +19530,7 @@ class SettingsDialog(QDialog):
                 widget.deleteLater()
         rules = self.screen_brightness_rules()
         if not rules:
-            empty = QLabel("No entity rules. Add one to change brightness when a Home Assistant entry turns ON or OFF.")
+            empty = QLabel("No entity rules. Add one to dim or sleep the screen when a Home Assistant entry turns ON or OFF.")
             empty.setWordWrap(True)
             empty.setFont(font(8, QFont.Bold))
             empty.setStyleSheet("color:#91a5c0; background:rgba(5,10,20,0.26); border:1px dashed rgba(160,180,210,0.20); border-radius:8px; padding:7px;")
@@ -18889,9 +19539,13 @@ class SettingsDialog(QDialog):
         for index, rule in enumerate(rules):
             row = QFrame()
             row.setStyleSheet("background:rgba(5,10,20,0.36); border:1px solid rgba(160,180,210,0.18); border-radius:9px;")
-            row_lay = QHBoxLayout(row)
+            row_lay = QVBoxLayout(row)
             row_lay.setContentsMargins(8, 5, 8, 5)
-            row_lay.setSpacing(6)
+            row_lay.setSpacing(5)
+            trigger_row = QHBoxLayout()
+            action_row = QHBoxLayout()
+            trigger_row.setSpacing(6)
+            action_row.setSpacing(6)
             name = str(rule.get("name") or rule.get("entityId") or "Brightness trigger")
             entity_id = str(rule.get("entityId") or "")
             label = QLabel(f"{name}\n{entity_id}")
@@ -18916,12 +19570,23 @@ class SettingsDialog(QDialog):
             remove = RoundButton("Remove", active=False, kind="danger", min_h=32)
             remove.setMinimumWidth(86)
             remove.clicked.connect(lambda checked=False, i=index: self.remove_brightness_rule(i))
-            row_lay.addWidget(label, 1)
-            row_lay.addWidget(state_button)
-            row_lay.addWidget(minus)
-            row_lay.addWidget(value)
-            row_lay.addWidget(plus)
-            row_lay.addWidget(remove)
+            sleep = QCheckBox("Sleep screen")
+            sleep.setStyleSheet(self.screen_compact_checkbox_style())
+            sleep.setChecked(bool(rule.get("sleepScreen", False)))
+            sleep.toggled.connect(lambda checked, i=index: self.toggle_brightness_rule_sleep(i, checked))
+            for control in (minus, value, plus):
+                control.setEnabled(not sleep.isChecked())
+            if sleep.isChecked():
+                value.setStyleSheet("color:#8fa5c2; background:transparent; border:0; padding:4px;")
+            trigger_row.addWidget(label, 1)
+            trigger_row.addWidget(state_button)
+            trigger_row.addWidget(remove)
+            action_row.addWidget(sleep, 1)
+            action_row.addWidget(minus)
+            action_row.addWidget(value)
+            action_row.addWidget(plus)
+            row_lay.addLayout(trigger_row)
+            row_lay.addLayout(action_row)
             layout.addWidget(row)
 
     def build_compact_screen_timeout_row(self, checkbox: QCheckBox, key: str) -> QFrame:
@@ -18988,6 +19653,7 @@ class SettingsDialog(QDialog):
             display = {}
             self.s.config["display"] = display
         display.update({
+            "theme": normalize_theme(self.screen_setting_values.get("theme")),
             "inactivityAutoOffEnabled": bool(self.screen_setting_values.get("inactivityAutoOffEnabled", True)),
             "inactivityAutoOffMinutes": int(self.screen_setting_values.get("inactivityAutoOffMinutes", DEFAULT_SCREEN_INACTIVITY_MINUTES)),
             "motionAutoSleepEnabled": bool(self.screen_setting_values.get("motionAutoSleepEnabled", False)),
@@ -19027,7 +19693,15 @@ class SettingsDialog(QDialog):
         self.screen_setting_values[key] = int(clamp(current + (step * int(direction)), 1, 720))
         self.mark_display_settings_dirty()
 
+    def set_screen_theme(self, _index: int):
+        self.screen_setting_values["theme"] = normalize_theme(self.screen_theme_combo.currentData())
+        self.mark_display_settings_dirty()
+
     def refresh_screen_setting_controls(self):
+        if hasattr(self, "screen_theme_combo"):
+            self.screen_theme_combo.blockSignals(True)
+            self.screen_theme_combo.setCurrentIndex(self.screen_theme_combo.findData(normalize_theme(self.screen_setting_values.get("theme"))))
+            self.screen_theme_combo.blockSignals(False)
         inactivity = int(self.screen_setting_values.get("inactivityAutoOffMinutes", DEFAULT_SCREEN_INACTIVITY_MINUTES))
         motion = int(self.screen_setting_values.get("motionAutoSleepMinutes", 5))
         step = int(self.screen_setting_values.get("timeoutAdjustmentStepMinutes", 1))
@@ -19764,6 +20438,22 @@ class SettingsDialog(QDialog):
         unit.layout().addLayout(unit_row)
 
         display = self.add_section("Screen Settings", 7, 0, 1, 4)
+        theme_title = QLabel("THEMES")
+        theme_title.setFont(font(9, QFont.Black))
+        theme_title.setStyleSheet("color:#46e8ff; letter-spacing:1px; background:transparent; border:0;")
+        display.layout().addWidget(theme_title)
+        theme_row = QHBoxLayout()
+        theme_label = QLabel("Display theme")
+        theme_label.setFont(font(9, QFont.Bold))
+        theme_label.setStyleSheet("color:#e6efff; background:transparent; border:0;")
+        self.screen_theme_combo = QComboBox()
+        self.screen_theme_combo.setStyleSheet("QComboBox{background:#101b2a;color:white;border:1px solid rgba(85,240,255,0.28);border-radius:7px;padding:6px 10px;font-weight:900;min-height:28px;} QAbstractItemView{background:#182235;color:white;selection-background-color:#45e5ff;selection-color:#071420;}")
+        self.screen_theme_combo.addItem("Glassy", "glassy")
+        self.screen_theme_combo.addItem("Original", "original")
+        self.screen_theme_combo.currentIndexChanged.connect(self.set_screen_theme)
+        theme_row.addWidget(theme_label, 1)
+        theme_row.addWidget(self.screen_theme_combo, 1)
+        display.layout().addLayout(theme_row)
         rotation_title = QLabel("SCREEN ROTATION")
         rotation_title.setFont(font(9, QFont.Black))
         rotation_title.setStyleSheet("color:#46e8ff; letter-spacing:1px; background:transparent; border:0;")
@@ -19901,7 +20591,7 @@ class SettingsDialog(QDialog):
         self.screen_brightness_rules_layout.setSpacing(5)
         display.layout().addWidget(rules_widget)
 
-        brightness_note = QLabel("Entity rules are read-only triggers. Add the same entry twice to define separate ON and OFF brightness levels. Time ranges can cross midnight; outside the range the screen returns to Normal unless another rule matches.")
+        brightness_note = QLabel("Sleep screen overrides dimming on a matching rule, just like the moon button. Touch to wake; the same rule will not sleep again until its trigger changes back and matches again. Add separate ON and OFF rules if needed. Time ranges can cross midnight.")
         brightness_note.setWordWrap(True)
         brightness_note.setFont(font(7, QFont.Black))
         brightness_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
@@ -20193,6 +20883,7 @@ class SettingsDialog(QDialog):
         display_patch = {
             key: copy.deepcopy(self.s.config.get("display", {}).get(key))
             for key in (
+                "theme",
                 "inactivityAutoOffEnabled",
                 "inactivityAutoOffMinutes",
                 "motionAutoSleepEnabled",
@@ -21338,6 +22029,7 @@ class MainWindow(Background):
         self._thermal_protection_active = False
         self._thermal_suspended_timers: dict[str, tuple[QTimer, int, bool, bool]] = {}
         self._display_sleeping = False
+        self._display_sleep_generation = 0
         self._display_wake_block_until = 0.0
         self._motion_wake_block_until = 0.0
         self._manual_sleep_touch_only = False
@@ -21429,6 +22121,8 @@ class MainWindow(Background):
         self.screenBrightnessCompleted.connect(self.handle_screen_brightness_completed)
         self.screenBrightnessRuleStatesCompleted.connect(self.handle_screen_brightness_rule_states_completed)
         self._screen_brightness_rule_states: dict[str, str] = {}
+        self._screen_sleep_rule_latches: set[tuple[str, str]] = set()
+        self._screen_brightness_ha_context = None
         self._screen_brightness_rule_poll_running = False
         self._screen_brightness_automation_target: int | None = None
         self.screen_brightness_automation_timer = QTimer(self)
@@ -21621,6 +22315,7 @@ class MainWindow(Background):
                 loaded_config = record.get("config")
                 if isinstance(loaded_config, dict):
                     self.s.config = loaded_config
+                    self.apply_display_theme()
                     trace_runtime("startup configuration loaded")
                 else:
                     trace_runtime("startup configuration unavailable")
@@ -22786,19 +23481,41 @@ class MainWindow(Background):
 
         threading.Thread(target=worker, name="screen-power-command", daemon=True).start()
 
-    def enter_display_sleep(self, manual: bool = False):
+    def apply_display_theme(self):
+        """Apply the saved visual theme in place, keeping all controls and state."""
+        if not set_ui_theme(self.current_screen_display_settings().get("theme")):
+            return
+        for widget in [self, *self.findChildren(QWidget)]:
+            refresh_themed_widget(widget)
+        for widget in (self.header, self.pages.get("Thermostat")):
+            if widget is not None and widget.layout() is not None:
+                widget.layout().invalidate()
+                widget.layout().activate()
+        page = self.pages.get("Thermostat")
+        if isinstance(page, ThermostatScreen):
+            page.position_main_controls()
+        self.position_sleep_controls()
+        self.update()
+
+    def enter_display_sleep(self, manual: bool = False, *, touch_only: bool = False):
         if manual and getattr(self, "navigation_locked", False):
             self.toast.show_message(self.lock_restriction_message())
             return
+        touch_only = bool(manual or touch_only)
         if getattr(self, "_display_sleeping", False):
+            if touch_only:
+                self._manual_sleep_touch_only = True
+                self._update_screen_motion_poll_interval()
             return
         self._display_sleeping = True
+        self._display_sleep_generation = getattr(self, "_display_sleep_generation", 0) + 1
+        generation = self._display_sleep_generation
         self._display_wake_block_until = 0.0
-        self._motion_wake_block_until = time.monotonic() + (5.0 if manual else 0.0)
+        self._motion_wake_block_until = time.monotonic() + (5.0 if touch_only else 0.0)
         # Pressing the on-screen Sleep button is an explicit request to keep the
         # display off. Preserve that state until a real touchscreen/mouse input
         # wakes it; motion and other programmatic wake paths must be ignored.
-        self._manual_sleep_touch_only = bool(manual)
+        self._manual_sleep_touch_only = touch_only
         self._update_screen_motion_poll_interval()
         self.position_sleep_controls()
         self.sleep_overlay.show()
@@ -22806,7 +23523,8 @@ class MainWindow(Background):
         # Give Qt one paint cycle to place the black shield before DPMS turns the
         # panel off. If DPMS is unsupported, the black shield still prevents burn-in
         # and blocks accidental touches.
-        QTimer.singleShot(120, lambda: self._run_display_power_command(SCREEN_SLEEP_OFF_COMMAND))
+        QTimer.singleShot(120, lambda: self._run_display_power_command(SCREEN_SLEEP_OFF_COMMAND)
+                          if self._display_sleeping and self._display_sleep_generation == generation else None)
 
     def wake_display_screen(self, source: str = "programmatic"):
         if not getattr(self, "_display_sleeping", False):
@@ -22855,10 +23573,14 @@ class MainWindow(Background):
             return start_minutes <= current_minutes < end_minutes
         return current_minutes >= start_minutes or current_minutes < end_minutes
 
-    def evaluate_screen_brightness_automation(self):
+    def evaluate_screen_brightness_automation(self, *, fresh_entity_states: bool = False):
         settings = self.current_screen_display_settings()
         rules = settings.get("brightnessEntityRules") if isinstance(settings.get("brightnessEntityRules"), list) else []
         time_enabled = bool(settings.get("brightnessTimeEnabled", False))
+        sleep_keys = {(str(rule.get("entityId") or ""), str(rule.get("state") or "on"))
+                      for rule in rules if rule.get("sleepScreen")}
+        latches = self._screen_sleep_rule_latches
+        latches.intersection_update(sleep_keys)
         if not time_enabled and not rules:
             self._screen_brightness_automation_target = None
             return
@@ -22869,6 +23591,7 @@ class MainWindow(Background):
             matching_targets.append(int(clamp(settings.get("brightnessTimePercent", 40), SCREEN_BRIGHTNESS_MIN_PERCENT, SCREEN_BRIGHTNESS_MAX_PERCENT)))
 
         states = getattr(self, "_screen_brightness_rule_states", {}) or {}
+        matching_sleep = set()
         for rule in rules:
             if not isinstance(rule, dict):
                 continue
@@ -22877,6 +23600,13 @@ class MainWindow(Background):
                 continue
             expected = str(rule.get("state") or "on").strip().lower()
             actual = str(states.get(entity_id) or "").strip().lower()
+            if rule.get("sleepScreen"):
+                key = (entity_id, expected)
+                if actual == expected:
+                    matching_sleep.add(key)
+                elif fresh_entity_states and actual in {"on", "off"}:
+                    latches.discard(key)
+                continue
             if actual != expected:
                 continue
             try:
@@ -22887,6 +23617,17 @@ class MainWindow(Background):
 
         target = min(matching_targets) if matching_targets else normal
         self._screen_brightness_automation_target = target
+        if fresh_entity_states and matching_sleep - latches:
+            if not (self.background_interaction_busy()
+                    or getattr(self, "_settings_dialog_open", False)
+                    or getattr(self, "_thermal_protection_active", False)
+                    or self.assistant_overlay.is_active()
+                    or time.monotonic() < getattr(self, "_display_wake_block_until", 0.0)):
+                self.enter_display_sleep(touch_only=True)
+                if self._display_sleeping:
+                    latches.update(matching_sleep)
+        if self._display_sleeping and self._manual_sleep_touch_only:
+            return
         if int(getattr(self, "_screen_brightness_pct", target)) != target:
             self.set_screen_brightness_percent(target, show_feedback=False)
 
@@ -22897,10 +23638,17 @@ class MainWindow(Background):
         if not time_enabled and not rules:
             self._screen_brightness_automation_target = None
             self._screen_brightness_rule_states = {}
+            self._screen_sleep_rule_latches.clear()
             return
 
         # Time rules do not need Home Assistant and should continue to evaluate
         # even when HA is offline or an entity-state request is still in flight.
+        ha = self.s.ha()
+        context = (str(ha.get("url") or ""), str(ha.get("token") or ""))
+        if context != self._screen_brightness_ha_context:
+            self._screen_brightness_rule_states = {}
+            self._screen_sleep_rule_latches.clear()
+            self._screen_brightness_ha_context = context
         self.evaluate_screen_brightness_automation()
 
         entity_ids: list[str] = []
@@ -22914,7 +23662,6 @@ class MainWindow(Background):
             self._screen_brightness_rule_states = {}
             return
 
-        ha = self.s.ha()
         if not str(ha.get("url") or "").strip() or not str(ha.get("token") or "").strip():
             self._screen_brightness_rule_states = {}
             self.evaluate_screen_brightness_automation()
@@ -22922,26 +23669,34 @@ class MainWindow(Background):
         if getattr(self, "_screen_brightness_rule_poll_running", False):
             return
         self._screen_brightness_rule_poll_running = True
+        request_payload = self.s.ha_payload({"entityIds": entity_ids})
+        request_context = (context, frozenset(entity_ids))
 
         def worker():
             try:
                 result = self.s.api.post(
                     "/api/ha/room/states",
-                    self.s.ha_payload({"entityIds": entity_ids}),
+                    request_payload,
                 )
-                self.screenBrightnessRuleStatesCompleted.emit({"result": result, "error": None})
+                self.screenBrightnessRuleStatesCompleted.emit({"result": result, "error": None, "context": request_context})
             except Exception as exc:
-                self.screenBrightnessRuleStatesCompleted.emit({"result": None, "error": str(exc)})
+                self.screenBrightnessRuleStatesCompleted.emit({"result": None, "error": str(exc), "context": request_context})
 
         self._submit_status_worker(worker)
 
     def handle_screen_brightness_rule_states_completed(self, info: object):
         self._screen_brightness_rule_poll_running = False
         data = info if isinstance(info, dict) else {}
-        error = str(data.get("error") or "").strip()
-        if not error:
-            result = data.get("result") if isinstance(data.get("result"), dict) else {}
-            controls = result.get("controls") if isinstance(result.get("controls"), list) else []
+        ha = self.s.ha()
+        rules = self.current_screen_display_settings().get("brightnessEntityRules", [])
+        current_context = ((str(ha.get("url") or ""), str(ha.get("token") or "")),
+                           frozenset(str(rule.get("entityId") or "") for rule in rules))
+        if data.get("context") is not None and data["context"] != current_context:
+            return
+        result = data.get("result") if isinstance(data.get("result"), dict) else {}
+        fresh = not data.get("error") and isinstance(result.get("controls"), list)
+        if fresh:
+            controls = result["controls"]
             states: dict[str, str] = {}
             for item in controls:
                 if not isinstance(item, dict):
@@ -22950,7 +23705,7 @@ class MainWindow(Background):
                 if entity_id:
                     states[entity_id] = str(item.get("state") or "").strip().lower()
             self._screen_brightness_rule_states = states
-        self.evaluate_screen_brightness_automation()
+        self.evaluate_screen_brightness_automation(fresh_entity_states=fresh)
 
     def refresh_screen_motion_status(self):
         settings = self.current_screen_display_settings()
@@ -24221,6 +24976,7 @@ class MainWindow(Background):
         config_record = data.get("config")
         if isinstance(config_record, dict):
             self.s.config = config_record.get("config") or self.s.config
+            self.apply_display_theme()
         thermostat = data.get("thermostat")
         if isinstance(thermostat, dict):
             self.s.ingest_thermostat(thermostat)
@@ -24512,6 +25268,8 @@ class MainWindow(Background):
             else:
                 dlg = SimplePageSettingsDialog(self.current_name, self)
             dlg.exec_()
+            if isinstance(dlg, SettingsDialog) and not dlg._display_settings_dirty:
+                self.apply_display_theme()
             self.reload_all()
         finally:
             self._settings_dialog_open = False

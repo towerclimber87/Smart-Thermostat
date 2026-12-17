@@ -361,7 +361,33 @@ class GlassUiTests(unittest.TestCase):
                 self.assertEqual(window.current_name, "Room")
                 self.assertFalse(window.sync_button.isVisible())
                 self.assertFalse(window.intimacy_button.isVisible())
+
+                # Live-switch the actual instantiated controls in both directions.
+                original_dial = page.dial
+                original_buttons = dict(window.header.nav.buttons)
+                original_pages = dict(window.pages)
+                for selected_theme in ("original", "glassy"):
+                    window.s.config["display"] = {"theme": selected_theme}
+                    window.apply_display_theme()
+                    self.app.processEvents()
+                    self.assertEqual(native.current_theme(), selected_theme)
+                    self.assertEqual(window.pages, original_pages)
+                    self.assertEqual(window.header.nav.buttons, original_buttons)
+                    self.assertIs(page.dial, original_dial)
+                    for name in ("Blinds", "Audio", "Lights", "Room", "Thermostat"):
+                        QTest.mouseClick(window.header.nav.buttons[name], Qt.LeftButton)
+                        window.sync_visible_page(name)
+                        self.app.processEvents()
+                        self.assertEqual(window.current_name, name)
+                        self.assertFalse(window.grab().isNull())
+                        self.assertEqual((window.width(), window.height()), (1280, 800))
+                    self.assertIs(page.mode_rail.active_button(), page.mode_buttons["cool"])
+                    self.assertLessEqual(abs(page.mode_rail.geometry().center().x() - page.dial.geometry().center().x()), 2)
+                    with patch.object(page, "set_mode") as set_mode:
+                        QTest.mouseClick(page.mode_buttons["heat"], Qt.LeftButton)
+                        set_mode.assert_called_once_with("heat")
             finally:
+                native.set_ui_theme("glassy")
                 # Drain navigation single-shots while the no-I/O test stubs
                 # are still installed, then close the independent window.
                 QTest.qWait(220)

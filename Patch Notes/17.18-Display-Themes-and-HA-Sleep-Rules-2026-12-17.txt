@@ -1,0 +1,33 @@
+Smart Thermostat 17.18 - December 17, 2026
+
+Comfort Setup > Screen Settings
+- Themes: choose Glassy (the 17.17 look, default) or Original (the 17.14
+  rendering style). Theme selection is saved in display.theme. It applies
+  without rebuilding or replacing the current controls, and persists on
+  restart. Original preserves the current positions of the schedule, sync,
+  fan, Intimacy Hold and sleep controls and the current functionality.
+- Home Assistant Brightness Rules: each existing or new ON/OFF rule can
+  use the Sleep screen checkbox. A checked rule sleeps the screen using
+  the moon-button touch-only wake path, instead of applying its brightness
+  percentage. Uncheck to restore the prior numeric setting.
+- A matching sleep rule takes priority over dimming. Once it has slept
+  the display, touchscreen wake is allowed without an immediate repeat.
+  A confirmed opposite ON/OFF state re-arms it. HA unknown/unavailable or
+  failed requests do not re-arm or fire a sleep rule. Sleep waits until
+  active touch/modal/assistant/thermal protection interactions are clear.
+- The web configuration portal exposes the same saved settings and theme
+  styles. The panel applies saved changes when its configuration reloads.
+
+Compatibility
+- Existing installations remain Glassy unless switched explicitly.
+- Existing HA brightness rules remain brightness-only by default.
+- No new dependencies, theme assets, periodic storage writes, or changes
+  to HVAC control algorithms.
+- No new configuration files or migration scripts needed.
+
+Validation
+- 60 headless regression tests, including real native page rendering and
+  navigation in both themes, configuration compatibility, settings widgets,
+  sleep latch/re-arm, error behavior and the existing thermostat tests.
+- Python compile checks and generated portal JavaScript syntax check.
+- Real Raspberry Pi backlight/DPMS and HA hardware not exercised here.

@@ -27,7 +27,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from theme import T, button_style, css_color, font, SLIDER_H, SLIDER_V
+from theme import T, button_style, css_color, font, SLIDER_H, SLIDER_V, slider_style, current_theme, original_theme, themed_stylesheet
 
 
 def fmt_temp(value, default="--") -> str:
@@ -101,13 +101,48 @@ def ambient_glass_background(width: int, height: int, primary=None, secondary=No
 
 class Background(QWidget):
     def paintEvent(self, event):
-        # Only regenerate on a resize. Frequent child updates reuse the raster.
-        key = (self.width(), self.height())
+        key = (current_theme(), self.width(), self.height())
         if getattr(self, "_glass_background_size", None) != key:
-            self._glass_background = ambient_glass_background(*key)
+            self._glass_background = self._render_original_background() if original_theme() else ambient_glass_background(self.width(), self.height())
             self._glass_background_size = key
         p = QPainter(self)
         p.drawPixmap(0, 0, self._glass_background)
+
+    def _render_original_background(self):
+        pixmap = QPixmap(max(1, self.width()), max(1, self.height()))
+        pixmap.fill(T.BG)
+        p = QPainter(pixmap)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        r = self.rect()
+        p.fillRect(r, T.BG)
+
+        g = QLinearGradient(0, 0, r.width(), r.height())
+        g.setColorAt(0.0, QColor(23, 31, 44))
+        g.setColorAt(0.55, QColor(15, 20, 34))
+        g.setColorAt(1.0, QColor(6, 10, 22))
+        p.fillRect(r, g)
+
+        for x in range(0, r.width(), 72):
+            p.setPen(QPen(QColor(255, 255, 255, 10), 1))
+            p.drawLine(x, 0, x, r.height())
+        for y in range(0, r.height(), 72):
+            p.setPen(QPen(QColor(255, 255, 255, 8), 1))
+            p.drawLine(0, y, r.width(), y)
+
+        for cx, cy, col, rad in [
+            (0.06, 0.18, QColor(65, 231, 255, 48), 240),
+            (0.42, 0.54, QColor(71, 127, 255, 54), 330),
+            (0.92, 0.18, QColor(173, 126, 255, 34), 300),
+            (0.86, 0.78, QColor(54, 228, 178, 34), 260),
+        ]:
+            rg = QRadialGradient(QPointF(r.width() * cx, r.height() * cy), rad)
+            rg.setColorAt(0.0, col)
+            rg.setColorAt(0.45, QColor(col.red(), col.green(), col.blue(), max(0, col.alpha() // 3)))
+            rg.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.fillRect(r, rg)
+
+        p.end()
+        return pixmap
 
 
 def paint_glass(p: QPainter, rect: QRectF, radius: float, strong=False, dashed=False):
@@ -148,9 +183,31 @@ class GlassPanel(QFrame):
         self.setAttribute(Qt.WA_TranslucentBackground)
 
     def paintEvent(self, event):
+        if original_theme():
+            return GlassPanel._original_paintEvent(self, event)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         paint_glass(p, QRectF(self.rect()).adjusted(1, 1, -1, -1), self.radius, self.strong, self.dashed)
+        p.end()
+        super().paintEvent(event)
+
+    def _original_paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        g = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if self.strong:
+            g.setColorAt(0.0, QColor(70, 83, 101, 208))
+            g.setColorAt(1.0, QColor(23, 31, 48, 224))
+        else:
+            g.setColorAt(0.0, QColor(66, 79, 96, 128))
+            g.setColorAt(1.0, QColor(18, 27, 45, 178))
+        p.setBrush(QBrush(g))
+        pen = QPen(T.BORDER_DASH if self.dashed else T.BORDER, 1.4)
+        if self.dashed:
+            pen.setStyle(Qt.DashLine)
+        p.setPen(pen)
+        p.drawRoundedRect(rect, self.radius, self.radius)
         p.end()
         super().paintEvent(event)
 
@@ -183,7 +240,12 @@ class RoundButton(QPushButton):
         self.refresh()
 
     def refresh(self):
-        self.setStyleSheet(button_style(active=self._active, danger=self._kind == "danger", green=self._kind == "green", purple=self._kind == "purple"))
+        self._round_theme_style = button_style(active=self._active, danger=self._kind == "danger", green=self._kind == "green", purple=self._kind == "purple")
+        self.setStyleSheet(self._round_theme_style)
+
+    def refresh_theme(self):
+        if self.styleSheet() == getattr(self, "_round_theme_style", None):
+            self.refresh()
 
     def mousePressEvent(self, event):
         self._relaxed_press_active = bool(
@@ -331,6 +393,8 @@ class IconCircle(QAbstractButton):
         self.clickedValue.emit(self.value)
 
     def paintEvent(self, event):
+        if original_theme():
+            return IconCircle._original_paintEvent(self, event)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         pressed = self.isDown() or self._press_feedback_active
@@ -377,6 +441,33 @@ class IconCircle(QAbstractButton):
         else:
             p.drawText(rect, Qt.AlignCenter, self.text)
 
+    def _original_paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        pressed = self.isDown() or self._press_feedback_active
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        if pressed:
+            rect = rect.adjusted(4, 5, -4, -3)
+        g = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if pressed:
+            g.setColorAt(0, QColor(35, 54, 72, 215))
+            g.setColorAt(1, QColor(12, 19, 31, 235))
+            text = QColor(164, 223, 236, 205)
+        elif self.active:
+            g.setColorAt(0, QColor(72, 225, 255))
+            g.setColorAt(1, QColor(75, 142, 255))
+            text = QColor(2, 15, 30)
+        else:
+            g.setColorAt(0, QColor(70, 80, 99, 180))
+            g.setColorAt(1, QColor(25, 31, 46, 210))
+            text = T.TEXT
+        p.setBrush(g)
+        p.setPen(QPen(QColor(89, 183, 207, 82) if pressed else T.BORDER, 1.2))
+        p.drawEllipse(rect)
+        p.setPen(text)
+        p.setFont(self.font())
+        p.drawText(rect, Qt.AlignCenter, self.text)
+
     def mousePressEvent(self, event):
         self._relaxed_press_active = bool(
             self.isEnabled()
@@ -422,6 +513,8 @@ class TopPill(QWidget):
         self.update()
 
     def paintEvent(self, event):
+        if original_theme():
+            return TopPill._original_paintEvent(self, event)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
@@ -444,20 +537,62 @@ class TopPill(QWidget):
         p.setPen(T.TEXT_DIM)
         p.drawText(QRectF(rect.x(), rect.y() + 31, rect.width(), 14), Qt.AlignCenter, self.small.upper())
 
+    def _original_paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        g = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if self.active:
+            g.setColorAt(0, QColor(67, 58, 100, 230))
+            g.setColorAt(1, QColor(82, 66, 132, 220))
+            big_col = T.CYAN
+        else:
+            g.setColorAt(0, QColor(68, 78, 96, 180))
+            g.setColorAt(1, QColor(31, 37, 52, 210))
+            big_col = T.TEXT
+        p.setBrush(g)
+        p.setPen(QPen(T.BORDER, 1.2))
+        p.drawRoundedRect(rect, 18, 18)
+        p.setFont(font(16, QFont.Black))
+        p.setPen(big_col)
+        p.drawText(QRectF(rect.x(), rect.y() + 7, rect.width(), 22), Qt.AlignCenter, self.big)
+        p.setFont(font(7, QFont.Black, 18))
+        p.setPen(T.TEXT_DIM)
+        p.drawText(QRectF(rect.x(), rect.y() + 31, rect.width(), 14), Qt.AlignCenter, self.small.upper())
+
 
 class SectionTitle(QLabel):
     def __init__(self, eyebrow: str, title: str, parent=None):
         super().__init__(parent)
-        self.setText(f"<span style='color:#a9ebd9; letter-spacing:2px; font-size:11px; font-weight:700'>{eyebrow.upper()}</span><br><span style='font-size:34px; font-weight:700; color:#ffffff'>{title}</span>")
         self.setTextFormat(Qt.RichText)
         self.setMinimumHeight(82)
+        self.set_theme_title(eyebrow, title)
+
+    def set_theme_title(self, eyebrow: str, title: str):
+        self._theme_title = (eyebrow.upper(), title)
+        self.refresh_theme()
+
+    def refresh_theme(self):
+        eyebrow, title = self._theme_title
+        if original_theme():
+            self.setText(f"<span style='color:#46e8ff; letter-spacing:3px; font-size:10px; font-weight:900'>{eyebrow}</span><br><span style='font-size:38px; font-weight:1000; color:#ffffff'>{title}</span>")
+        else:
+            self.setText(f"<span style='color:#a9ebd9; letter-spacing:2px; font-size:11px; font-weight:700'>{eyebrow}</span><br><span style='font-size:34px; font-weight:700; color:#ffffff'>{title}</span>")
 
 
 class GlassNavButton(RoundButton):
     """Keep the original QPushButton signals, release tolerance and lock path."""
     def refresh(self):
-        self.setStyleSheet("QPushButton {background:transparent;border:0;padding:0;}")
+        if original_theme():
+            self.setMinimumHeight(42)
+            self.setStyleSheet(button_style(self._active))
+        else:
+            self.setMinimumHeight(58)
+            self.setStyleSheet("QPushButton {background:transparent;border:0;padding:0;}")
         self.update()
+
+    def refresh_theme(self):
+        self.refresh()
 
     def focusInEvent(self, event):
         self._keyboard_focus = event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason, Qt.ShortcutFocusReason)
@@ -470,6 +605,8 @@ class GlassNavButton(RoundButton):
         self.update()
 
     def paintEvent(self, event):
+        if original_theme():
+            return QPushButton.paintEvent(self, event)
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         rect = QRectF(self.rect())
@@ -566,6 +703,15 @@ class NavBar(QWidget):
             b.setToolTip(tab)
             self.buttons[tab] = b
             lay.addWidget(b)
+        self.refresh_theme()
+
+    def refresh_theme(self):
+        self.layout().setContentsMargins(0, 0, 0, 0) if original_theme() else self.layout().setContentsMargins(10, 3, 10, 7)
+        self.layout().setSpacing(10 if original_theme() else 0)
+        self.setFixedHeight(58 if original_theme() else 70)
+        for button in self.buttons.values():
+            button.refresh_theme()
+        self.update()
 
     def setActive(self, tab: str, emit: bool = False):
         if tab not in self.buttons:
@@ -578,6 +724,8 @@ class NavBar(QWidget):
             self.changed.emit(tab)
 
     def paintEvent(self, event):
+        if original_theme():
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         shell = QRectF(self.rect()).adjusted(2, 7, -2, -5)
@@ -630,9 +778,16 @@ class GlassModeButton(RoundButton):
         # Retain the original QPushButton mechanics (including touch slop).
         # The transparent button is only responsible for its label and feedback.
         self.setProperty("quietSelected", self._active)
+        if original_theme():
+            self.setStyleSheet(button_style(self._active) + "QPushButton{border-radius:19px;padding:0;} QPushButton:pressed{padding:0;}")
+        else:
+            self.setStyleSheet("QPushButton{background:transparent;border:0;padding:0;}")
         self.update()
         if self.parentWidget() is not None:
             self.parentWidget().update()
+
+    def refresh_theme(self):
+        self.refresh()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -650,6 +805,8 @@ class GlassModeButton(RoundButton):
         self.update()
 
     def paintEvent(self, event):
+        if original_theme():
+            return QPushButton.paintEvent(self, event)
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         rect = QRectF(self.rect())
@@ -684,7 +841,7 @@ class GlassModeRail(QWidget):
         self.buttons = {}
         self.layout_bar = QHBoxLayout(self)
         self.layout_bar.setContentsMargins(13, 3, 13, 3)
-        self.layout_bar.setSpacing(3)
+        self.layout_bar.setSpacing(12 if original_theme() else 3)
         self.layout_bar.setSizeConstraint(QLayout.SetFixedSize)
 
     def add_mode(self, name: str, label: str, width: int):
@@ -695,10 +852,20 @@ class GlassModeRail(QWidget):
         self.layout_bar.addWidget(button)
         return button
 
+    def refresh_theme(self):
+        self.layout_bar.setSpacing(12 if original_theme() else 3)
+        for button in self.buttons.values():
+            button.refresh_theme()
+        self.layout_bar.activate()
+        self.updateGeometry()
+        self.update()
+
     def active_button(self):
         return next((b for b in self.buttons.values() if b._active and not b.isHidden()), None)
 
     def paintEvent(self, event):
+        if original_theme():
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         shell = QRectF(self.rect()).adjusted(2.0, 2.5, -2.0, -2.5)
@@ -858,6 +1025,8 @@ class ThermostatDial(QWidget):
         p.restore()
 
     def paintEvent(self, event):
+        if original_theme():
+            return ThermostatDial._original_paintEvent(self, event)
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         side = min(self.width(), self.height()) - 12
@@ -1080,6 +1249,181 @@ class ThermostatDial(QWidget):
             knob_glass.setColorAt(1, QColor("#a8c9d6"))
             p.setBrush(knob_glass)
             p.setPen(QPen(QColor(active_color.red(), active_color.green(), active_color.blue(), 225), 3))
+            p.drawEllipse(knob, 12, 12)
+            if self.dragging:
+                self._draw_drag_bubble(p, c, rr, side, active_color)
+
+    def _original_paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        side = min(self.width(), self.height()) - 12
+        rect = QRectF((self.width() - side) / 2, (self.height() - side) / 2, side, side)
+        center = rect.center()
+
+        shadow = QRadialGradient(center, side * 0.54)
+        shadow.setColorAt(0.70, QColor(70, 120, 255, 54))
+        shadow.setColorAt(1.00, QColor(0, 0, 0, 0))
+        p.fillRect(self.rect(), shadow)
+
+        p.setBrush(QColor(4, 6, 11))
+        p.setPen(QPen(QColor(24, 31, 42), side * 0.045))
+        p.drawEllipse(rect.adjusted(side * 0.04, side * 0.04, -side * 0.04, -side * 0.04))
+
+        tick_rect = rect.adjusted(side * 0.12, side * 0.12, -side * 0.12, -side * 0.12)
+        c = tick_rect.center()
+        radius_outer = tick_rect.width() / 2
+        radius_inner = radius_outer - side * 0.08
+        heat_active = (not self.off_mode) and str(self.active_mode or self.mode).lower() == "heat"
+        heat_color = QColor(255, 72, 83)
+        cool_color = T.CYAN
+        neutral_color = QColor(182, 196, 218)
+        active_color = neutral_color if self.off_mode else (heat_color if heat_active else cool_color)
+
+        def pct_for_temp(temp: float) -> float:
+            return max(0.0, min(1.0, (float(temp) - self.min_temp) / max(1.0, self.max_temp - self.min_temp)))
+
+        current_pct = pct_for_temp(self.current)
+        target_pct = pct_for_temp(self.target)
+        band_low = min(current_pct, target_pct)
+        band_high = max(current_pct, target_pct)
+        has_gap = (not self.off_mode) and abs(current_pct - target_pct) > 0.015
+
+        # Home Assistant-style progress:
+        # - the full dial track stays neutral gray
+        # - a faint heat/cool color runs only from the low end to the first existing marker
+        # - the existing current-to-target band stays the stronger/darker color
+        # Nothing after the second marker should get the faint active color.
+        faint_band_high = band_low if has_gap else current_pct
+
+        for i in range(91):
+            pct = i / 90
+            angle = math.radians(225 - pct * 270)
+            is_major = i % 10 == 0
+            is_mid = i % 5 == 0
+            in_dark_band = (not self.off_mode) and band_low <= pct <= band_high and has_gap
+            in_faint_band = (not self.off_mode) and pct <= faint_band_high + 1e-6 and not in_dark_band
+            inner_offset = side * (0.105 if is_major else 0.087 if is_mid else 0.066)
+            x1 = c.x() + math.cos(angle) * (radius_outer - inner_offset)
+            y1 = c.y() - math.sin(angle) * (radius_outer - inner_offset)
+            x2 = c.x() + math.cos(angle) * radius_outer
+            y2 = c.y() - math.sin(angle) * radius_outer
+            if in_dark_band:
+                alpha = 230 if is_major else 205 if is_mid else 175
+                col = QColor(active_color.red(), active_color.green(), active_color.blue(), alpha)
+                width = 5 if is_major else 4 if is_mid else 3
+            elif in_faint_band:
+                alpha = 78 if is_major else 62 if is_mid else 46
+                col = QColor(active_color.red(), active_color.green(), active_color.blue(), alpha)
+                width = 5 if is_major else 4 if is_mid else 3
+            else:
+                col = QColor(112, 118, 126, 58 if is_major else 40 if is_mid else 26)
+                width = 4 if is_major else 3 if is_mid else 2
+            p.setPen(QPen(col, width, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
+        arc_rect = rect.adjusted(side * 0.165, side * 0.165, -side * 0.165, -side * 0.165)
+        start_angle = int(225 * 16)
+        span = int(-270 * 16)
+        p.setPen(QPen(QColor(106, 112, 120, 36), side * 0.065, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(arc_rect, start_angle, span)
+        target_ang = self._angle_for_temp(self.target)
+        current_ang = self._angle_for_temp(self.current)
+
+        def angle_for_pct(pct: float) -> float:
+            pct = max(0.0, min(1.0, pct))
+            return 225 - (270 * pct)
+
+        # Faint mode-colored track from the low end only to the first marker.
+        # This is intentionally not a full-scale color wash.
+        if (not self.off_mode) and faint_band_high > 0.001:
+            faint_end_ang = angle_for_pct(faint_band_high)
+            faint_span = int((faint_end_ang - 225) * 16)
+            p.setPen(QPen(QColor(active_color.red(), active_color.green(), active_color.blue(), 66), side * 0.07, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(arc_rect, int(225 * 16), faint_span)
+
+        # Strong highlight only between the current and target markers.
+        if has_gap:
+            band_start_ang = angle_for_pct(band_low)
+            band_end_ang = angle_for_pct(band_high)
+            band_span = int((band_end_ang - band_start_ang) * 16)
+            grad_pen = QPen(active_color, side * 0.07, Qt.SolidLine, Qt.RoundCap)
+            p.setPen(grad_pen)
+            p.drawArc(arc_rect, int(band_start_ang * 16), band_span)
+
+        inner = rect.adjusted(side * 0.29, side * 0.29, -side * 0.29, -side * 0.29)
+        g = QRadialGradient(inner.center(), inner.width() / 2)
+        if self.off_mode:
+            g.setColorAt(0, QColor(48, 58, 72))
+            g.setColorAt(0.58, QColor(30, 38, 50))
+            g.setColorAt(1, QColor(12, 16, 24))
+        elif heat_active:
+            g.setColorAt(0, QColor(255, 95, 92))
+            g.setColorAt(0.58, QColor(232, 55, 70))
+            g.setColorAt(1, QColor(126, 26, 44))
+        else:
+            g.setColorAt(0, QColor(70, 225, 255))
+            g.setColorAt(1, QColor(58, 108, 255))
+        p.setPen(Qt.NoPen)
+        p.setBrush(g)
+        p.drawEllipse(inner)
+
+        p.setPen(T.TEXT)
+        # The mode/equipment text is already shown above the dial, so keep the
+        # center clean and make the current temperature the visual focus. Draw
+        # the number and °F as one measured group so the unit never sits on top
+        # of the last digit when the value gets wider.
+        current_text = fmt_temp(self.current).replace("°", "")
+        number_font = font(max(50, int(side * 0.162)), QFont.Black)
+        unit_font = font(max(16, int(side * 0.039)), QFont.Black)
+        number_rect = QRectF(inner.x(), inner.y() + inner.height() * 0.22, inner.width(), inner.height() * 0.44)
+
+        p.setFont(number_font)
+        number_w = p.fontMetrics().horizontalAdvance(current_text)
+        p.setFont(unit_font)
+        unit_w = p.fontMetrics().horizontalAdvance("°F")
+        unit_gap = max(10, int(side * 0.026))
+        group_w = number_w + unit_gap + unit_w
+        number_left = inner.center().x() - group_w / 2
+
+        p.setFont(number_font)
+        p.drawText(QRectF(number_left, number_rect.y(), number_w, number_rect.height()), Qt.AlignRight | Qt.AlignVCenter, current_text)
+        p.setFont(unit_font)
+        p.drawText(QRectF(number_left + number_w + unit_gap, inner.y() + inner.height() * 0.315, max(52, unit_w + 10), 36), Qt.AlignLeft | Qt.AlignVCenter, "°F")
+
+        if not self.off_mode:
+            set_rect = QRectF(inner.x(), inner.y() + inner.height() * 0.66, inner.width(), 34)
+            p.setFont(font(12, QFont.Black))
+            p.setPen(QColor(224, 241, 255))
+            p.drawText(set_rect, Qt.AlignCenter, f"Set Temp  {fmt_temp(self.target)}")
+
+        for label, temp in ([] if self.off_mode else [(str(int(self.min_temp)), self.min_temp), (str(int(self.max_temp)), self.max_temp)]):
+            ang = math.radians(self._angle_for_temp(temp))
+            rr = arc_rect.width() / 2 + 10
+            x = c.x() + math.cos(ang) * rr
+            y = c.y() - math.sin(ang) * rr
+            tag = QRectF(x - 22, y - 13, 44, 26)
+            p.setBrush(QColor(2, 4, 8, 210))
+            p.setPen(QPen(QColor(255,255,255,35),1))
+            p.drawRoundedRect(tag, 13, 13)
+            p.setFont(font(10, QFont.Black))
+            p.setPen(T.TEXT_DIM)
+            p.drawText(tag, Qt.AlignCenter, label + "°")
+
+        rr = arc_rect.width() / 2
+
+        # Current room temperature marker.
+        current_ang_rad = math.radians(current_ang)
+        current_knob = QPointF(c.x() + math.cos(current_ang_rad) * rr, c.y() - math.sin(current_ang_rad) * rr)
+        p.setBrush(QColor(active_color.red(), active_color.green(), active_color.blue(), 120 if self.off_mode else 145))
+        p.setPen(QPen(QColor(255, 255, 255, 120), 2))
+        p.drawEllipse(current_knob, 8, 8)
+
+        # Target setpoint marker.
+        if not self.off_mode:
+            ang = math.radians(target_ang)
+            knob = QPointF(c.x() + math.cos(ang) * rr, c.y() - math.sin(ang) * rr)
+            p.setBrush(T.TEXT)
+            p.setPen(QPen(QColor(active_color.red(), active_color.green(), active_color.blue(), 170), 3))
             p.drawEllipse(knob, 12, 12)
             if self.dragging:
                 self._draw_drag_bubble(p, c, rr, side, active_color)
@@ -1350,6 +1694,8 @@ class RoomControlCard(HoldCard):
         return True
 
     def paintEvent(self, event):
+        if original_theme():
+            return RoomControlCard._original_paintEvent(self, event)
         super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
@@ -1429,6 +1775,83 @@ class RoomControlCard(HoldCard):
         p.setPen(QPen(QColor(188, 221, 219, 40), 1))
         p.drawLine(pad, int(r.height()-8), int(r.width()-pad), int(r.height()-8))
 
+    def _original_paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        r = QRectF(self.rect())
+        active = bool(self.control.get("on"))
+        assigned = bool(self.control.get("haEntityId"))
+        protected = self._code_protected()
+
+        if assigned and not active:
+            # Off devices should be obvious at a glance without overpowering the
+            # room UI.  Use a soft red wash/border while preserving the glass card.
+            off_glow = QLinearGradient(r.topLeft(), r.bottomRight())
+            off_glow.setColorAt(0, QColor(255, 92, 92, 42))
+            off_glow.setColorAt(1, QColor(185, 42, 62, 24))
+            p.setBrush(off_glow)
+            p.setPen(QPen(QColor(255, 118, 118, 105), 1.8))
+            p.drawRoundedRect(r.adjusted(1.5, 1.5, -1.5, -1.5), self.radius, self.radius)
+
+        if active:
+            glow = QRadialGradient(QPointF(r.width()*0.28, r.height()*0.28), r.width()*0.58)
+            glow.setColorAt(0, QColor(84, 255, 197, 95))
+            glow.setColorAt(1, QColor(0,0,0,0))
+            p.fillRect(self.rect(), glow)
+            p.setPen(QPen(QColor(86, 255, 206, 120), 2))
+            p.drawRoundedRect(r.adjusted(1.5,1.5,-1.5,-1.5), self.radius, self.radius)
+
+        pad = max(10, min(18, int(r.width() * 0.10)))
+        icon_size = max(42, min(62, int(r.height() * 0.38)))
+
+        # icon glass square
+        icon = QRectF(pad, 12, icon_size, icon_size)
+        g = QLinearGradient(icon.topLeft(), icon.bottomRight())
+        g.setColorAt(0, QColor(98, 140, 152, 94))
+        g.setColorAt(1, QColor(42, 54, 71, 170))
+        p.setBrush(g)
+        p.setPen(QPen(QColor(89, 229, 249, 66), 1.2))
+        p.drawRoundedRect(icon, 14, 14)
+        self._draw_room_icon(p, icon.adjusted(7, 7, -7, -7), self._icon_kind(), active, assigned)
+
+        badge_w = max(42, min(54, int(r.width() * 0.36)))
+        badge = QRectF(r.width()-badge_w-pad, 18, badge_w, 24)
+        if assigned and not active:
+            p.setBrush(QColor(255, 105, 105, 78))
+        else:
+            p.setBrush(QColor(93, 255, 206, 90 if active else 45))
+        p.setPen(Qt.NoPen)
+        p.drawRoundedRect(badge, 14, 14)
+        p.setFont(font(7, QFont.Black, 10))
+        p.setPen(T.TEXT if active else (QColor(255, 205, 205) if assigned else T.TEXT_DIM))
+        p.drawText(badge, Qt.AlignCenter, "ON" if active else "OFF" if assigned else "ASSIGN")
+
+        name = self.control.get("haName") or self.control.get("name") or "Unassigned"
+        words = str(name).replace("-", "-").split()
+        lines = []
+        cur = ""
+        for w in words:
+            if len(cur + " " + w) > 16 and cur:
+                lines.append(cur)
+                cur = w
+            else:
+                cur = (cur + " " + w).strip()
+        if cur:
+            lines.append(cur)
+        lines = lines[:2]
+        p.setFont(font(max(10, min(14, int(r.width() * 0.085))), QFont.Black))
+        p.setPen(T.TEXT if assigned else T.TEXT_DIM)
+        p.drawText(QRectF(pad, r.height()-64, r.width()-(pad*2), 38), Qt.AlignLeft | Qt.AlignVCenter, "\n".join(lines))
+        p.setFont(font(6, QFont.Black, 10))
+        p.setPen(T.TEXT_MUTED)
+        domain_text = (self.control.get("domain") or "switch").upper() if assigned else "UNASSIGNED"
+        if protected:
+            domain_text = f"{domain_text}  •  CODE"
+        p.drawText(QRectF(pad, r.height()-24, r.width()-(pad*2), 14), Qt.AlignLeft, domain_text)
+        p.setPen(QPen(QColor(160, 180, 210, 42), 2))
+        p.drawLine(pad, int(r.height()-8), int(r.width()-pad), int(r.height()-8))
+
 
 class LightCard(HoldCard):
     brightnessChanged = pyqtSignal(dict, int)
@@ -1445,7 +1868,7 @@ class LightCard(HoldCard):
         self.slider = QSlider(Qt.Vertical, self)
         self.slider.setRange(0, 100)
         self.slider.setValue(int(light.get("brightness") or 0))
-        self.slider.setStyleSheet(SLIDER_V)
+        themed_stylesheet(self.slider, slider_style("vertical", 16, 38, 12, theme="glassy"), slider_style("vertical", 16, 38, 12, theme="original"))
         self.slider.sliderReleased.connect(self._release)
         self.slider.valueChanged.connect(self._value_changed)
         self.slider.installEventFilter(self)
@@ -1566,6 +1989,8 @@ class LightCard(HoldCard):
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, event):
+        if original_theme():
+            return LightCard._original_paintEvent(self, event)
         super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
@@ -1590,6 +2015,76 @@ class LightCard(HoldCard):
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 135), 1.5))
             p.drawPath(surface)
+
+        # Name area. Keep it compact so the power button and slider get the room.
+        p.setFont(font(max(10, min(13, int(r.width() * 0.095))), QFont.Black))
+        p.setPen(T.TEXT if assigned else T.TEXT_DIM)
+        lines = []
+        cur = ""
+        for w in str(name).replace("-", "-").split():
+            if len((cur + " " + w).strip()) > 13 and cur:
+                lines.append(cur); cur = w
+            else:
+                cur = (cur + " " + w).strip()
+        if cur: lines.append(cur)
+        p.drawText(QRectF(12, 13, r.width()-24, 48), Qt.AlignLeft | Qt.AlignTop, "\n".join(lines[:2]))
+
+        # Dedicated on/off plate. Tapping toggles. Holding opens RGB color picker.
+        plate = self._power_rect()
+        pg = QLinearGradient(plate.topLeft(), plate.bottomRight())
+        if on:
+            pg.setColorAt(0, QColor(color.red(), color.green(), color.blue(), 220))
+            pg.setColorAt(1, QColor(30, 44, 70, 220))
+        else:
+            pg.setColorAt(0, QColor(85, 100, 122, 150))
+            pg.setColorAt(1, QColor(32, 41, 60, 210))
+        p.setBrush(pg)
+        p.setPen(QPen(QColor(255,255,255,90 if on else 42), 1.3))
+        p.drawRoundedRect(plate, 17, 17)
+        p.setFont(font(17, QFont.Black))
+        p.setPen(T.TEXT if on else QColor(170, 188, 208, 160))
+        p.drawText(plate.adjusted(0, -6, 0, -4), Qt.AlignCenter, "⏻" if assigned else "+")
+        p.setFont(font(7, QFont.Black, 12))
+        p.setPen(T.TEXT if on else T.TEXT_DIM)
+        p.drawText(plate.adjusted(0, 24, 0, -3), Qt.AlignCenter, "ON" if on else "OFF" if assigned else "ASSIGN")
+        if self.light.get("colorSupported"):
+            p.setBrush(color)
+            p.setPen(QPen(QColor(255,255,255,150), 1))
+            p.drawEllipse(QPointF(plate.right()-7, plate.bottom()-7), 7, 7)
+
+        p.setFont(font(18, QFont.Black))
+        p.setPen(T.TEXT if on else T.TEXT_DIM)
+        if supports_brightness:
+            p.drawText(QRectF(0, r.height()-55, r.width(), 23), Qt.AlignCenter, f"{bright}%")
+            p.setFont(font(7, QFont.Black, 16))
+            p.setPen(T.TEXT_DIM)
+            p.drawText(QRectF(0, r.height()-33, r.width(), 18), Qt.AlignCenter, "BRIGHTNESS")
+        else:
+            p.drawText(QRectF(0, r.height()-55, r.width(), 23), Qt.AlignCenter, "ON" if on else "OFF")
+            p.setFont(font(7, QFont.Black, 16))
+            p.setPen(T.TEXT_DIM)
+            p.drawText(QRectF(0, r.height()-33, r.width(), 18), Qt.AlignCenter, "POWER ONLY")
+
+    def _original_paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        r = QRectF(self.rect())
+        name = self.light.get("haName") or self.light.get("name") or "Light"
+        assigned = bool(self.light.get("haEntityId"))
+        supports_brightness = self.light.get("brightnessSupported") is not False
+        bright = int(self.slider.value()) if supports_brightness else (100 if self.light.get("on") else 0)
+        # Power state comes from Home Assistant state, not from brightness.  A
+        # switch-like light can be ON without exposing any brightness attribute.
+        on = bool(self.light.get("on", bright > 0))
+        color = QColor(str(self.light.get("color") or "#ffd76f"))
+        if not color.isValid():
+            color = T.YELLOW
+        if on:
+            glow = QRadialGradient(QPointF(r.width()*0.50, r.height()*0.50), r.width()*0.70)
+            glow.setColorAt(0, QColor(color.red(), color.green(), color.blue(), 94))
+            glow.setColorAt(1, QColor(0,0,0,0))
+            p.fillRect(self.rect(), glow)
 
         # Name area. Keep it compact so the power button and slider get the room.
         p.setFont(font(max(10, min(13, int(r.width() * 0.095))), QFont.Black))
@@ -1708,6 +2203,8 @@ class BlindPreview(QWidget):
         return super().event(event)
 
     def paintEvent(self, event):
+        if original_theme():
+            return BlindPreview._original_paintEvent(self, event)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(self.rect()).adjusted(4, 4, -4, -4)
@@ -1766,6 +2263,56 @@ class BlindPreview(QWidget):
         p.setPen(QPen(QColor(210, 248, 255, 145), 1))
         p.drawRoundedRect(thumb, 4, 4)
 
+    def _original_paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(4, 4, -4, -4)
+        p.setBrush(QColor(5, 9, 15, 210))
+        p.setPen(QPen(QColor(255, 255, 255, 32), 1))
+        p.drawRoundedRect(r, 8, 8)
+
+        bg = QLinearGradient(r.topLeft(), r.bottomRight())
+        bg.setColorAt(0, QColor(68, 92, 102, 180))
+        bg.setColorAt(0.52, QColor(245, 230, 160, 112))
+        bg.setColorAt(1, QColor(32, 50, 66, 190))
+        inner = r.adjusted(14, 18, -14, -14)
+        p.fillRect(inner, bg)
+
+        # Header cassette. Home Assistant cover position is 100=open and 0=closed.
+        p.setBrush(QColor(238, 235, 220, 215))
+        p.setPen(QPen(QColor(255, 255, 255, 190), 1.6))
+        cassette = QRectF(inner.left() + 14, inner.top() + 6, inner.width() - 28, 10)
+        p.drawRoundedRect(cassette, 5, 5)
+
+        count = 20
+        pos = max(0, min(100, int(self.position)))
+        # Draw open as a tight stack at the top, closed as slats filling the window.
+        covered_count = int(round(count * (100 - pos) / 100))
+        stacked_count = max(2, int(round(7 * pos / 100)))
+        gap = (inner.height() - 40) / count
+
+        # The pulled-up stack grows when opening.
+        for i in range(stacked_count):
+            y = inner.top() + 24 + i * 2.3
+            alpha = max(80, 184 - i * 13)
+            p.setPen(QPen(QColor(255, 255, 255, alpha), 1.5))
+            p.drawLine(QPointF(inner.left() + 22, y), QPointF(inner.right() - 22, y))
+
+        # The lowered section grows downward as the blind closes.
+        for i in range(covered_count):
+            y = inner.top() + 38 + i * gap
+            p.setPen(QPen(QColor(255, 255, 255, 186), 1.45))
+            p.drawLine(QPointF(inner.left() + 20, y), QPointF(inner.right() - 20, y))
+            p.setPen(QPen(QColor(0, 0, 0, 45), 1))
+            p.drawLine(QPointF(inner.left() + 22, y + 2), QPointF(inner.right() - 22, y + 2))
+
+        # Small thumb marker only; no text/guide line.
+        thumb_y = inner.top() + (100 - pos) / 100.0 * inner.height()
+        thumb = QRectF(inner.right() - 13, thumb_y - 10, 8, 20)
+        p.setBrush(QColor(73, 224, 255, 180))
+        p.setPen(QPen(QColor(210, 248, 255, 145), 1))
+        p.drawRoundedRect(thumb, 4, 4)
+
 
 class MiniTextKeyboardDialog(QDialog):
     def __init__(self, title: str, value: str = "", parent=None):
@@ -1774,8 +2321,11 @@ class MiniTextKeyboardDialog(QDialog):
         self.setModal(True)
         self.setWindowTitle(title)
         self.setFixedSize(640, 390)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
+            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
+        """, """
+            QDialog { background:#09111f; color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         root = QVBoxLayout(self)
@@ -1906,8 +2456,19 @@ class EntityPickerDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
-        self.setStyleSheet("""
+        themed_stylesheet(self, """
             QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #29383d,stop:1 #101d24); color:#f6f8ff; }
+            QLabel { color: #f6f8ff; font-family: Arial; font-weight: 900; }
+            QLineEdit { background: rgba(55,66,86,0.85); color:#f6f8ff; border:1px solid rgba(150,170,205,0.25); border-radius:14px; padding:10px; font-weight:800; }
+            QListWidget { background: rgba(28,36,54,0.92); color:#eef3ff; border:1px solid rgba(150,170,205,0.24); border-radius:18px; padding:6px; }
+            QListWidget::item { padding:12px; border-bottom:1px solid rgba(255,255,255,0.06); }
+            QListWidget::item:selected { background:#3edfff; color:#06121d; border-radius:10px; }
+            QScrollBar:vertical { background:rgba(255,255,255,0.06); width:28px; margin:2px; border-radius:14px; }
+            QScrollBar::handle:vertical { background:rgba(180,210,255,0.55); min-height:54px; border-radius:12px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }
+        """, """
+            QDialog { background: #0b1020; color: #f6f8ff; }
             QLabel { color: #f6f8ff; font-family: Arial; font-weight: 900; }
             QLineEdit { background: rgba(55,66,86,0.85); color:#f6f8ff; border:1px solid rgba(150,170,205,0.25); border-radius:14px; padding:10px; font-weight:800; }
             QListWidget { background: rgba(28,36,54,0.92); color:#eef3ff; border:1px solid rgba(150,170,205,0.24); border-radius:18px; padding:6px; }
