@@ -128,6 +128,31 @@ class GlassUiTests(unittest.TestCase):
         QTest.mouseClick(slider, Qt.LeftButton, pos=QPoint(300, 28))
         self.assertIn(slider.value(), (75, 76))
 
+    def test_intimacy_settings_checkbox_loads_and_serializes(self):
+        import server
+        native = self.native
+        state = native.AppState(None)
+        state.config = {}
+        state.thermostat = server._merge_thermostat_state({"intimacyHoldEnabled": False})
+        with patch.object(native.SettingsDialog, "load_device_internet_shared_config", lambda *a: None), \
+             patch.object(native.SettingsDialog, "run_settings_async", lambda *a, **k: None):
+            dialog = native.SettingsDialog(state)
+            try:
+                checkbox = dialog.intimacy_enabled_checkbox
+                self.assertFalse(checkbox.isChecked())
+                self.assertFalse(dialog.build_settings_changes()["intimacyHoldEnabled"])
+                checkbox.click()
+                self.assertTrue(dialog._settings_dirty)
+                self.assertTrue(dialog.build_settings_changes()["intimacyHoldEnabled"])
+                self.assertEqual(dialog.build_settings_changes()["intimacyHoldTargetTemp"], 66)
+                checkbox.click()
+                self.assertFalse(dialog.build_settings_changes()["intimacyHoldEnabled"])
+            finally:
+                dialog.device_internet_shared_refresh_timer.stop()
+                dialog.close()
+                dialog.deleteLater()
+                self.app.processEvents()
+
     def test_all_pages_render_with_instantiated_native_widgets(self):
         native = self.native
         # Disable only hardware/API side effects in this test. Construct the
@@ -152,11 +177,14 @@ class GlassUiTests(unittest.TestCase):
                     return {"room": "living", "rooms": {"living": {"label": "Living Room", key: items}}}
 
                 window.s.config = {
+                    "integrations": {"homeAssistant": {"syncThermostatEntities": [{"entityId": "climate.demo"}]}},
                     "blinds": rooms("blinds", [{"haEntityId": f"cover.{i}", "position": i*50} for i in range(3)]),
                     "lights": rooms("lights", [{"haEntityId": f"light.{i}", "on": bool(i), "brightness": i*20} for i in range(6)]),
                     "roomControl": rooms("controls", [{"haEntityId": f"switch.{i}", "on": bool(i%2)} for i in range(12)]),
                 }
-                window.s.thermostat = {"currentTemp":70, "targetTemp":72, "mode":"cool", "fan":"auto"}
+                window.s.thermostat = {"currentTemp":70, "targetTemp":72, "mode":"cool", "fan":"auto",
+                                       "schedules": [{"name":"Morning","heatSetpoint":69,"coolSetpoint":72},
+                                                     {"name":"Night","heatSetpoint":65,"coolSetpoint":68}]}
                 window.resize(1280, 800)
                 window.show()
                 self.app.processEvents()
@@ -172,6 +200,73 @@ class GlassUiTests(unittest.TestCase):
                         for card in window.pages[name].cards:
                             close_bottom = card.close_btn.mapTo(window, card.close_btn.rect().bottomLeft()).y()
                             self.assertLess(close_bottom, window.sleep_button.y())
+                page = window.pages["Thermostat"]
+                window.position_sleep_controls()
+                self.app.processEvents()
+                self.assertTrue(window.sync_button.isVisible())
+                self.assertTrue(window.intimacy_button.isVisible())
+                def left(button):
+                    return button.mapTo(window, QPoint(0, 0)).x()
+                def right(button):
+                    return left(button) + button.width()
+                def center_y(button):
+                    return button.mapTo(window, button.rect().center()).y()
+                self.assertLessEqual(right(page.schedule_button), left(window.sync_button))
+                self.assertLess(right(page.fan_status_button), left(window.intimacy_button))
+                self.assertLess(right(window.intimacy_button), left(window.sleep_button))
+                self.assertLessEqual(abs(center_y(window.intimacy_button) - center_y(window.sleep_button)), 5)
+                self.assertTrue(page.mode_buttons["cool"].property("quietSelected"))
+                with patch.object(page, "set_mode") as set_mode:
+                    QTest.mouseClick(page.mode_buttons["heat"], Qt.LeftButton)
+                    set_mode.assert_called_once_with("heat")
+                with patch.object(page, "apply_schedule_now") as run:
+                    QTest.mouseClick(page.schedule_shortcuts_lay.itemAt(0).widget(), Qt.LeftButton)
+                    self.assertEqual(run.call_args[0][0]["name"], "Morning")
+
+                # Overflowing routines remain reachable without widening the grid.
+                short_schedules = window.s.thermostat["schedules"]
+                window.s.thermostat["schedules"] = [
+                    {"name": f"Routine {i}", "heatSetpoint": 69, "coolSetpoint": 72}
+                    for i in range(20)
+                ]
+                window.sync_visible_page("Thermostat")
+                self.app.processEvents()
+                scrollbar = page.schedule_shortcuts.horizontalScrollBar()
+                self.assertGreater(scrollbar.maximum(), 0)
+                scrollbar.setValue(scrollbar.maximum())
+                self.app.processEvents()
+                last = page.schedule_shortcuts_lay.itemAt(19).widget()
+                self.assertTrue(page.schedule_shortcuts.viewport().rect().contains(
+                    last.mapTo(page.schedule_shortcuts.viewport(), last.rect().center())))
+                window.s.thermostat["schedules"] = short_schedules
+                window.sync_visible_page("Thermostat")
+                self.app.processEvents()
+                window.s.thermostat["intimacyHoldEnabled"] = False
+                window.sync_runtime_only()
+                self.app.processEvents()
+                self.assertFalse(window.intimacy_button.isVisible())
+                self.assertTrue(window.sync_button.isVisible())
+                window.s.thermostat["intimacyHoldEnabled"] = True
+                window.sync_runtime_only()
+                self.app.processEvents()
+                self.assertTrue(window.intimacy_button.isVisible())
+                window.s.thermostat["kidMode"] = True
+                window.sync_runtime_only()
+                window.position_sleep_controls()
+                self.app.processEvents()
+                self.assertFalse(window.intimacy_button.isVisible())
+                self.assertFalse(window.sync_button.isVisible())
+                window.s.thermostat["kidMode"] = False
+                window.sync_runtime_only()
+                window.position_sleep_controls()
+                self.app.processEvents()
+                self.assertTrue(window.intimacy_button.isVisible())
+                window._display_sleeping = True
+                window.position_sleep_controls()
+                self.assertFalse(window.intimacy_button.isVisible())
+                self.assertFalse(window.sync_button.isVisible())
+                window._display_sleeping = False
+                window.position_sleep_controls()
                 window.set_navigation_locked(True, secure=True)
                 QTest.mouseClick(window.header.nav.buttons["Room"], Qt.LeftButton)
                 self.assertEqual(window.current_name, "Thermostat")
@@ -179,6 +274,8 @@ class GlassUiTests(unittest.TestCase):
                 window.set_navigation_locked(False)
                 QTest.mouseClick(window.header.nav.buttons["Room"], Qt.LeftButton)
                 self.assertEqual(window.current_name, "Room")
+                self.assertFalse(window.sync_button.isVisible())
+                self.assertFalse(window.intimacy_button.isVisible())
             finally:
                 # Drain navigation single-shots while the no-I/O test stubs
                 # are still installed, then close the independent window.

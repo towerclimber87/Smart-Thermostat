@@ -402,6 +402,7 @@ DEFAULT_THERMOSTAT = {
     "away": False,
     "awaySource": "",
     "manualAwayPresenceLatch": None,
+    "intimacyHoldEnabled": True,
     "intimacyHoldTargetTemp": INTIMACY_HOLD_TARGET_F,
     "intimacyHold": {
         "active": False,
@@ -1353,7 +1354,7 @@ def _intimacy_hold_target_f(thermostat: dict | None) -> float:
 
 def _intimacy_hold_is_active(thermostat: dict, *, now_ms: int | None = None) -> bool:
     hold = _normalize_intimacy_hold((thermostat or {}).get("intimacyHold"))
-    if not hold.get("active"):
+    if not _boolish((thermostat or {}).get("intimacyHoldEnabled", True)) or not hold.get("active"):
         return False
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     return int(hold.get("expiresAt") or 0) > now
@@ -1374,6 +1375,8 @@ def _start_intimacy_hold(thermostat: dict, *, duration_ms: int | None = None) ->
     duration = int(duration_ms or INTIMACY_HOLD_DURATION_MS)
     duration = max(60_000, min(duration, 24 * 60 * 60 * 1000))
     current = _merge_thermostat_state(thermostat)
+    if not current.get("intimacyHoldEnabled", True):
+        return current
     existing_hold = _normalize_intimacy_hold(current.get("intimacyHold"))
     if existing_hold.get("active"):
         # Re-arming an already active (or just-expired) hold restarts the six-hour
@@ -1442,6 +1445,12 @@ def _stop_intimacy_hold(thermostat: dict, *, reason: str = "manual") -> dict:
     current["targetTemp"] = _number(restore_target, 70, 40, 100)
     current["lastComfortTarget"] = _number(restore_comfort, current["targetTemp"], 40, 100)
     current["intimacyHold"] = _deepcopy_json(DEFAULT_THERMOSTAT["intimacyHold"])
+    if reason == "feature-disabled":
+        pause = _normalize_pause_function(current.get("pauseFunction"))
+        if pause.get("countdownReason") == "intimacy-hold":
+            pause["snoozeUntil"] = 0
+            pause["countdownReason"] = ""
+            current["pauseFunction"] = pause
     current["targetRevision"] = int(_number(current.get("targetRevision"), 0, 0, None) or 0) + 1
     current["lastTargetChangeAt"] = now_ms
     current["lastTargetChangeSource"] = f"intimacy-hold-{str(reason or 'manual').strip().lower()[:24]}"
@@ -1454,6 +1463,8 @@ def _apply_intimacy_hold_runtime(thermostat: dict) -> tuple[dict, bool, bool]:
     if not hold.get("active"):
         return current, False, False
     now_ms = int(time.time() * 1000)
+    if not current.get("intimacyHoldEnabled", True):
+        return _stop_intimacy_hold(current, reason="feature-disabled"), False, True
     if int(hold.get("expiresAt") or 0) <= now_ms:
         released = _stop_intimacy_hold(current, reason="expired")
         return released, False, True
@@ -1522,6 +1533,8 @@ def _merge_thermostat_state(existing: dict | None = None, incoming: dict | None 
             base["manualAwayPresenceLatch"] = _normalize_manual_away_presence_latch(source.get("manualAwayPresenceLatch"))
         if "presenceHomeOverride" in source:
             base["presenceHomeOverride"] = _normalize_presence_home_override(source.get("presenceHomeOverride"))
+        if "intimacyHoldEnabled" in source:
+            base["intimacyHoldEnabled"] = _boolish(source.get("intimacyHoldEnabled"))
         if "intimacyHoldTargetTemp" in source:
             base["intimacyHoldTargetTemp"] = _number(
                 source.get("intimacyHoldTargetTemp"),
@@ -1811,6 +1824,7 @@ THERMOSTAT_PERSIST_KEYS = (
     "awaySource",
     "manualAwayPresenceLatch",
     "presenceHomeOverride",
+    "intimacyHoldEnabled",
     "intimacyHoldTargetTemp",
     "intimacyHold",
     "awayHeat",
@@ -4517,6 +4531,7 @@ def _config_settings_current() -> dict:
         "doorEntityIds": [first_entity(x) for x in pause_entries if first_entity(x)],
         "doorMaxResumesPerHour": pause.get("maxResumesPerHour", 0),
         "doorPauseDurationMinutes": pause.get("durationMinutes", 5),
+        "intimacyHoldEnabled": _boolish(thermostat.get("intimacyHoldEnabled", True)),
         "intimacyHoldTargetTemp": thermostat.get("intimacyHoldTargetTemp", INTIMACY_HOLD_TARGET_F),
         "deviceInternetSwitchIds": _settings_switch_ids(ha.get("deviceInternetSwitchEntitiesV1")),
         "alexaLockoutSwitchIds": _settings_switch_ids(ha.get("alexaLockoutSwitchEntitiesV2")),
@@ -5077,6 +5092,7 @@ def _config_settings_save(payload: dict) -> dict:
         "kidMode": _assistant_bool(values.get("kidMode"), current_settings.get("kidMode", False)),
         "awayHeat": _settings_number(values, "awayHeat", current_settings["awayHeat"], 40, 75),
         "awayCool": _settings_number(values, "awayCool", current_settings["awayCool"], 75, 100),
+        "intimacyHoldEnabled": _assistant_bool(values.get("intimacyHoldEnabled"), current_settings.get("intimacyHoldEnabled", True)),
         "intimacyHoldTargetTemp": _settings_number(values, "intimacyHoldTargetTemp", current_settings["intimacyHoldTargetTemp"], 40, 100),
         "autoAwayPeople": auto_away_people,
         "people": tracked_people,
@@ -5531,7 +5547,7 @@ def _config_transfer_html(server_port: int | str | None = None) -> str:
         <div class="settings-section"><h3>Doors / Comfort Pause</h3><div class="field"><label>Door/contact/cover entries</label><div id="ts-door-rows"></div><button type="button" id="ts-door-add">+ Add</button></div><div class="form-grid"><div class="field"><label>Door delay (minutes)</label><input id="ts-door-delay" type="number" min="1" max="60"></div><div class="field"><label>Allowed resumes per rolling hour (0 = unlimited)</label><input id="ts-door-limit" type="number" min="0" max="100"></div></div></div>
         <div class="settings-section"><h3>Temperature Differential</h3><div class="field"><label>Temperature differential</label><input id="ts-differential" type="number" min="0" max="5"></div></div>
         <div class="settings-section"><h3>Minimum Runtime</h3><div class="form-grid"><div class="field"><label>Heat minimum runtime (minutes)</label><input id="ts-heat-runtime" type="number" min="1" max="30"></div><div class="field"><label>Cool minimum runtime (minutes)</label><input id="ts-cool-runtime" type="number" min="1" max="30"></div></div></div>
-        <div class="settings-section"><h3>Intimacy Hold</h3><div class="field"><label>Hold Temperature °F</label><input id="ts-intimacy-temp" type="number" min="40" max="100" step="1"></div><span class="hint">While active, schedules, Away/Arriving, and manual setpoint changes are ignored.</span></div>
+        <div class="settings-section"><h3>Intimacy Hold</h3><div class="field"><label><input id="ts-intimacy-enabled" type="checkbox"> Enable Intimacy Hold</label></div><div class="field"><label>Hold Temperature °F</label><input id="ts-intimacy-temp" type="number" min="40" max="100" step="1"></div><span class="hint">While active, schedules, Away/Arriving, and manual setpoint changes are ignored. Disabling ends an active hold and hides the wall-panel button.</span></div>
         <div class="settings-section"><h3>Person Tracking</h3><div class="field"><label>People shown on the main screen</label><select id="ts-tracked-people" multiple></select></div></div>
         <div class="settings-section"><h3>Outside Temperature</h3><div class="field"><label>Home Assistant sensor/weather entity</label><input id="ts-outdoor-entity" type="text" list="outdoor-entities" placeholder="sensor... or weather..."></div></div>
         <div class="settings-section"><h3>Thermostat Unit</h3><div class="form-grid"><div class="field"><label>Thermostat name</label><input id="ts-name" type="text" maxlength="80"></div><div class="field"><label>Fan mode</label><select id="ts-fan"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select></div></div></div>
@@ -5777,7 +5793,7 @@ function setAudioForm(audio) {{ audio=audio||{{}};fillAudioPrimaryPlayer(audio.s
 function readAudioSettings() {{ const enabled={{}};for(const key of AUDIO_CONTROLS)enabled[key]=qs('audio-enable-'+key).checked;const presets={{}};for(const [key,label] of AUDIO_SCENES){{const numbers={{}};for(const control of AUDIO_NUMBERS){{const v=value('audio-'+key+'-'+control).trim();if(v!=='')numbers[control]=v;}}const switches={{}};for(const control of AUDIO_SWITCHES)switches[control]=qs('audio-'+key+'-'+control).checked?'on':'off';const vol=value('audio-'+key+'-volume').trim();presets[key]={{label:label,volume:vol===''?null:Number(vol),numbers:numbers,switches:switches}};}}return {{selectedMediaPlayerId:value('audio-primary-player'),enabledControls:enabled,autoNavigate:qs('audio-auto-nav').checked,groups:window.audioGroups,presets:presets}}; }}
 
 function setThermostatForm(s,e,telemetry) {{
-  qs('ts-name').value=s.name||''; qs('ts-fan').value=s.fan||'auto'; qs('ts-kid-mode').checked=!!s.kidMode; qs('ts-orientation').value=s.screenOrientation||'upright'; qs('ts-away-heat').value=s.awayHeat; qs('ts-away-cool').value=s.awayCool; qs('ts-intimacy-temp').value=s.intimacyHoldTargetTemp;
+  qs('ts-name').value=s.name||''; qs('ts-fan').value=s.fan||'auto'; qs('ts-kid-mode').checked=!!s.kidMode; qs('ts-orientation').value=s.screenOrientation||'upright'; qs('ts-away-heat').value=s.awayHeat; qs('ts-away-cool').value=s.awayCool; qs('ts-intimacy-enabled').checked=s.intimacyHoldEnabled!==false; qs('ts-intimacy-temp').value=s.intimacyHoldTargetTemp;
   qs('ts-cool-min').value=s.coolMin; qs('ts-cool-max').value=s.coolMax; qs('ts-heat-min').value=s.heatMin; qs('ts-heat-max').value=s.heatMax; qs('ts-safety-low').value=s.safetyLow; qs('ts-safety-high').value=s.safetyHigh; qs('ts-cool-switch').value=s.autoCoolOutdoorTarget; qs('ts-heat-switch').value=s.autoHeatOutdoorTarget; qs('ts-heat-lock').checked=!!s.heatLocked; qs('ts-cool-lock').checked=!!s.coolLocked;
   qs('ts-auto-delay').value=s.autoChangeoverHours; qs('ts-manual-delay').value=s.manualChangeoverMinutes; qs('ts-cool-fan').value=s.coolFanRemainOnMinutes; qs('ts-differential').value=s.temperatureDifferential; qs('ts-heat-runtime').value=s.heatMinimumRuntimeMinutes; qs('ts-cool-runtime').value=s.coolMinimumRuntimeMinutes;
   qs('ts-room-mode').value=s.roomTempControlMode||'internal'; qs('ts-heat-mode').value=s.heatControlMode||'internal'; qs('ts-cool-mode').value=s.coolControlMode||'internal'; qs('ts-fan-mode').value=s.fanControlMode||'internal'; qs('ts-room-entity').value=s.currentTempEntityId||''; qs('ts-heat-entity').value=s.externalHeatEntityId||''; qs('ts-cool-entity').value=s.externalCoolEntityId||''; qs('ts-fan-entity').value=s.externalFanEntityId||''; qs('ts-outdoor-entity').value=s.outdoorTempEntityId||''; window.doorIds=[...(s.doorEntityIds|| (s.doorEntityId?[s.doorEntityId]:[]))];renderDoorRows();qs('ts-door-delay').value=s.doorPauseDurationMinutes;qs('ts-door-limit').value=s.doorMaxResumesPerHour??0; qs('ts-disarm-code').value=s.disarmCode||''; window.loadedAlarmCode=qs('ts-disarm-code').value; window.loadedAlarmEntity=s.alarmEntityId||''; const alarmSelect=qs('ts-alarm-entity'); const alarmChoices=[new Option('Select alarm entity','')]; for(const item of (e.alarms||[])){{alarmChoices.push(new Option((item.name||item.entityId)+' — '+item.entityId,item.entityId));}} if(window.loadedAlarmEntity&&!alarmChoices.some(x=>x.value===window.loadedAlarmEntity))alarmChoices.push(new Option(window.loadedAlarmEntity,window.loadedAlarmEntity)); alarmSelect.replaceChildren(...alarmChoices);alarmSelect.value=window.loadedAlarmEntity; qs('ts-settings-code').value=s.settingsCode||'';
@@ -5789,7 +5805,7 @@ function setThermostatForm(s,e,telemetry) {{
   setAudioForm(s.audioSettings||{{}});
 }}
 async function loadThermostatSettings() {{ try{{setBox(qs('ts-status'),'Loading current thermostat settings...','muted');setBox(qs('audio-status'),'Loading Audio Settings...','muted'); const response=await fetch('/api/settings/web?fresh='+Date.now(),{{cache:'no-store',headers:{{'Accept':'application/json','Cache-Control':'no-cache'}}}}); const data=await response.json().catch(()=>({{}})); if(!response.ok||!data.ok)throw new Error(data.error||'Could not load settings.'); window.lastThermostatEntities=data.entities||{{}}; setThermostatForm(data.settings||{{}},window.lastThermostatEntities,data.temperatureTelemetry||{{}}); window.thermostatSettingsLoaded=true; const warning=(data.warnings||[]).join('\\n'); const msg=warning||'Current values loaded. Changes are not applied until Save is pressed.';setBox(qs('ts-status'),msg,warning?'muted':'ok');setBox(qs('audio-status'),msg,warning?'muted':'ok');}}catch(err){{setBox(qs('ts-status'),err.message||String(err),'bad');setBox(qs('audio-status'),err.message||String(err),'bad');}} }}
-function thermostatPayload() {{ return {{settings:{{ name:value('ts-name').trim(),fan:value('ts-fan'),kidMode:qs('ts-kid-mode').checked,screenOrientation:value('ts-orientation'),awayHeat:numberValue('ts-away-heat'),awayCool:numberValue('ts-away-cool'),intimacyHoldTargetTemp:numberValue('ts-intimacy-temp'),autoAwayPersonIds:selectedValues('ts-auto-away-people'),coolMin:numberValue('ts-cool-min'),coolMax:numberValue('ts-cool-max'),heatMin:numberValue('ts-heat-min'),heatMax:numberValue('ts-heat-max'),safetyLow:numberValue('ts-safety-low'),safetyHigh:numberValue('ts-safety-high'),autoCoolOutdoorTarget:numberValue('ts-cool-switch'),autoHeatOutdoorTarget:numberValue('ts-heat-switch'),heatLocked:qs('ts-heat-lock').checked,coolLocked:qs('ts-cool-lock').checked,autoChangeoverHours:numberValue('ts-auto-delay'),manualChangeoverMinutes:numberValue('ts-manual-delay'),coolFanRemainOnMinutes:numberValue('ts-cool-fan'),temperatureDifferential:numberValue('ts-differential'),heatMinimumRuntimeMinutes:numberValue('ts-heat-runtime'),coolMinimumRuntimeMinutes:numberValue('ts-cool-runtime'),roomTempControlMode:value('ts-room-mode'),heatControlMode:value('ts-heat-mode'),coolControlMode:value('ts-cool-mode'),fanControlMode:value('ts-fan-mode'),currentTempEntityId:value('ts-room-entity').trim(),externalHeatEntityId:value('ts-heat-entity').trim(),externalCoolEntityId:value('ts-cool-entity').trim(),externalFanEntityId:value('ts-fan-entity').trim(),outdoorTempEntityId:value('ts-outdoor-entity').trim(),syncThermostatIds:selectedValues('ts-sync'),trackedPersonIds:selectedValues('ts-tracked-people'),doorEntityIds:(window.doorIds||[]).map(x=>x.trim()).filter(Boolean),doorMaxResumesPerHour:numberValue('ts-door-limit'),doorPauseDurationMinutes:numberValue('ts-door-delay'),deviceInternetSwitchIds:window.deviceSelected||[],alexaLockoutSwitchIds:window.alexaSelected||[],familyCenterUrl:value('ts-family-url').trim(),familyCenterApiKey:value('ts-family-key').trim(),familyCenterDisplayScalePercent:numberValue('ts-family-display-scale'),familyCenterClearApiKey:qs('ts-family-clear-key').checked,temperatureSensors:{{primarySensor:Number(value('ts-sensor-primary')),sensor1OffsetF:numberValue('ts-sensor1-offset'),sensor2OffsetF:numberValue('ts-sensor2-offset'),maxDisagreementF:numberValue('ts-sensor-delta'),maxJumpF:numberValue('ts-sensor-jump')}},displaySettings:{{inactivityAutoOffEnabled:qs('ts-screen-inactivity').checked,inactivityAutoOffMinutes:numberValue('ts-screen-inactivity-min'),motionAutoSleepEnabled:qs('ts-screen-motion-sleep').checked,motionAutoSleepMinutes:numberValue('ts-screen-motion-sleep-min'),motionAutoWakeEnabled:qs('ts-screen-motion-wake').checked,timeoutAdjustmentStepMinutes:Number(value('ts-screen-step')),brightnessNormalPercent:numberValue('ts-brightness-normal'),brightnessTimeEnabled:qs('ts-brightness-time-enabled').checked,brightnessTimeStart:value('ts-brightness-start'),brightnessTimeEnd:value('ts-brightness-end'),brightnessTimePercent:numberValue('ts-brightness-time-percent'),brightnessEntityRules:window.brightnessRules}},audioSettings:readAudioSettings(),alarmEntityId:value('ts-alarm-entity'),alarmEntityChanged:value('ts-alarm-entity')!==window.loadedAlarmEntity,alarmCodeChanged:value('ts-disarm-code').trim()!==window.loadedAlarmCode,disarmCode:value('ts-disarm-code').trim(),settingsCode:value('ts-settings-code').trim()}} }}; }}
+function thermostatPayload() {{ return {{settings:{{ name:value('ts-name').trim(),fan:value('ts-fan'),kidMode:qs('ts-kid-mode').checked,screenOrientation:value('ts-orientation'),awayHeat:numberValue('ts-away-heat'),awayCool:numberValue('ts-away-cool'),intimacyHoldEnabled:qs('ts-intimacy-enabled').checked,intimacyHoldTargetTemp:numberValue('ts-intimacy-temp'),autoAwayPersonIds:selectedValues('ts-auto-away-people'),coolMin:numberValue('ts-cool-min'),coolMax:numberValue('ts-cool-max'),heatMin:numberValue('ts-heat-min'),heatMax:numberValue('ts-heat-max'),safetyLow:numberValue('ts-safety-low'),safetyHigh:numberValue('ts-safety-high'),autoCoolOutdoorTarget:numberValue('ts-cool-switch'),autoHeatOutdoorTarget:numberValue('ts-heat-switch'),heatLocked:qs('ts-heat-lock').checked,coolLocked:qs('ts-cool-lock').checked,autoChangeoverHours:numberValue('ts-auto-delay'),manualChangeoverMinutes:numberValue('ts-manual-delay'),coolFanRemainOnMinutes:numberValue('ts-cool-fan'),temperatureDifferential:numberValue('ts-differential'),heatMinimumRuntimeMinutes:numberValue('ts-heat-runtime'),coolMinimumRuntimeMinutes:numberValue('ts-cool-runtime'),roomTempControlMode:value('ts-room-mode'),heatControlMode:value('ts-heat-mode'),coolControlMode:value('ts-cool-mode'),fanControlMode:value('ts-fan-mode'),currentTempEntityId:value('ts-room-entity').trim(),externalHeatEntityId:value('ts-heat-entity').trim(),externalCoolEntityId:value('ts-cool-entity').trim(),externalFanEntityId:value('ts-fan-entity').trim(),outdoorTempEntityId:value('ts-outdoor-entity').trim(),syncThermostatIds:selectedValues('ts-sync'),trackedPersonIds:selectedValues('ts-tracked-people'),doorEntityIds:(window.doorIds||[]).map(x=>x.trim()).filter(Boolean),doorMaxResumesPerHour:numberValue('ts-door-limit'),doorPauseDurationMinutes:numberValue('ts-door-delay'),deviceInternetSwitchIds:window.deviceSelected||[],alexaLockoutSwitchIds:window.alexaSelected||[],familyCenterUrl:value('ts-family-url').trim(),familyCenterApiKey:value('ts-family-key').trim(),familyCenterDisplayScalePercent:numberValue('ts-family-display-scale'),familyCenterClearApiKey:qs('ts-family-clear-key').checked,temperatureSensors:{{primarySensor:Number(value('ts-sensor-primary')),sensor1OffsetF:numberValue('ts-sensor1-offset'),sensor2OffsetF:numberValue('ts-sensor2-offset'),maxDisagreementF:numberValue('ts-sensor-delta'),maxJumpF:numberValue('ts-sensor-jump')}},displaySettings:{{inactivityAutoOffEnabled:qs('ts-screen-inactivity').checked,inactivityAutoOffMinutes:numberValue('ts-screen-inactivity-min'),motionAutoSleepEnabled:qs('ts-screen-motion-sleep').checked,motionAutoSleepMinutes:numberValue('ts-screen-motion-sleep-min'),motionAutoWakeEnabled:qs('ts-screen-motion-wake').checked,timeoutAdjustmentStepMinutes:Number(value('ts-screen-step')),brightnessNormalPercent:numberValue('ts-brightness-normal'),brightnessTimeEnabled:qs('ts-brightness-time-enabled').checked,brightnessTimeStart:value('ts-brightness-start'),brightnessTimeEnd:value('ts-brightness-end'),brightnessTimePercent:numberValue('ts-brightness-time-percent'),brightnessEntityRules:window.brightnessRules}},audioSettings:readAudioSettings(),alarmEntityId:value('ts-alarm-entity'),alarmEntityChanged:value('ts-alarm-entity')!==window.loadedAlarmEntity,alarmCodeChanged:value('ts-disarm-code').trim()!==window.loadedAlarmCode,disarmCode:value('ts-disarm-code').trim(),settingsCode:value('ts-settings-code').trim()}} }}; }}
 async function saveAllSettings(source) {{ const button=qs(source==='audio'?'audio-save':'ts-save');const other=qs(source==='audio'?'ts-save':'audio-save');try{{button.disabled=true;other.disabled=true;setBox(qs('ts-status'),'Validating and saving thermostat, screen, sensor and audio settings...','muted');setBox(qs('audio-status'),'Validating and saving Audio Settings...','muted');const response=await fetch('/api/settings/web',{{method:'POST',cache:'no-store',headers:{{'Accept':'application/json','Content-Type':'application/json','Cache-Control':'no-cache'}},body:JSON.stringify(thermostatPayload())}});const data=await response.json().catch(()=>({{}}));if(!response.ok||!data.ok)throw new Error(data.error||'Could not save settings.');const verifyResponse=await fetch('/api/settings/web?fresh='+Date.now(),{{cache:'no-store',headers:{{'Accept':'application/json','Cache-Control':'no-cache'}}}});const verify=await verifyResponse.json().catch(()=>({{}}));if(!verifyResponse.ok||!verify.ok)throw new Error(verify.error||'Settings were saved, but the saved values could not be verified.');window.lastThermostatEntities=verify.entities||window.lastThermostatEntities||{{}};setThermostatForm(verify.settings||data.settings||{{}},window.lastThermostatEntities,verify.temperatureTelemetry||data.temperatureTelemetry||{{}});window.thermostatSettingsLoaded=true;const warning=[...(data.warnings||[]),...(verify.warnings||[])].filter((item,index,items)=>item&&items.indexOf(item)===index).join('\\n');const msg=(data.message||'Settings saved.')+(warning?'\\n'+warning:'');setBox(qs('ts-status'),msg,warning?'muted':'ok');setBox(qs('audio-status'),msg,warning?'muted':'ok');}}catch(err){{setBox(qs('ts-status'),err.message||String(err),'bad');setBox(qs('audio-status'),err.message||String(err),'bad');}}finally{{button.disabled=false;other.disabled=false;}} }}
 qs('ts-save').addEventListener('click',()=>saveAllSettings('thermostat'));qs('audio-save').addEventListener('click',()=>saveAllSettings('audio'));
 qs('ts-reload').addEventListener('click',()=>{{window.thermostatSettingsLoaded=false;loadThermostatSettings();}});qs('audio-reload').addEventListener('click',()=>{{window.thermostatSettingsLoaded=false;loadThermostatSettings();}});
@@ -8276,7 +8292,22 @@ def _handle_thermostat_update_locked(payload: dict) -> tuple[dict, dict, dict]:
     intimacy_blocked_target = False
     intimacy_blocked_preset = False
 
-    if intimacy_action in {"on", "enable", "start"}:
+    # Treat the feature setting as authoritative before processing commands.
+    # End an active hold using the normal restoration path, rather than
+    # simply hiding its button or discarding the saved comfort temperature.
+    enabled = _boolish(incoming.get("intimacyHoldEnabled", existing.get("intimacyHoldEnabled", True)))
+    if not enabled:
+        if _normalize_intimacy_hold(existing.get("intimacyHold")).get("active"):
+            existing = _stop_intimacy_hold(existing, reason="feature-disabled")
+        # A stale full-state client must not be able to start a hidden hold.
+        incoming = dict(incoming)
+        incoming.pop("intimacyHold", None)
+    existing = dict(existing)
+    existing["intimacyHoldEnabled"] = enabled
+
+    if intimacy_action in {"on", "enable", "start"} and not enabled:
+        intimacy_action_applied = "blocked"
+    elif intimacy_action in {"on", "enable", "start"}:
         duration_seconds = _number(
             incoming.get("intimacyHoldDurationSeconds", incoming.get("intimacy_hold_duration_seconds")),
             INTIMACY_HOLD_DURATION_MS / 1000,
@@ -8458,6 +8489,8 @@ def _handle_thermostat_update_locked(payload: dict) -> tuple[dict, dict, dict]:
         command_result["reason"] = f"Intimacy hold enabled at {intimacy_target_text} for six hours."
     elif intimacy_action_applied == "off":
         command_result["reason"] = "Intimacy hold disabled; normal thermostat behavior resumed."
+    elif intimacy_action_applied == "blocked":
+        command_result.update({"accepted": False, "reason": "Intimacy Hold is disabled in Settings."})
     if intimacy_blocked_target:
         command_result.update({
             "accepted": False,

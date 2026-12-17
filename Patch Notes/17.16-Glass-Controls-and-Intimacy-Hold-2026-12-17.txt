@@ -1,0 +1,37 @@
+IHA Smart Thermostat 17.16 — Glass controls and Intimacy Hold option
+2026-12-17
+
+Native touchscreen:
+- Mode and routine shortcut buttons share compact, subdued glass rails.
+- Selected mode has a mint highlight; normal mode/preset actions, kid-mode
+  restrictions and lock checks continue to use the original handlers.
+- Routine shortcuts retain their existing commands. Long rows can scroll.
+- Sync is beside and to the right of the schedule manager clock; still hidden
+  when no peers are configured, in Kid Mode or while the screen is sleeping.
+- Intimacy Hold is between Fan and the Sleep moon when enabled.
+- Device Internet remains anchored above Alarmo.
+- Settings > Features > Intimacy Hold has a persistent Enable Intimacy Hold
+  checkbox; select Save Settings to apply it.
+
+Backend and web settings:
+- The new intimacyHoldEnabled boolean defaults to true for older installs.
+- Disabling ends any active hold, restores its saved comfort setpoint and
+  returns control to normal schedules/presence/safety logic. Hold-only
+  door snooze is released, and requests to start the disabled hold are rejected.
+- The chosen hold temperature remains saved even when disabled.
+- Web settings include the same checkbox, preserving the saved option when
+  a legacy settings request omits it. No new periodic persistent writes.
+
+Validation:
+- 51 unit/Qt tests passed, including existing all-page smoke tests, the actual
+  settings checkbox, mode/routine clicks, long routine scrolling, positioning,
+  hold enable/disable/restoration, and kid/lock/sleep visibility.
+- Python compilation and generated web portal JavaScript syntax checks passed.
+- The real native widgets were rendered offscreen at 1280x800 with demo data.
+  Live Raspberry Pi, relay, and Home Assistant hardware were not available.
+
+Deployment:
+Overlay the changed files onto your existing 17.15 project root, retaining the
+relative paths. Deploy by your normal update method, or restart both the
+smart-thermostat-web and smart-thermostat-native services after copying.
+Do not overwrite your data/config files; none are included in this patch.

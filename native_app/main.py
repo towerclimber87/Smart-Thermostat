@@ -164,6 +164,13 @@ def clamp(n, low, high):
     return max(low, min(high, n))
 
 
+def intimacy_hold_enabled(thermostat: dict | None) -> bool:
+    """Keep the feature enabled for installations without the new setting."""
+    t = thermostat if isinstance(thermostat, dict) else {}
+    value = t.get("intimacyHoldEnabled", True)
+    return value.strip().lower() in {"true", "1", "yes", "on", "enabled"} if isinstance(value, str) else bool(value)
+
+
 def intimacy_hold_target_f(thermostat: dict | None, default: int = 66) -> int:
     t = thermostat if isinstance(thermostat, dict) else {}
     raw = t.get("intimacyHoldTargetTemp")
@@ -1799,12 +1806,13 @@ class SleepButton(QAbstractButton):
 
 
 class SyncButton(QAbstractButton):
-    """Floating thermostat sync control shown above the sleep button."""
+    """Thermostat sync control beside the schedule manager."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedSize(58, 58)
+        self.setFixedSize(58, 52)
         self.setToolTip("Sync thermostat changes")
+        self.setAccessibleName("Thermostat Sync")
         self._active = False
         self._remaining = 0
 
@@ -1835,16 +1843,16 @@ class SyncButton(QAbstractButton):
             icon = QColor(4, 17, 34, 238)
             text = QColor(3, 17, 31, 230)
         else:
-            g.setColorAt(0.0, QColor(42, 63, 95, 230))
-            g.setColorAt(0.56, QColor(19, 31, 55, 228))
-            g.setColorAt(1.0, QColor(9, 14, 27, 238))
-            border = QColor(108, 221, 255, 118)
+            g.setColorAt(0.0, QColor(130, 174, 174, 132))
+            g.setColorAt(0.56, QColor(49, 81, 85, 176))
+            g.setColorAt(1.0, QColor(21, 42, 48, 225))
+            border = QColor(181, 235, 220, 138)
             icon = QColor(232, 246, 255, 232)
-            text = QColor(162, 220, 238, 218)
+            text = QColor(191, 229, 222, 228)
 
         p.setBrush(QBrush(g))
         p.setPen(QPen(border, 1.35))
-        p.drawRoundedRect(r, 20, 20)
+        p.drawRoundedRect(r, 17, 17)
 
         glow = QRadialGradient(r.center(), 35)
         glow.setColorAt(0.0, QColor(70, 230, 255, 84 if active else 44))
@@ -2008,7 +2016,7 @@ class DeviceInternetButton(QAbstractButton):
 
 
 class IntimacyHoldButton(QAbstractButton):
-    """Small six-hour configurable comfort override shown above Thermostat Sync."""
+    """Small six-hour configurable comfort override beside Fan and Sleep."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -4525,7 +4533,7 @@ class ScheduleManagerDialog(QDialog):
         thermostat = self.s.thermostat if isinstance(self.s.thermostat, dict) else {}
         hold = thermostat.get("intimacyHold") if isinstance(thermostat.get("intimacyHold"), dict) else {}
         try:
-            hold_active = bool(hold.get("active")) and float(hold.get("expiresAt") or 0) > time.time() * 1000
+            hold_active = intimacy_hold_enabled(thermostat) and bool(hold.get("active")) and float(hold.get("expiresAt") or 0) > time.time() * 1000
         except (TypeError, ValueError):
             hold_active = False
         if hold_active:
@@ -5611,6 +5619,7 @@ class ThermostatScreen(Page):
         right_status.addWidget(self.person_presence_strip, 0, Qt.AlignRight | Qt.AlignTop)
         title_row.addLayout(right_status)
         title_row.addWidget(self.schedule_button, 0, Qt.AlignRight | Qt.AlignTop)
+        self.title_row = title_row
         root.addLayout(title_row)
 
         # Fixed-size side cards keep the Doors tile from drifting when the
@@ -5634,7 +5643,7 @@ class ThermostatScreen(Page):
 
         mid = QGridLayout(self.controls_band)
         self.controls_grid = mid
-        mid.setContentsMargins(42, 0, 42, 0)
+        mid.setContentsMargins(42, 0, 42, 8)
         mid.setHorizontalSpacing(22)
         mid.setVerticalSpacing(4)
         mid.setColumnStretch(0, 3)
@@ -5675,19 +5684,36 @@ class ThermostatScreen(Page):
         self.schedule_shortcuts.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.schedule_shortcuts.setFrameShape(QFrame.NoFrame)
         self.schedule_shortcuts.setWidgetResizable(True)
-        self.schedule_shortcuts.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.schedule_shortcuts.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.schedule_shortcuts.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.schedule_shortcuts.horizontalScrollBar().rangeChanged.connect(
+            lambda minimum, maximum: self.schedule_shortcuts.setFixedHeight(54 if maximum > minimum else 44)
+        )
         self.schedule_shortcuts.setStyleSheet("""
             QScrollArea#thermostatScheduleShortcuts {
                 background:transparent;
                 border:0;
             }
+            QScrollBar:horizontal {
+                background:rgba(7,17,25,0.20);
+                height:10px; border-radius:5px; margin:0;
+            }
+            QScrollBar::handle:horizontal {
+                background:rgba(159,232,214,0.46);
+                min-width:45px; border-radius:5px;
+            }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0; }
+            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background:transparent; }
         """)
         self.schedule_shortcuts_content = QWidget()
         self.schedule_shortcuts_content.setStyleSheet("background:transparent; border:0;")
-        self.schedule_shortcuts_lay = QHBoxLayout(self.schedule_shortcuts_content)
-        self.schedule_shortcuts_lay.setContentsMargins(0, 2, 0, 2)
-        self.schedule_shortcuts_lay.setSpacing(9)
+        shortcut_outer = QHBoxLayout(self.schedule_shortcuts_content)
+        shortcut_outer.setContentsMargins(0, 0, 0, 0)
+        shortcut_outer.setSpacing(0)
+        shortcut_outer.addStretch(1)
+        rail, self.schedule_shortcuts_lay = self._quiet_glass_rail("routineRail")
+        shortcut_outer.addWidget(rail, 0, Qt.AlignVCenter)
+        shortcut_outer.addStretch(1)
         self.schedule_shortcuts.setWidget(self.schedule_shortcuts_content)
         self.schedule_shortcuts.hide()
         # Keep the optional front-screen items in separate vertical lanes.
@@ -5722,17 +5748,18 @@ class ThermostatScreen(Page):
         mode_lay = QHBoxLayout(mode_wrap)
         mode_lay.setContentsMargins(0, 0, 0, 0)
         mode_lay.addStretch(1)
-        mode_lay.addLayout(self._mode_bar())
+        mode_lay.addWidget(self._mode_bar())
         mode_lay.addStretch(1)
-        mid.addWidget(mode_wrap, 3, 2, 1, 1, Qt.AlignCenter | Qt.AlignTop)
+        mid.addWidget(mode_wrap, 3, 2, 1, 1, Qt.AlignCenter)
 
         fan_wrap = QWidget()
         fan_lay = QHBoxLayout(fan_wrap)
-        fan_lay.setContentsMargins(0, 0, 0, 0)
-        fan_lay.addStretch(1)
+        # Leave clearance for the floating sleep moon at the far right.
+        fan_lay.setContentsMargins(0, 0, 48, 0)
+        fan_lay.setSpacing(8)
         fan_lay.addLayout(self._fan_bar())
-        fan_lay.addStretch(1)
-        mid.addWidget(fan_wrap, 3, 4, 1, 1, Qt.AlignCenter | Qt.AlignTop)
+        self.fan_lay = fan_lay
+        mid.addWidget(fan_wrap, 3, 4, 1, 1, Qt.AlignRight | Qt.AlignVCenter)
 
         # Keep these controls available for alerts, but do not let hidden/visible
         # optional widgets change the vertical position of Doors.
@@ -5892,7 +5919,7 @@ class ThermostatScreen(Page):
     def intimacy_hold_active(self, snapshot: dict | None = None) -> bool:
         t = snapshot if isinstance(snapshot, dict) else self.thermostat_view()
         hold = t.get("intimacyHold") if isinstance(t.get("intimacyHold"), dict) else {}
-        if not bool(hold.get("active")):
+        if not intimacy_hold_enabled(t) or not bool(hold.get("active")):
             return False
         try:
             return float(hold.get("expiresAt") or 0) > time.time() * 1000
@@ -6070,6 +6097,10 @@ class ThermostatScreen(Page):
 
         self.controls_band.setGeometry(0, y, w, band_h)
         self.controls_band.raise_()
+        # The title controls sit slightly above the floating controls band.
+        self.schedule_button.raise_()
+        if hasattr(self, "sync_control"):
+            self.sync_control.raise_()
 
         # Temporary alert controls stay outside the grid so they do not push
         # the Doors card around.  The compact notice is explicitly positioned
@@ -6106,7 +6137,7 @@ class ThermostatScreen(Page):
         if hasattr(self, "sensor_warning_badge") and self.sensor_warning_badge.isVisible():
             self.sensor_warning_badge.adjustSize()
             warning_x = max(18, w - self.sensor_warning_badge.width() - 24)
-            warning_y = 18
+            warning_y = max(18, self.title_row.geometry().bottom() + 8)
             self.sensor_warning_badge.move(warning_x, warning_y)
             self.sensor_warning_badge.raise_()
         if hasattr(self, "notice_action_popup") and self.notice_action_popup.isVisible():
@@ -7365,6 +7396,7 @@ class ThermostatScreen(Page):
             if item.widget():
                 item.widget().deleteLater()
         self.schedule_shortcuts.setVisible(bool(schedules) and not kid_mode)
+        self.schedule_shortcuts_content.setMinimumWidth(0)
         if not schedules or kid_mode:
             return
         for sched in schedules:
@@ -7374,29 +7406,19 @@ class ThermostatScreen(Page):
             b.setToolTip(full_name)
             b.setFixedHeight(34)
             b.setFixedWidth(max(82, min(166, 38 + len(display_name) * 8)))
-            b.setStyleSheet("""
-                QPushButton {
-                    background:qlineargradient(x1:0,y1:0,x2:1,y2:1,
-                        stop:0 rgba(255,255,255,0.12),
-                        stop:1 rgba(49,63,88,0.76));
-                    color:#eef8ff;
-                    border:1px solid rgba(130,229,255,0.42);
-                    border-radius:17px;
-                    padding:0 10px;
-                    font-family:Arial;
-                    font-weight:900;
-                    font-size:11px;
-                }
-                QPushButton:pressed {
-                    background:rgba(71,224,255,0.34);
-                    border-color:rgba(71,224,255,0.82);
-                    color:#ffffff;
-                }
-            """)
+            b.setStyleSheet(self._quiet_segment_style(False, compact=True))
             b.clicked.connect(lambda checked=False, s=copy.deepcopy(sched): self.apply_schedule_now(s))
             b.setEnabled(not self.screen_control_locked())
             self.schedule_shortcuts_lay.addWidget(b)
-        self.schedule_shortcuts_lay.addStretch(1)
+        # QScrollArea's resizable widget must keep the complete rail width,
+        # otherwise Qt squeezes the wrapper and clips fixed-width buttons.
+        buttons = [self.schedule_shortcuts_lay.itemAt(i).widget()
+                   for i in range(self.schedule_shortcuts_lay.count())]
+        margins = self.schedule_shortcuts_lay.contentsMargins()
+        rail_width = sum(b.width() for b in buttons) + max(0, len(buttons) - 1) * self.schedule_shortcuts_lay.spacing()
+        self.schedule_shortcuts_content.setMinimumWidth(
+            rail_width + margins.left() + margins.right() + 2
+        )
 
     def open_schedule_manager(self):
         if self.reject_locked_control():
@@ -7452,22 +7474,64 @@ class ThermostatScreen(Page):
         )
 
 
+    @staticmethod
+    def _quiet_glass_rail(name: str):
+        rail = QFrame()
+        rail.setObjectName(name)
+        rail.setAttribute(Qt.WA_StyledBackground, True)
+        rail.setStyleSheet(f"""
+            QFrame#{name} {{
+                background:qlineargradient(x1:0,y1:0,x2:1,y2:1,
+                    stop:0 rgba(255,255,255,0.075), stop:1 rgba(7,17,25,0.38));
+                border:1px solid rgba(213,240,234,0.20);
+                border-radius:{19 if name == "routineRail" else 22}px;
+            }}
+        """)
+        lay = QHBoxLayout(rail)
+        lay.setContentsMargins(4, 3, 4, 3)
+        lay.setSpacing(3)
+        return rail, lay
+
+    @staticmethod
+    def _quiet_segment_style(selected: bool, compact: bool = False) -> str:
+        background = ("qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+                      "stop:0 rgba(144,224,207,0.34),stop:1 rgba(85,165,147,0.16))"
+                      if selected else "transparent")
+        border = "rgba(159,232,214,0.58)" if selected else "transparent"
+        color = "#e4fff7" if selected else "#d0dfdf"
+        return f"""
+            QPushButton {{
+                background:{background}; color:{color};
+                border:1px solid {border}; border-radius:{16 if compact else 18}px;
+                padding:0 7px; font-family:Arial; font-weight:700;
+                font-size:{13 if compact else 15}px;
+            }}
+            QPushButton:pressed {{
+                background:rgba(158,231,215,0.28);
+                border-color:rgba(179,243,228,0.55); color:#ffffff;
+            }}
+            QPushButton:disabled {{ color:rgba(211,226,224,0.42); }}
+        """
+
     def _mode_bar(self):
-        # Floating mode buttons. No shared rail/border. These use a tighter,
-        # fully rounded pill style so they do not look squared-off or overlap.
-        lay = QHBoxLayout()
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(12)
-        lay.addStretch(1)
+        rail, lay = self._quiet_glass_rail("modeRail")
         for mode in ["off", "cool", "heat", "away", "arriving", "babysitter"]:
             label = "Arriving" if mode == "arriving" else mode.capitalize()
             b = RoundButton(label, active=False, min_h=38)
-            b.setFixedSize(112 if mode == "babysitter" else 106 if mode == "arriving" else 82, 38)
+            b.setFixedSize(100 if mode == "babysitter" else 94 if mode == "arriving" else 76, 38)
+            b.setStyleSheet(self._quiet_segment_style(False))
             b.clicked.connect(lambda checked=False, m=mode: self.set_mode(m))
             self.mode_buttons[mode] = b
             lay.addWidget(b)
-        lay.addStretch(1)
-        return lay
+        return rail
+
+    def attach_quick_controls(self, sync_button, intimacy_button):
+        """Move the original connected controls into the thermostat layout."""
+        sync_button.hide()
+        intimacy_button.hide()
+        self.title_row.addWidget(sync_button, 0, Qt.AlignRight | Qt.AlignTop)
+        self.fan_lay.addWidget(intimacy_button, 0, Qt.AlignVCenter)
+        self.sync_control = sync_button
 
     def _fan_bar(self):
         # Compact floating fan status pill. Tap it for available fan modes.
@@ -7480,10 +7544,8 @@ class ThermostatScreen(Page):
         self.fan_status_button = RoundButton("Auto", active=False, min_h=38)
         self.fan_status_button.setFixedSize(86, 38)
         self.fan_status_button.clicked.connect(self.show_fan_menu)
-        lay.addStretch(1)
         lay.addWidget(label)
         lay.addWidget(self.fan_status_button)
-        lay.addStretch(1)
         return lay
 
     def cooling_is_active(self, t: dict | None = None) -> bool:
@@ -8229,7 +8291,9 @@ class ThermostatScreen(Page):
         babysitter = self.babysitter_override_active(t) and not away
         for m, b in self.mode_buttons.items():
             selected = (m == mode and not away and not arriving and not babysitter) or (m == "away" and away) or (m == "arriving" and arriving) or (m == "babysitter" and babysitter)
-            b.setStyleSheet(self._floating_button_style(selected))
+            if b.property("quietSelected") != selected:
+                b.setProperty("quietSelected", selected)
+                b.setStyleSheet(self._quiet_segment_style(selected))
             if m == "arriving":
                 b.setVisible(not kid_mode)
             elif m == "babysitter":
@@ -19593,10 +19657,16 @@ class SettingsDialog(QDialog):
         intimacy_note.setFont(font(8, QFont.Bold))
         intimacy_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
         intimacy.layout().addWidget(intimacy_note)
+        self.intimacy_enabled_checkbox = QCheckBox("Enable Intimacy Hold")
+        self.intimacy_enabled_checkbox.setStyleSheet(self.screen_compact_checkbox_style().replace("font-size:10px", "font-size:13px"))
+        self.intimacy_enabled_checkbox.setMinimumHeight(36)
+        self.intimacy_enabled_checkbox.setChecked(intimacy_hold_enabled(t))
+        self.intimacy_enabled_checkbox.toggled.connect(lambda checked: self.mark_settings_dirty())
+        intimacy.layout().addWidget(self.intimacy_enabled_checkbox)
         intimacy_grid = self.section_grid(intimacy, 1)
         intimacy_target = intimacy_hold_target_f(t)
         self.add_section_value(intimacy_grid, "intimacyHoldTargetTemp", "Hold Temperature", intimacy_target, 0, 0, 40, 100, "°F")
-        intimacy_behavior = QLabel("While active, schedules, Away/Arriving, and manual setpoint changes are ignored. Changing this value while the hold is active moves the active hold to the new temperature after Save Settings.")
+        intimacy_behavior = QLabel("While active, schedules, Away/Arriving, and manual setpoint changes are ignored. Changing this value while the hold is active moves it to the new temperature after Save Settings. Disabling the feature ends any active hold and hides the main-screen button.")
         intimacy_behavior.setWordWrap(True)
         intimacy_behavior.setFont(font(7, QFont.Black))
         intimacy_behavior.setStyleSheet("color:#c6d4e7; background:rgba(5,10,20,0.34); border:1px solid rgba(229,151,201,0.20); border-radius:8px; padding:6px 8px;")
@@ -19935,6 +20005,7 @@ class SettingsDialog(QDialog):
             "safetyHigh": self.val_number("safetyHigh"),
             "awayHeat": self.val_number("awayHeat"),
             "awayCool": self.val_number("awayCool"),
+            "intimacyHoldEnabled": self.intimacy_enabled_checkbox.isChecked(),
             "intimacyHoldTargetTemp": self.val_number("intimacyHoldTargetTemp"),
             "autoCoolOutdoorTarget": self.val_number("autoCoolOutdoorTarget"),
             "autoHeatOutdoorTarget": self.val_number("autoHeatOutdoorTarget"),
@@ -21314,6 +21385,7 @@ class MainWindow(Background):
             "Lights": LightsScreen(self.s),
             "Room": RoomScreen(self.s),
         }
+        self.pages["Thermostat"].attach_quick_controls(self.sync_button, self.intimacy_button)
         for name, page in self.pages.items():
             self.stack.addWidget(page)
             page.requestToast.connect(self.toast.show_message)
@@ -21604,9 +21676,8 @@ class MainWindow(Background):
             if hasattr(self, "sleep_button"):
                 self.sleep_button.move(sleep_x, sleep_y)
                 self.sleep_button.setVisible(not assistant_active and not getattr(self, "_display_sleeping", False))
-            # Keep the three thermostat quick controls together as one row
-            # immediately above the Alarmo card. Their left-to-right order is:
-            # Intimacy Hold | device internet (iPad) | Thermostat Sync.
+            # Sync belongs beside the schedule manager; Intimacy Hold belongs
+            # between Fan and the sleep moon. Device Internet stays above Alarmo.
             kid_mode = self.kid_mode_active()
             show_sync = False
             if hasattr(self, "sync_button"):
@@ -21636,16 +21707,13 @@ class MainWindow(Background):
                     and not assistant_active
                     and not getattr(self, "_display_sleeping", False)
                     and self.current_name == "Thermostat"
+                    and intimacy_hold_enabled(self.s.thermostat)
                 )
                 self.intimacy_button.setVisible(show_intimacy)
 
             quick_controls = []
-            if show_intimacy and hasattr(self, "intimacy_button"):
-                quick_controls.append(self.intimacy_button)
             if show_device_internet and hasattr(self, "device_internet_button"):
                 quick_controls.append(self.device_internet_button)
-            if show_sync and hasattr(self, "sync_button"):
-                quick_controls.append(self.sync_button)
 
             if quick_controls:
                 gap = 8
@@ -21846,11 +21914,17 @@ class MainWindow(Background):
             hold = thermostat.get("intimacyHold") if isinstance(thermostat.get("intimacyHold"), dict) else {}
             now_ms = int(time.time() * 1000)
             expires_at = int(float(hold.get("expiresAt") or 0))
-            active = bool(hold.get("active")) and expires_at > now_ms
+            enabled = intimacy_hold_enabled(thermostat)
+            if not enabled:
+                self._intimacy_optimistic_until = 0.0
+            if getattr(self, "_last_intimacy_enabled", None) != enabled:
+                self._last_intimacy_enabled = enabled
+                self.position_sleep_controls()
+            active = enabled and bool(hold.get("active")) and expires_at > now_ms
             remaining = max(0, int(math.ceil((expires_at - now_ms) / 1000.0))) if active else 0
 
             optimistic_until = float(getattr(self, "_intimacy_optimistic_until", 0.0) or 0.0)
-            if not active and optimistic_until > time.monotonic():
+            if enabled and not active and optimistic_until > time.monotonic():
                 active = True
                 remaining = max(1, int(math.ceil(optimistic_until - time.monotonic())))
 
@@ -21868,6 +21942,8 @@ class MainWindow(Background):
             return
 
         thermostat = self.s.thermostat if isinstance(self.s.thermostat, dict) else {}
+        if not intimacy_hold_enabled(thermostat) or self.kid_mode_active():
+            return
         hold = thermostat.get("intimacyHold") if isinstance(thermostat.get("intimacyHold"), dict) else {}
         now_ms = int(time.time() * 1000)
         try:
@@ -21904,6 +21980,10 @@ class MainWindow(Background):
             if isinstance(result, dict):
                 self.s.ingest_thermostat(result)
             self.sync_runtime_only()
+            command = result.get("commandResult") if isinstance(result, dict) else None
+            if isinstance(command, dict) and command.get("accepted") is False:
+                self.toast.show_message(str(command.get("reason") or "Hold request rejected"), 3200)
+                return
             target_text = intimacy_hold_target_text(self.s.thermostat if isinstance(self.s.thermostat, dict) else thermostat)
             self.toast.show_message(
                 f"{target_text} hold on for 6 hours" if turning_on else f"{target_text} hold off — normal schedule resumed",
