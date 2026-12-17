@@ -4,7 +4,7 @@ import math
 from typing import Callable, Iterable
 
 from PyQt5.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QConicalGradient, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
+from PyQt5.QtGui import QBrush, QColor, QConicalGradient, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
 from PyQt5.QtWidgets import (
     QApplication,
     QAbstractButton,
@@ -53,38 +53,89 @@ def fit_dialog_to_available_screen(dialog: QDialog, margin: int = 0):
     dialog.move(geo.x() + margin, geo.y() + margin)
 
 
-class Background(QWidget):
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
-        r = self.rect()
-        p.fillRect(r, T.BG)
-
-        g = QLinearGradient(0, 0, r.width(), r.height())
-        g.setColorAt(0.0, QColor(23, 31, 44))
-        g.setColorAt(0.55, QColor(15, 20, 34))
-        g.setColorAt(1.0, QColor(6, 10, 22))
+def ambient_glass_background(width: int, height: int, primary=None, secondary=None,
+                             *, strength: float = 1.0, phase: int = 0) -> QPixmap:
+    """A cached, image-free ambient backdrop; no GPU blur or disk writes."""
+    pixmap = QPixmap(max(1, width), max(1, height))
+    pixmap.fill(T.BG)
+    p = QPainter(pixmap)
+    p.setRenderHint(QPainter.Antialiasing)
+    w, h = float(width), float(height)
+    r = QRectF(0, 0, w, h)
+    primary = QColor(primary) if primary is not None else QColor("#4d9e9b")
+    secondary = QColor(secondary) if secondary is not None else QColor("#bf8c62")
+    base = QLinearGradient(0, 0, w, h)
+    base.setColorAt(0, QColor("#253137"))
+    base.setColorAt(0.46, QColor("#152429"))
+    base.setColorAt(1, QColor("#0b141a"))
+    p.fillRect(r, base)
+    # Soft pools of light evoke a warmly lit room, not a busy circuit grid.
+    pulse = 0.90 + 0.10 * math.sin(phase * 0.18) if phase else 1.0
+    for cx, cy, radius, color, opacity in (
+        (0.13, 0.04, 0.67, secondary, 120),
+        (0.49, 0.48, 0.72, primary, 153),
+        (0.98, 0.84, 0.59, secondary, 112),
+        (0.10, 1.02, 0.51, primary, 65),
+    ):
+        g = QRadialGradient(QPointF(w * cx, h * cy), max(w, h) * radius)
+        g.setColorAt(0, QColor(color.red(), color.green(), color.blue(), min(255, int(opacity * strength * pulse))))
+        g.setColorAt(0.45, QColor(color.red(), color.green(), color.blue(), min(255, int(opacity * strength * pulse * 0.42))))
+        g.setColorAt(1, QColor(0, 0, 0, 0))
         p.fillRect(r, g)
+    # Quiet curved reflections create the sense of a single glass surface.
+    for offset, opacity in ((0.0, 21), (0.12, 10)):
+        path = QPainterPath(QPointF(-w * 0.12, h * (0.28 + offset)))
+        path.cubicTo(QPointF(w * 0.24, -h * 0.08), QPointF(w * 0.55, h * (0.96 + offset)), QPointF(w * 1.13, h * (0.46 + offset)))
+        p.setPen(QPen(QColor(213, 242, 235, opacity), 1.2))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+    vignette = QRadialGradient(QPointF(w * 0.5, h * 0.45), max(w, h) * 0.72)
+    vignette.setColorAt(0, QColor(0, 0, 0, 0))
+    vignette.setColorAt(0.58, QColor(0, 0, 0, 0))
+    vignette.setColorAt(1, QColor(0, 0, 0, 110))
+    p.fillRect(r, vignette)
+    p.end()
+    return pixmap
 
-        for x in range(0, r.width(), 72):
-            p.setPen(QPen(QColor(255, 255, 255, 10), 1))
-            p.drawLine(x, 0, x, r.height())
-        for y in range(0, r.height(), 72):
-            p.setPen(QPen(QColor(255, 255, 255, 8), 1))
-            p.drawLine(0, y, r.width(), y)
 
-        for cx, cy, col, rad in [
-            (0.06, 0.18, QColor(65, 231, 255, 48), 240),
-            (0.42, 0.54, QColor(71, 127, 255, 54), 330),
-            (0.92, 0.18, QColor(173, 126, 255, 34), 300),
-            (0.86, 0.78, QColor(54, 228, 178, 34), 260),
-        ]:
-            rg = QRadialGradient(QPointF(r.width() * cx, r.height() * cy), rad)
-            rg.setColorAt(0.0, col)
-            rg.setColorAt(0.45, QColor(col.red(), col.green(), col.blue(), max(0, col.alpha() // 3)))
-            rg.setColorAt(1.0, QColor(0, 0, 0, 0))
-            p.fillRect(r, rg)
+class Background(QWidget):
+    def paintEvent(self, event):
+        # Only regenerate on a resize. Frequent child updates reuse the raster.
+        key = (self.width(), self.height())
+        if getattr(self, "_glass_background_size", None) != key:
+            self._glass_background = ambient_glass_background(*key)
+            self._glass_background_size = key
+        p = QPainter(self)
+        p.drawPixmap(0, 0, self._glass_background)
+
+
+def paint_glass(p: QPainter, rect: QRectF, radius: float, strong=False, dashed=False):
+    """Layered translucent surface with directional rim light."""
+    if rect.width() <= 2 or rect.height() <= 2:
+        return
+    p.save()
+    path = QPainterPath()
+    path.addRoundedRect(rect, radius, radius)
+    gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    gradient.setColorAt(0, QColor(150, 181, 185, 87 if strong else 61))
+    gradient.setColorAt(0.42, QColor(50, 72, 76, 123 if strong else 70))
+    gradient.setColorAt(1, QColor(12, 26, 31, 211 if strong else 158))
+    p.fillPath(path, gradient)
+    rim = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    rim.setColorAt(0, QColor(244, 255, 251, 125))
+    rim.setColorAt(0.45, QColor(190, 221, 220, 43))
+    rim.setColorAt(1, QColor(180, 213, 209, 85))
+    pen = QPen(QBrush(rim), 1.25)
+    if dashed:
+        pen = QPen(T.BORDER_DASH, 1.4, Qt.DashLine)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    p.drawPath(path)
+    if not dashed and rect.width() > 10 and rect.height() > 10:
+        inset = rect.adjusted(3, 3, -3, -3)
+        p.setPen(QPen(QColor(255, 255, 255, 20), 1))
+        p.drawRoundedRect(inset, max(2, radius - 3), max(2, radius - 3))
+    p.restore()
 
 
 class GlassPanel(QFrame):
@@ -98,20 +149,8 @@ class GlassPanel(QFrame):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        g = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        if self.strong:
-            g.setColorAt(0.0, QColor(70, 83, 101, 208))
-            g.setColorAt(1.0, QColor(23, 31, 48, 224))
-        else:
-            g.setColorAt(0.0, QColor(66, 79, 96, 128))
-            g.setColorAt(1.0, QColor(18, 27, 45, 178))
-        p.setBrush(QBrush(g))
-        pen = QPen(T.BORDER_DASH if self.dashed else T.BORDER, 1.4)
-        if self.dashed:
-            pen.setStyle(Qt.DashLine)
-        p.setPen(pen)
-        p.drawRoundedRect(rect, self.radius, self.radius)
+        paint_glass(p, QRectF(self.rect()).adjusted(1, 1, -1, -1), self.radius, self.strong, self.dashed)
+        p.end()
         super().paintEvent(event)
 
 
@@ -303,19 +342,39 @@ class IconCircle(QAbstractButton):
             g.setColorAt(1, QColor(12, 19, 31, 235))
             text = QColor(164, 223, 236, 205)
         elif self.active:
-            g.setColorAt(0, QColor(72, 225, 255))
-            g.setColorAt(1, QColor(75, 142, 255))
-            text = QColor(2, 15, 30)
+            g.setColorAt(0, QColor(190, 251, 232))
+            g.setColorAt(1, QColor(74, 153, 144))
+            text = QColor(9, 39, 39)
         else:
-            g.setColorAt(0, QColor(70, 80, 99, 180))
-            g.setColorAt(1, QColor(25, 31, 46, 210))
+            g.setColorAt(0, QColor(166, 188, 192, 100))
+            g.setColorAt(1, QColor(26, 44, 51, 200))
             text = T.TEXT
         p.setBrush(g)
         p.setPen(QPen(QColor(89, 183, 207, 82) if pressed else T.BORDER, 1.2))
         p.drawEllipse(rect)
         p.setPen(text)
         p.setFont(self.font())
-        p.drawText(rect, Qt.AlignCenter, self.text)
+        if self.value in {"previous", "next", "play_pause"}:
+            # Draw transport symbols as vectors rather than emoji glyphs.
+            p.setPen(Qt.NoPen)
+            p.setBrush(text)
+            d = rect.width() * 0.22
+            cx, cy = rect.center().x(), rect.center().y()
+            if self.value == "play_pause" and self.text not in {"▶", "►", "⏵"}:
+                p.drawRoundedRect(QRectF(cx-d*0.62, cy-d, d*0.42, d*2), 2, 2)
+                p.drawRoundedRect(QRectF(cx+d*0.20, cy-d, d*0.42, d*2), 2, 2)
+            else:
+                direction = -1 if self.value == "previous" else 1
+                shifts = (0,) if self.value == "play_pause" else (-d*0.42, d*0.42)
+                for shift in shifts:
+                    x = cx + shift
+                    triangle = QPainterPath(QPointF(x-direction*d*0.50, cy-d*0.72))
+                    triangle.lineTo(QPointF(x+direction*d*0.65, cy))
+                    triangle.lineTo(QPointF(x-direction*d*0.50, cy+d*0.72))
+                    triangle.closeSubpath()
+                    p.drawPath(triangle)
+        else:
+            p.drawText(rect, Qt.AlignCenter, self.text)
 
     def mousePressEvent(self, event):
         self._relaxed_press_active = bool(
@@ -367,12 +426,12 @@ class TopPill(QWidget):
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         g = QLinearGradient(rect.topLeft(), rect.bottomRight())
         if self.active:
-            g.setColorAt(0, QColor(67, 58, 100, 230))
-            g.setColorAt(1, QColor(82, 66, 132, 220))
-            big_col = T.CYAN
+            g.setColorAt(0, QColor(84, 129, 121, 164))
+            g.setColorAt(1, QColor(20, 48, 51, 218))
+            big_col = T.GLASS_ACCENT
         else:
-            g.setColorAt(0, QColor(68, 78, 96, 180))
-            g.setColorAt(1, QColor(31, 37, 52, 210))
+            g.setColorAt(0, QColor(174, 191, 190, 90))
+            g.setColorAt(1, QColor(32, 48, 53, 209))
             big_col = T.TEXT
         p.setBrush(g)
         p.setPen(QPen(T.BORDER, 1.2))
@@ -388,9 +447,101 @@ class TopPill(QWidget):
 class SectionTitle(QLabel):
     def __init__(self, eyebrow: str, title: str, parent=None):
         super().__init__(parent)
-        self.setText(f"<span style='color:#46e8ff; letter-spacing:3px; font-size:10px; font-weight:900'>{eyebrow.upper()}</span><br><span style='font-size:38px; font-weight:1000; color:#ffffff'>{title}</span>")
+        self.setText(f"<span style='color:#a9ebd9; letter-spacing:2px; font-size:11px; font-weight:700'>{eyebrow.upper()}</span><br><span style='font-size:34px; font-weight:700; color:#ffffff'>{title}</span>")
         self.setTextFormat(Qt.RichText)
         self.setMinimumHeight(82)
+
+
+class GlassNavButton(RoundButton):
+    """Keep the original QPushButton signals, release tolerance and lock path."""
+    def refresh(self):
+        self.setStyleSheet("QPushButton {background:transparent;border:0;padding:0;}")
+        self.update()
+
+    def focusInEvent(self, event):
+        self._keyboard_focus = event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason, Qt.ShortcutFocusReason)
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        self._keyboard_focus = False
+        super().focusOutEvent(event)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        rect = QRectF(self.rect())
+        active = self._active
+        enabled = self.isEnabled()
+        color = T.GLASS_ACCENT if active else T.TEXT_DIM
+        if not enabled:
+            color = QColor(157, 176, 179, 105)
+        cx = rect.center().x()
+        # Move the selected icon slightly upward into its raised glass alcove.
+        dy = 2 if self.isDown() else 0
+        y = (7 if active else 13) + dy
+        if self.isDown() and enabled:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(208, 255, 238, 37))
+            p.drawRoundedRect(rect.adjusted(7, 3, -7, -4), 23, 23)
+        p.save()
+        p.translate(cx - 12, y)
+        p.setPen(QPen(color, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        name = self.text()
+        def line(x1, y1, x2, y2):
+            p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+        if name == "Blinds":
+            p.drawRoundedRect(QRectF(3, 3, 18, 18), 3, 3)
+            for yy in (7, 11, 15):
+                line(5, yy, 19, yy)
+            line(17, 15, 17, 20)
+        elif name == "Audio":
+            path = QPainterPath(QPointF(3, 9))
+            for x, yy in ((7, 9), (12, 4), (12, 20), (7, 15), (3, 15)):
+                path.lineTo(x, yy)
+            path.closeSubpath()
+            p.drawPath(path)
+            p.drawArc(QRectF(11, 7, 8, 10), -55 * 16, 110 * 16)
+            p.drawArc(QRectF(10, 3, 13, 18), -52 * 16, 104 * 16)
+        elif name == "Thermostat":
+            path = QPainterPath(QPointF(9, 13))
+            path.lineTo(9, 5)
+            path.cubicTo(9, 1, 15, 1, 15, 5)
+            path.lineTo(15, 13)
+            path.cubicTo(22, 21, 2, 25, 9, 13)
+            p.drawPath(path)
+            line(12, 8, 12, 17)
+            p.setBrush(color)
+            p.drawEllipse(QPointF(12, 18), 2.5, 2.5)
+        elif name == "Lights":
+            path = QPainterPath(QPointF(8, 17))
+            path.cubicTo(8, 14, 4, 12, 4, 8)
+            path.cubicTo(4, 0, 20, 0, 20, 8)
+            path.cubicTo(20, 12, 16, 14, 16, 17)
+            path.closeSubpath()
+            p.drawPath(path)
+            line(8, 20, 16, 20)
+            line(10, 23, 14, 23)
+        elif name == "Room":
+            path = QPainterPath(QPointF(2, 11))
+            path.lineTo(12, 2)
+            path.lineTo(22, 11)
+            p.drawPath(path)
+            path = QPainterPath(QPointF(5, 10))
+            for x, yy in ((5, 21), (19, 21), (19, 10)):
+                path.lineTo(x, yy)
+            p.drawPath(path)
+            p.drawRoundedRect(QRectF(10, 14, 5, 7), 1, 1)
+        p.restore()
+        p.setFont(font(9, QFont.Bold if active else QFont.DemiBold))
+        p.setPen(color)
+        p.drawText(QRectF(2, y + 28, rect.width()-4, 20), Qt.AlignCenter, self.text())
+        if enabled and self.hasFocus() and getattr(self, "_keyboard_focus", False):
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(T.TEXT, 1.2, Qt.DashLine))
+            p.drawRoundedRect(rect.adjusted(7, 4, -7, -3), 18, 18)
 
 
 class NavBar(QWidget):
@@ -399,17 +550,19 @@ class NavBar(QWidget):
     def __init__(self, tabs: Iterable[str], parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setStyleSheet("background:transparent; border:0;")
         self.tabs = list(tabs)
         self.buttons: dict[str, RoundButton] = {}
         self.active = self.tabs[0]
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(10)
+        lay.setContentsMargins(10, 3, 10, 7)
+        lay.setSpacing(0)
+        self.setFixedHeight(70)
         for tab in self.tabs:
-            b = RoundButton(tab, tab == self.active, min_h=42)
+            b = GlassNavButton(tab, tab == self.active, min_h=58)
             b.clicked.connect(lambda checked=False, t=tab: self.setActive(t, emit=True))
             b.setMinimumWidth(122)
+            b.setAccessibleName(tab)
+            b.setToolTip(tab)
             self.buttons[tab] = b
             lay.addWidget(b)
 
@@ -419,8 +572,54 @@ class NavBar(QWidget):
         self.active = tab
         for name, btn in self.buttons.items():
             btn.setActive(name == tab)
+        self.update()
         if emit:
             self.changed.emit(tab)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        shell = QRectF(self.rect()).adjusted(2, 7, -2, -5)
+        paint_glass(p, shell, shell.height() / 2, strong=True)
+        btn = self.buttons.get(self.active)
+        if btn is None:
+            return
+        # A soft luminous contour follows the selected tab. All painting is
+        # decorative; the actual full-size touch buttons remain on top.
+        x = float(btn.geometry().center().x())
+        half = min(55.0, btn.width() * 0.44)
+        left = max(shell.left() + 25, x - half - 17)
+        right = min(shell.right() - 25, x + half + 17)
+        bottom, peak = shell.bottom() - 2, shell.top() + 1
+        path = QPainterPath(QPointF(left, bottom))
+        left_run = max(1.0, x - 20 - left)
+        right_run = max(1.0, right - x - 20)
+        path.cubicTo(QPointF(left + left_run*0.50, bottom), QPointF(left + left_run*0.40, peak), QPointF(x-20, peak))
+        path.lineTo(x+20, peak)
+        path.cubicTo(QPointF(right - right_run*0.40, peak), QPointF(right - right_run*0.50, bottom), QPointF(right, bottom))
+        shell_path = QPainterPath()
+        shell_path.addRoundedRect(shell, shell.height()/2, shell.height()/2)
+        p.setClipPath(shell_path)
+        fill = QPainterPath(path)
+        fill.closeSubpath()
+        enabled = btn.isEnabled()
+        tint = QLinearGradient(0, peak, 0, bottom)
+        tint.setColorAt(0, QColor(161, 250, 223, 72 if enabled else 13))
+        tint.setColorAt(0.50, QColor(100, 205, 185, 46 if enabled else 10))
+        tint.setColorAt(1, QColor(41, 115, 109, 50 if enabled else 12))
+        p.fillPath(fill, tint)
+        p.setBrush(Qt.NoBrush)
+        for width, alpha in ((11, 14), (6, 34), (2.2, 187)):
+            p.setPen(QPen(QColor(149, 255, 220, alpha if enabled else alpha // 5), width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(path)
+        edge = QLinearGradient(shell.left(), 0, shell.right(), 0)
+        edge.setColorAt(0, QColor(152, 240, 218, 0))
+        edge.setColorAt(0.2, QColor(152, 240, 218, 90 if enabled else 30))
+        edge.setColorAt(0.8, QColor(152, 240, 218, 90 if enabled else 30))
+        edge.setColorAt(1, QColor(152, 240, 218, 0))
+        p.setPen(QPen(QBrush(edge), 1.4, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(shell.left()+25, bottom), QPointF(left, bottom))
+        p.drawLine(QPointF(right, bottom), QPointF(shell.right()-25, bottom))
 
 
 class ThermostatDial(QWidget):
@@ -514,20 +713,34 @@ class ThermostatDial(QWidget):
         center = rect.center()
 
         shadow = QRadialGradient(center, side * 0.54)
-        shadow.setColorAt(0.70, QColor(70, 120, 255, 54))
+        shadow.setColorAt(0.0, QColor(0, 0, 0, 0))
+        shadow.setColorAt(0.70, QColor(6, 16, 21, 135))
         shadow.setColorAt(1.00, QColor(0, 0, 0, 0))
         p.fillRect(self.rect(), shadow)
 
-        p.setBrush(QColor(4, 6, 11))
-        p.setPen(QPen(QColor(24, 31, 42), side * 0.045))
-        p.drawEllipse(rect.adjusted(side * 0.04, side * 0.04, -side * 0.04, -side * 0.04))
+        outer = rect.adjusted(side * 0.035, side * 0.035, -side * 0.035, -side * 0.035)
+        rim = QLinearGradient(outer.topLeft(), outer.bottomRight())
+        rim.setColorAt(0, QColor(205, 230, 229, 185))
+        rim.setColorAt(0.30, QColor(97, 129, 134, 150))
+        rim.setColorAt(0.65, QColor(24, 41, 46, 240))
+        rim.setColorAt(1, QColor(175, 206, 205, 135))
+        face = QLinearGradient(outer.topLeft(), outer.bottomRight())
+        face.setColorAt(0, QColor(54, 75, 83, 240))
+        face.setColorAt(0.48, QColor(20, 35, 42, 246))
+        face.setColorAt(1, QColor(9, 18, 24, 248))
+        p.setBrush(face)
+        p.setPen(QPen(QBrush(rim), side * 0.021))
+        p.drawEllipse(outer)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(220, 244, 240, 55), 1))
+        p.drawEllipse(outer.adjusted(8, 8, -8, -8))
 
         tick_rect = rect.adjusted(side * 0.12, side * 0.12, -side * 0.12, -side * 0.12)
         c = tick_rect.center()
         radius_outer = tick_rect.width() / 2
         radius_inner = radius_outer - side * 0.08
         heat_active = (not self.off_mode) and str(self.active_mode or self.mode).lower() == "heat"
-        heat_color = QColor(255, 72, 83)
+        heat_color = QColor(255, 111, 96)
         cool_color = T.CYAN
         neutral_color = QColor(182, 196, 218)
         active_color = neutral_color if self.off_mode else (heat_color if heat_active else cool_color)
@@ -569,7 +782,7 @@ class ThermostatDial(QWidget):
                 col = QColor(active_color.red(), active_color.green(), active_color.blue(), alpha)
                 width = 5 if is_major else 4 if is_mid else 3
             else:
-                col = QColor(112, 118, 126, 58 if is_major else 40 if is_mid else 26)
+                col = QColor(176, 202, 210, 100 if is_major else 64 if is_mid else 40)
                 width = 4 if is_major else 3 if is_mid else 2
             p.setPen(QPen(col, width, Qt.SolidLine, Qt.RoundCap))
             p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
@@ -577,7 +790,7 @@ class ThermostatDial(QWidget):
         arc_rect = rect.adjusted(side * 0.165, side * 0.165, -side * 0.165, -side * 0.165)
         start_angle = int(225 * 16)
         span = int(-270 * 16)
-        p.setPen(QPen(QColor(106, 112, 120, 36), side * 0.065, Qt.SolidLine, Qt.RoundCap))
+        p.setPen(QPen(QColor(155, 186, 192, 46), side * 0.048, Qt.SolidLine, Qt.RoundCap))
         p.drawArc(arc_rect, start_angle, span)
         target_ang = self._angle_for_temp(self.target)
         current_ang = self._angle_for_temp(self.current)
@@ -591,7 +804,7 @@ class ThermostatDial(QWidget):
         if (not self.off_mode) and faint_band_high > 0.001:
             faint_end_ang = angle_for_pct(faint_band_high)
             faint_span = int((faint_end_ang - 225) * 16)
-            p.setPen(QPen(QColor(active_color.red(), active_color.green(), active_color.blue(), 66), side * 0.07, Qt.SolidLine, Qt.RoundCap))
+            p.setPen(QPen(QColor(active_color.red(), active_color.green(), active_color.blue(), 66), side * 0.052, Qt.SolidLine, Qt.RoundCap))
             p.drawArc(arc_rect, int(225 * 16), faint_span)
 
         # Strong highlight only between the current and target markers.
@@ -599,26 +812,29 @@ class ThermostatDial(QWidget):
             band_start_ang = angle_for_pct(band_low)
             band_end_ang = angle_for_pct(band_high)
             band_span = int((band_end_ang - band_start_ang) * 16)
-            grad_pen = QPen(active_color, side * 0.07, Qt.SolidLine, Qt.RoundCap)
+            grad_pen = QPen(active_color, side * 0.052, Qt.SolidLine, Qt.RoundCap)
             p.setPen(grad_pen)
             p.drawArc(arc_rect, int(band_start_ang * 16), band_span)
 
         inner = rect.adjusted(side * 0.29, side * 0.29, -side * 0.29, -side * 0.29)
-        g = QRadialGradient(inner.center(), inner.width() / 2)
+        g = QLinearGradient(inner.topLeft(), inner.bottomRight())
         if self.off_mode:
-            g.setColorAt(0, QColor(48, 58, 72))
-            g.setColorAt(0.58, QColor(30, 38, 50))
-            g.setColorAt(1, QColor(12, 16, 24))
+            g.setColorAt(0, QColor(83, 103, 110))
+            g.setColorAt(1, QColor(22, 34, 40))
         elif heat_active:
-            g.setColorAt(0, QColor(255, 95, 92))
-            g.setColorAt(0.58, QColor(232, 55, 70))
-            g.setColorAt(1, QColor(126, 26, 44))
+            g.setColorAt(0, QColor(153, 71, 66))
+            g.setColorAt(0.55, QColor(105, 38, 38))
+            g.setColorAt(1, QColor(52, 27, 35))
         else:
-            g.setColorAt(0, QColor(70, 225, 255))
-            g.setColorAt(1, QColor(58, 108, 255))
-        p.setPen(Qt.NoPen)
+            g.setColorAt(0, QColor(48, 113, 129))
+            g.setColorAt(0.55, QColor(31, 76, 95))
+            g.setColorAt(1, QColor(15, 41, 58))
+        p.setPen(QPen(QColor(active_color.red(), active_color.green(), active_color.blue(), 125), 1.7))
         p.setBrush(g)
         p.drawEllipse(inner)
+        p.setPen(QPen(QColor(255, 255, 255, 38), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(inner.adjusted(4, 4, -4, -4))
 
         p.setPen(T.TEXT)
         # The mode/equipment text is already shown above the dial, so keep the
@@ -969,9 +1185,12 @@ class RoomControlCard(HoldCard):
             glow = QRadialGradient(QPointF(r.width()*0.28, r.height()*0.28), r.width()*0.58)
             glow.setColorAt(0, QColor(84, 255, 197, 95))
             glow.setColorAt(1, QColor(0,0,0,0))
-            p.fillRect(self.rect(), glow)
-            p.setPen(QPen(QColor(86, 255, 206, 120), 2))
-            p.drawRoundedRect(r.adjusted(1.5,1.5,-1.5,-1.5), self.radius, self.radius)
+            surface = QPainterPath()
+            surface.addRoundedRect(r.adjusted(1.5, 1.5, -1.5, -1.5), self.radius, self.radius)
+            p.fillPath(surface, glow)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(139, 255, 220, 145), 1.7))
+            p.drawPath(surface)
 
         pad = max(10, min(18, int(r.width() * 0.10)))
         icon_size = max(42, min(62, int(r.height() * 0.38)))
@@ -1020,7 +1239,7 @@ class RoomControlCard(HoldCard):
         if protected:
             domain_text = f"{domain_text}  •  CODE"
         p.drawText(QRectF(pad, r.height()-24, r.width()-(pad*2), 14), Qt.AlignLeft, domain_text)
-        p.setPen(QPen(QColor(160, 180, 210, 42), 2))
+        p.setPen(QPen(QColor(188, 221, 219, 40), 1))
         p.drawLine(pad, int(r.height()-8), int(r.width()-pad), int(r.height()-8))
 
 
@@ -1178,7 +1397,12 @@ class LightCard(HoldCard):
             glow = QRadialGradient(QPointF(r.width()*0.50, r.height()*0.50), r.width()*0.70)
             glow.setColorAt(0, QColor(color.red(), color.green(), color.blue(), 94))
             glow.setColorAt(1, QColor(0,0,0,0))
-            p.fillRect(self.rect(), glow)
+            surface = QPainterPath()
+            surface.addRoundedRect(r.adjusted(1.5, 1.5, -1.5, -1.5), self.radius, self.radius)
+            p.fillPath(surface, glow)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 135), 1.5))
+            p.drawPath(surface)
 
         # Name area. Keep it compact so the power button and slider get the room.
         p.setFont(font(max(10, min(13, int(r.width() * 0.095))), QFont.Black))
@@ -1300,16 +1524,22 @@ class BlindPreview(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(self.rect()).adjusted(4, 4, -4, -4)
-        p.setBrush(QColor(5, 9, 15, 210))
+        p.setBrush(QColor(14, 31, 35, 218))
         p.setPen(QPen(QColor(255, 255, 255, 32), 1))
-        p.drawRoundedRect(r, 8, 8)
+        p.drawRoundedRect(r, 17, 17)
 
         bg = QLinearGradient(r.topLeft(), r.bottomRight())
-        bg.setColorAt(0, QColor(68, 92, 102, 180))
-        bg.setColorAt(0.52, QColor(245, 230, 160, 112))
-        bg.setColorAt(1, QColor(32, 50, 66, 190))
+        bg.setColorAt(0, QColor(103, 169, 173, 200))
+        bg.setColorAt(0.48, QColor(236, 206, 151, 170))
+        bg.setColorAt(1, QColor(45, 93, 100, 205))
         inner = r.adjusted(14, 18, -14, -14)
-        p.fillRect(inner, bg)
+        pane = QPainterPath()
+        pane.addRoundedRect(inner, 9, 9)
+        p.fillPath(pane, bg)
+        p.setPen(QPen(QColor(225, 246, 241, 90), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(pane)
+        p.drawLine(QPointF(inner.center().x(), inner.top()), QPointF(inner.center().x(), inner.bottom()))
 
         # Header cassette. Home Assistant cover position is 100=open and 0=closed.
         p.setBrush(QColor(238, 235, 220, 215))
@@ -1334,15 +1564,18 @@ class BlindPreview(QWidget):
         # The lowered section grows downward as the blind closes.
         for i in range(covered_count):
             y = inner.top() + 38 + i * gap
-            p.setPen(QPen(QColor(255, 255, 255, 186), 1.45))
-            p.drawLine(QPointF(inner.left() + 20, y), QPointF(inner.right() - 20, y))
-            p.setPen(QPen(QColor(0, 0, 0, 45), 1))
-            p.drawLine(QPointF(inner.left() + 22, y + 2), QPointF(inner.right() - 22, y + 2))
+            slat = QRectF(inner.left() + 10, y, inner.width() - 20, max(2, gap - 2))
+            sheen = QLinearGradient(slat.topLeft(), slat.bottomLeft())
+            sheen.setColorAt(0, QColor(232, 233, 211, 242))
+            sheen.setColorAt(1, QColor(143, 160, 155, 238))
+            p.setBrush(sheen)
+            p.setPen(QPen(QColor(245, 246, 226, 132), 0.8))
+            p.drawRoundedRect(slat, 3, 3)
 
         # Small thumb marker only; no text/guide line.
         thumb_y = inner.top() + (100 - pos) / 100.0 * inner.height()
         thumb = QRectF(inner.right() - 13, thumb_y - 10, 8, 20)
-        p.setBrush(QColor(73, 224, 255, 180))
+        p.setBrush(QColor(159, 249, 221, 220))
         p.setPen(QPen(QColor(210, 248, 255, 145), 1))
         p.drawRoundedRect(thumb, 4, 4)
 
@@ -1355,7 +1588,7 @@ class MiniTextKeyboardDialog(QDialog):
         self.setWindowTitle(title)
         self.setFixedSize(640, 390)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         root = QVBoxLayout(self)
@@ -1487,7 +1720,7 @@ class EntityPickerDialog(QDialog):
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
         self.setStyleSheet("""
-            QDialog { background: #0b1020; color: #f6f8ff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #29383d,stop:1 #101d24); color:#f6f8ff; }
             QLabel { color: #f6f8ff; font-family: Arial; font-weight: 900; }
             QLineEdit { background: rgba(55,66,86,0.85); color:#f6f8ff; border:1px solid rgba(150,170,205,0.25); border-radius:14px; padding:10px; font-weight:800; }
             QListWidget { background: rgba(28,36,54,0.92); color:#eef3ff; border:1px solid rgba(150,170,205,0.24); border-radius:18px; padding:6px; }

@@ -137,9 +137,10 @@ from PyQt5.QtWidgets import (
 )
 
 from api import ApiClient, ApiError
-from theme import T, SLIDER_H, button_style, font
+from theme import T, SLIDER_H, button_style, font, slider_style
 from widgets import (
     Background,
+    ambient_glass_background,
     BlindPreview,
     EntityPickerDialog,
     GlassPanel,
@@ -857,20 +858,22 @@ class ScheduleClockButton(QPushButton):
             icon = QColor(2, 18, 34, 236)
             accent = QColor(255, 255, 255, 242)
         else:
-            bg.setColorAt(0.0, QColor(74, 87, 109, 188))
-            bg.setColorAt(1.0, QColor(24, 33, 51, 224))
-            border = QColor(130, 229, 255, 120)
+            bg.setColorAt(0.0, QColor(130, 174, 174, 132))
+            bg.setColorAt(1.0, QColor(21, 42, 48, 225))
+            border = QColor(181, 235, 220, 138)
             icon = QColor(235, 246, 255, 232)
-            accent = QColor(71, 224, 255, 238)
+            accent = QColor(168, 246, 220, 238)
 
         p.setBrush(QBrush(bg))
         p.setPen(QPen(border, 1.5))
         p.drawRoundedRect(outer, 17, 17)
 
         halo = QRadialGradient(outer.center(), max(outer.width(), outer.height()) * 0.55)
-        halo.setColorAt(0.0, QColor(71, 224, 255, 34 if not pressed else 58))
+        halo.setColorAt(0.0, QColor(168, 246, 220, 34 if not pressed else 58))
         halo.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(outer, halo)
+        surface = QPainterPath()
+        surface.addRoundedRect(outer, 17, 17)
+        p.fillPath(surface, halo)
 
         center = QPointF(outer.center().x() - 2.0, outer.center().y() - 1.0)
         radius = min(outer.width(), outer.height()) * 0.27
@@ -1079,10 +1082,11 @@ class CoverArtLabel(QLabel):
         self.setStyleSheet(f"""
             QLabel {{
                 background:qlineargradient(x1:0,y1:0,x2:1,y2:1,
-                    stop:0 rgba(73,229,255,0.96),
-                    stop:1 rgba(109,77,208,0.96));
-                color:rgba(8,26,45,0.92);
-                border:1px solid rgba(255,255,255,0.24);
+                    stop:0 rgba(161,211,192,0.95),
+                    stop:0.46 rgba(69,117,117,0.95),
+                    stop:1 rgba(45,57,69,0.98));
+                color:#edf9f2;
+                border:2px solid rgba(224,248,237,0.42);
                 border-radius:{max(24, self._card_size // 8)}px;
             }}
         """)
@@ -1314,12 +1318,12 @@ class ModernAudioButton(QAbstractButton):
             border = QColor(255, 218, 86, 82)
         else:
             icon = QColor(80, 232, 255)
-            bg1 = QColor(67, 83, 101, 186)
-            bg2 = QColor(26, 34, 51, 220)
+            bg1 = QColor(122, 161, 164, 103)
+            bg2 = QColor(22, 42, 47, 222)
             border = QColor(80, 232, 255, 70)
         if self.active:
-            bg1 = QColor(42, 126, 151, 220)
-            bg2 = QColor(39, 48, 86, 230)
+            bg1 = QColor(67, 143, 135, 219)
+            bg2 = QColor(27, 53, 63, 230)
             border = QColor(icon.red(), icon.green(), icon.blue(), 160)
         text = QColor(245, 248, 255)
         return icon, bg1, bg2, border, text
@@ -1350,7 +1354,9 @@ class ModernAudioButton(QAbstractButton):
             glow = QRadialGradient(rect.center(), max(rect.width(), rect.height()) * 0.72)
             glow.setColorAt(0.0, QColor(icon_col.red(), icon_col.green(), icon_col.blue(), 44))
             glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-            p.fillRect(rect, glow)
+            surface = QPainterPath()
+            surface.addRoundedRect(rect, 20, 20)
+            p.fillPath(surface, glow)
 
         icon_size = min(36.0, max(24.0, rect.height() * 0.34))
         icon_rect = QRectF(rect.center().x() - icon_size / 2, rect.top() + 12, icon_size, icon_size)
@@ -1762,32 +1768,32 @@ class SleepButton(QAbstractButton):
         r = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
 
         g = QLinearGradient(r.topLeft(), r.bottomRight())
-        g.setColorAt(0.0, QColor(38, 58, 91, 235))
-        g.setColorAt(0.54, QColor(20, 31, 55, 230))
-        g.setColorAt(1.0, QColor(9, 14, 27, 238))
+        g.setColorAt(0.0, QColor(144, 182, 182, 143))
+        g.setColorAt(0.54, QColor(46, 72, 78, 220))
+        g.setColorAt(1.0, QColor(14, 29, 36, 238))
         p.setBrush(QBrush(g))
-        p.setPen(QPen(QColor(126, 171, 255, 118), 1.35))
+        p.setPen(QPen(QColor(186, 226, 220, 130), 1.35))
         p.drawRoundedRect(r, 20, 20)
 
         glow = QRadialGradient(r.center(), 34)
-        glow.setColorAt(0.0, QColor(120, 170, 255, 72))
-        glow.setColorAt(0.68, QColor(80, 140, 255, 18))
+        glow.setColorAt(0.0, QColor(164, 234, 222, 52))
+        glow.setColorAt(0.68, QColor(100, 175, 170, 18))
         glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(self.rect(), glow)
+        surface = QPainterPath()
+        surface.addRoundedRect(r, 20, 20)
+        p.fillPath(surface, glow)
 
         # Sleek crescent-moon icon. Draw a light circle, then cut it with the
         # button background so it reads as sleep without using a plain letter.
         cx = r.center().x() - 1
         cy = r.center().y() - 1
         moon_color = QColor(235, 244, 255, 232)
-        cut_color = QColor(18, 29, 52, 255)
         p.setPen(Qt.NoPen)
-        p.setBrush(moon_color)
-        p.drawEllipse(QRectF(cx - 12, cy - 14, 28, 28))
-        p.setBrush(cut_color)
-        p.drawEllipse(QRectF(cx - 3, cy - 17, 28, 31))
-
-        p.setBrush(QColor(114, 170, 255, 190))
+        moon, cutout = QPainterPath(), QPainterPath()
+        moon.addEllipse(QRectF(cx - 12, cy - 14, 28, 28))
+        cutout.addEllipse(QRectF(cx - 3, cy - 17, 28, 31))
+        p.fillPath(moon.subtracted(cutout), moon_color)
+        p.setBrush(QColor(158, 237, 219, 190))
         p.drawEllipse(QRectF(cx + 13, cy - 16, 3.6, 3.6))
         p.drawEllipse(QRectF(cx + 18, cy + 1, 2.8, 2.8))
 
@@ -2742,14 +2748,14 @@ class Header(QWidget):
         self.time_pill.setFont(font(10, QFont.Black))
         self.time_pill.setMinimumWidth(78)
         self.time_pill.setFixedHeight(34)
-        self.time_pill.setStyleSheet("background:rgba(65,73,92,0.52); color:#f6f8ff; border:1px solid rgba(155,174,208,0.22); border-radius:16px; padding:4px 10px;")
+        self.time_pill.setStyleSheet("background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(200,222,220,0.18),stop:1 rgba(34,53,58,0.67)); color:#f6f8ff; border:1px solid rgba(200,225,225,0.30); border-radius:16px; padding:4px 10px;")
         self.info = IconCircle("i", "info", 44, active=False)
         self.info.setFont(font(20, QFont.Black))
         self.gear = IconCircle("⚙", "settings", 44, active=False)
         self.gear.setFont(font(16, QFont.Black))
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(42, 24, 42, 20)
+        lay.setContentsMargins(42, 15, 42, 15)
         lay.setSpacing(14)
         lay.addWidget(self.lock_button)
         lay.addWidget(self.current_pill)
@@ -2779,6 +2785,7 @@ class Header(QWidget):
         # other header action is disabled while the panel is in guest-safe mode.
         for btn in self.nav.buttons.values():
             btn.setEnabled(not locked)
+        self.nav.update()
         self.info.setEnabled(not locked)
         self.gear.setEnabled(not locked)
 
@@ -3468,7 +3475,7 @@ class ThermostatNoticeActionDialog(QDialog):
         self.setWindowTitle("Notice")
         self.setFixedSize(760, 336)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
 
@@ -3610,7 +3617,7 @@ class TextKeyboardDialog(QDialog):
         self.setWindowTitle(title)
         self.setFixedSize(660, 430)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         root = QVBoxLayout(self)
@@ -3768,7 +3775,7 @@ class ScheduleEditDialog(QDialog):
         self.setMinimumSize(640, 420)
         self.resize(860, 560)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
             QScrollArea { background:transparent; border:0; }
             QScrollBar:vertical { background:rgba(255,255,255,0.06); width:9px; border-radius:4px; }
@@ -4263,7 +4270,7 @@ class ScheduleManagerDialog(QDialog):
         self.setMinimumSize(640, 420)
         self.resize(820, 560)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
             QScrollArea { background:transparent; border:0; }
             QScrollBar:vertical { background:rgba(255,255,255,0.06); width:9px; border-radius:4px; }
@@ -5464,8 +5471,8 @@ class ThermostatScreen(Page):
         self.outdoor.setFont(font(9, QFont.Black, 20))
         self.outdoor.setStyleSheet("""
             color:#dce7fb;
-            background:rgba(65,73,92,0.55);
-            border:1px solid rgba(155,174,208,0.24);
+            background:rgba(157,186,187,0.17);
+            border:1px solid rgba(203,229,226,0.30);
             border-radius:14px;
             padding:7px 14px;
         """)
@@ -5592,7 +5599,7 @@ class ThermostatScreen(Page):
         left_title.setSpacing(8)
         left_title.addWidget(self.outdoor, 0, Qt.AlignLeft)
         self.title_label = QLabel(self.thermostat_title_text())
-        self.title_label.setFont(font(49, QFont.Black))
+        self.title_label.setFont(font(40, QFont.DemiBold))
         self.title_label.setStyleSheet("color:#ffffff;")
         left_title.addWidget(self.title_label)
         title_row.addLayout(left_title)
@@ -6444,193 +6451,34 @@ class ThermostatScreen(Page):
         safety_alert: bool,
         phase: int,
     ) -> QPixmap:
-        """Draw the cached lightweight neo-futurist environment layer."""
-        pixmap = QPixmap(width, height)
-        pixmap.fill(Qt.transparent)
-        p = QPainter(pixmap)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
-        r = QRectF(0, 0, width, height)
-        w = float(width)
-        h = float(height)
-        palette = self._temperature_environment_palette(current, neutral_off)
-        base0 = palette["base0"]
-        base1 = palette["base1"]
-        base2 = palette["base2"]
-        primary = palette["primary"]
-        secondary = palette["secondary"]
-        highlight = palette["highlight"]
-        visual_scale = 0.58 if neutral_off else 1.0
+        """Adult glass backdrop: blue when cool, warm coral when hot."""
+        # Interpolate the visual temperature anchors only; no HVAC thresholds,
+        # limits, mode decisions or safety behavior depend on these colors.
+        anchors = (
+            (58.0, (40, 123, 204), (51, 98, 158)),
+            (66.0, (44, 130, 202), (67, 126, 171)),
+            (70.0, (69, 151, 151), (170, 124, 83)),
+            (72.0, (178, 89, 78), (197, 133, 81)),
+            (79.0, (207, 65, 74), (192, 94, 49)),
+            (85.0, (224, 49, 60), (208, 80, 47)),
+        )
+        primary, secondary = anchors[-1][1:]
+        if current <= anchors[0][0]:
+            primary, secondary = anchors[0][1:]
+        else:
+            for (lo, p0, s0), (hi, p1, s1) in zip(anchors, anchors[1:]):
+                if lo <= current <= hi:
+                    weight = (current - lo) / (hi - lo)
+                    primary = tuple(round(a + (b-a)*weight) for a,b in zip(p0,p1))
+                    secondary = tuple(round(a + (b-a)*weight) for a,b in zip(s0,s1))
+                    break
+        strength = 0.58 if neutral_off else 1.0
         if safety_alert:
-            visual_scale = min(1.15, visual_scale + 0.15)
-
-        # Deep graphite/navy base. The color stops themselves interpolate with
-        # room temperature, so every status refresh can move smoothly from an
-        # icy cyan/blue environment to magenta, orange, and red.
-        base = QLinearGradient(0, 0, w, h)
-        base.setColorAt(0.0, base0)
-        base.setColorAt(0.42, base1)
-        base.setColorAt(0.76, base2)
-        base.setColorAt(1.0, QColor(2, 4, 12))
-        p.fillRect(r, base)
-
-        # A very faint micro-grid gives the background depth without the busy
-        # circuit-board appearance. It is fewer than thirty static lines.
-        grid = self._alpha_color(highlight, int(12 * visual_scale))
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(grid, 1.0))
-        for index in range(1, 18):
-            x = w * index / 18.0
-            p.drawLine(QPointF(x, h * 0.10), QPointF(x, h * 0.94))
-        for index in range(2, 12):
-            y = h * index / 12.0
-            p.drawLine(QPointF(w * 0.02, y), QPointF(w * 0.98, y))
-
-        # Broad aurora fields. These are simple radial gradients—not blurred
-        # images or shaders—and are only redrawn when the cache key changes.
-        left_field = QRadialGradient(QPointF(w * 0.38, h * 0.48), w * 0.58)
-        left_field.setColorAt(0.0, self._alpha_color(primary, int(92 * visual_scale)))
-        left_field.setColorAt(0.36, self._alpha_color(primary, int(48 * visual_scale)))
-        left_field.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(r, left_field)
-
-        right_field = QRadialGradient(QPointF(w * 0.68, h * 0.46), w * 0.56)
-        right_field.setColorAt(0.0, self._alpha_color(secondary, int(86 * visual_scale)))
-        right_field.setColorAt(0.42, self._alpha_color(secondary, int(42 * visual_scale)))
-        right_field.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(r, right_field)
-
-        lower_field = QRadialGradient(QPointF(w * 0.54, h * 0.93), w * 0.56)
-        lower_field.setColorAt(0.0, self._alpha_color(highlight, int(34 * visual_scale)))
-        lower_field.setColorAt(0.48, self._alpha_color(secondary, int(18 * visual_scale)))
-        lower_field.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(r, lower_field)
-
-        # Temperature-reactive halo behind the main thermostat. This gives the
-        # dial the requested focal-point wow factor without changing its layout.
-        center = QPointF(w * 0.50, h * 0.515)
-        halo_radius = min(w, h) * 0.48
-        halo = QRadialGradient(center, halo_radius)
-        halo.setColorAt(0.0, QColor(0, 0, 0, 0))
-        halo.setColorAt(0.28, QColor(0, 0, 0, 0))
-        halo.setColorAt(0.43, self._alpha_color(primary, int(88 * visual_scale)))
-        halo.setColorAt(0.55, self._alpha_color(secondary, int(46 * visual_scale)))
-        halo.setColorAt(0.74, self._alpha_color(secondary, int(14 * visual_scale)))
-        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(r, halo)
-
-        # A few clean holographic arcs frame the dial. They are ordinary vector
-        # arcs and remain static unless the optional low-rate pulse is enabled.
-        pulse = 0.78 + 0.22 * math.sin(phase * 0.18) if phase else 0.88
-        ring_base = min(w, h) * 0.405
-        arc_specs = (
-            (ring_base, primary, 204, 152, 1.7, 78),
-            (ring_base + 18, secondary, 326, 154, 1.3, 58),
-            (ring_base + 34, highlight, 24, 122, 1.0, 38),
+            strength = min(1.35, strength + 0.22)
+        return ambient_glass_background(
+            width, height, QColor(*primary), QColor(*secondary),
+            strength=strength, phase=phase,
         )
-        p.setBrush(Qt.NoBrush)
-        for radius, color, start_deg, span_deg, pen_width, alpha in arc_specs:
-            arc_rect = QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2)
-            p.setPen(QPen(self._alpha_color(color, int(alpha * visual_scale * pulse)), pen_width, Qt.SolidLine, Qt.RoundCap))
-            p.drawArc(arc_rect, int(start_deg * 16), int(span_deg * 16))
-
-        def draw_light_path(path: QPainterPath, color: QColor, alpha: int = 58, width_px: float = 1.25):
-            outer_alpha = max(4, int(alpha * 0.18 * visual_scale))
-            p.setPen(QPen(self._alpha_color(color, outer_alpha), width_px * 6.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            p.drawPath(path)
-            p.setPen(QPen(self._alpha_color(color, int(alpha * visual_scale)), width_px, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            p.drawPath(path)
-
-        # Sparse, flowing contour routes replace the old dense PCB traces. The
-        # curves are deterministic and use only six QPainterPaths.
-        contours: list[tuple[QPainterPath, QColor, int, float]] = []
-
-        path = QPainterPath(QPointF(-w * 0.06, h * 0.43))
-        path.cubicTo(QPointF(w * 0.10, h * 0.22), QPointF(w * 0.20, h * 0.62), QPointF(w * 0.36, h * 0.39))
-        path.cubicTo(QPointF(w * 0.46, h * 0.23), QPointF(w * 0.55, h * 0.18), QPointF(w * 0.67, h * 0.31))
-        path.cubicTo(QPointF(w * 0.78, h * 0.44), QPointF(w * 0.86, h * 0.20), QPointF(w * 1.06, h * 0.34))
-        contours.append((path, primary, 66, 1.35))
-
-        path = QPainterPath(QPointF(-w * 0.05, h * 0.73))
-        path.cubicTo(QPointF(w * 0.14, h * 0.58), QPointF(w * 0.22, h * 0.91), QPointF(w * 0.40, h * 0.76))
-        path.cubicTo(QPointF(w * 0.52, h * 0.66), QPointF(w * 0.64, h * 0.61), QPointF(w * 0.74, h * 0.72))
-        path.cubicTo(QPointF(w * 0.84, h * 0.82), QPointF(w * 0.92, h * 0.58), QPointF(w * 1.05, h * 0.70))
-        contours.append((path, secondary, 62, 1.45))
-
-        path = QPainterPath(QPointF(w * 0.12, -h * 0.05))
-        path.cubicTo(QPointF(w * 0.22, h * 0.09), QPointF(w * 0.23, h * 0.35), QPointF(w * 0.31, h * 0.39))
-        path.cubicTo(QPointF(w * 0.38, h * 0.43), QPointF(w * 0.39, h * 0.18), QPointF(w * 0.48, h * 0.14))
-        path.cubicTo(QPointF(w * 0.58, h * 0.10), QPointF(w * 0.62, h * 0.29), QPointF(w * 0.72, h * 0.26))
-        contours.append((path, highlight, 42, 1.05))
-
-        path = QPainterPath(QPointF(w * 0.36, h * 1.06))
-        path.cubicTo(QPointF(w * 0.39, h * 0.86), QPointF(w * 0.49, h * 0.93), QPointF(w * 0.55, h * 0.82))
-        path.cubicTo(QPointF(w * 0.63, h * 0.69), QPointF(w * 0.69, h * 0.91), QPointF(w * 0.78, h * 0.81))
-        path.cubicTo(QPointF(w * 0.86, h * 0.72), QPointF(w * 0.89, h * 0.90), QPointF(w * 1.03, h * 0.84))
-        contours.append((path, primary, 48, 1.10))
-
-        path = QPainterPath(QPointF(w * 0.55, h * 0.08))
-        path.cubicTo(QPointF(w * 0.69, h * 0.02), QPointF(w * 0.68, h * 0.24), QPointF(w * 0.79, h * 0.28))
-        path.cubicTo(QPointF(w * 0.88, h * 0.31), QPointF(w * 0.88, h * 0.49), QPointF(w * 1.04, h * 0.45))
-        contours.append((path, secondary, 48, 1.15))
-
-        path = QPainterPath(QPointF(-w * 0.04, h * 0.89))
-        path.cubicTo(QPointF(w * 0.18, h * 0.83), QPointF(w * 0.24, h * 1.00), QPointF(w * 0.44, h * 0.93))
-        path.cubicTo(QPointF(w * 0.61, h * 0.87), QPointF(w * 0.78, h * 0.98), QPointF(w * 1.04, h * 0.91))
-        contours.append((path, highlight, 34, 0.95))
-
-        for contour, color, alpha, line_width in contours:
-            draw_light_path(contour, color, alpha, line_width)
-
-        # Restrained glow nodes and tiny particles provide depth. All positions
-        # are deterministic, so the static default never flickers or drifts.
-        node_specs = (
-            (0.115, 0.350, primary, True), (0.265, 0.675, secondary, False),
-            (0.355, 0.390, highlight, True), (0.585, 0.214, secondary, False),
-            (0.680, 0.312, primary, True), (0.792, 0.718, highlight, True),
-            (0.865, 0.286, secondary, False), (0.925, 0.835, primary, True),
-        )
-        p.setPen(Qt.NoPen)
-        for index, (x_ratio, y_ratio, color, strong) in enumerate(node_specs):
-            point = QPointF(w * x_ratio, h * y_ratio)
-            node_pulse = (0.80 + 0.20 * math.sin(phase * 0.21 + index)) if phase else 0.92
-            if strong:
-                radius = 18.0 + 4.0 * node_pulse
-                node_halo = QRadialGradient(point, radius)
-                node_halo.setColorAt(0.0, self._alpha_color(color, int(122 * visual_scale * node_pulse)))
-                node_halo.setColorAt(0.34, self._alpha_color(color, int(44 * visual_scale * node_pulse)))
-                node_halo.setColorAt(1.0, QColor(0, 0, 0, 0))
-                p.setBrush(QBrush(node_halo))
-                p.drawEllipse(point, radius, radius)
-            p.setBrush(self._alpha_color(color, int((170 if strong else 112) * visual_scale)))
-            dot_radius = 2.3 if strong else 1.6
-            p.drawEllipse(point, dot_radius, dot_radius)
-
-        for index in range(28):
-            x = w * (((index * 73 + 19) % 997) / 997.0)
-            y = h * (0.13 + 0.76 * (((index * 151 + 31) % 991) / 991.0))
-            color = primary if index % 3 else secondary
-            alpha = int((18 + (index % 4) * 5) * visual_scale)
-            p.setBrush(self._alpha_color(color, alpha))
-            radius = 0.7 + (index % 3) * 0.25
-            p.drawEllipse(QPointF(x, y), radius, radius)
-
-        # Glass sheen and vignette preserve contrast for the existing title,
-        # cards, buttons, and dial without changing their placement.
-        sheen = QLinearGradient(0, 0, 0, h)
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 13 if not neutral_off else 8))
-        sheen.setColorAt(0.20, QColor(255, 255, 255, 3))
-        sheen.setColorAt(0.56, QColor(255, 255, 255, 0))
-        sheen.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(r, sheen)
-
-        vignette = QRadialGradient(QPointF(w * 0.50, h * 0.49), max(w, h) * 0.82)
-        vignette.setColorAt(0.0, QColor(0, 0, 0, 0))
-        vignette.setColorAt(0.57, QColor(0, 0, 0, 0))
-        vignette.setColorAt(1.0, QColor(0, 0, 0, 92 if not neutral_off else 104))
-        p.fillRect(r, vignette)
-
-        p.end()
-        return pixmap
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -8347,27 +8195,9 @@ class ThermostatScreen(Page):
                 trace_runtime(f"visible alarm refresh skipped: {exc}")
 
     def _floating_button_style(self, active: bool = False) -> str:
-        if active:
-            bg = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #45e3ff, stop:1 #4ba7ff)"
-            color = "#031322"
-            border = "rgba(255,255,255,0.24)"
-        else:
-            bg = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 rgba(73,83,101,0.70), stop:1 rgba(29,36,52,0.72))"
-            color = "#dbe3f4"
-            border = "rgba(157,176,207,0.22)"
-        return f"""
-            QPushButton {{
-                background:{bg};
-                color:{color};
-                border:1px solid {border};
-                border-radius:19px;
-                padding:0;
-                font-family:Arial;
-                font-weight:900;
-            }}
-            QPushButton:pressed {{
-                background:rgba(72,214,255,0.48);
-            }}
+        return button_style(active) + """
+            QPushButton { border-radius:19px; padding:0; }
+            QPushButton:pressed { padding:0; }
         """
 
     def sync(self, config: dict, thermostat: dict):
@@ -8789,7 +8619,9 @@ class InfoTile(HoldCard):
             glow.setColorAt(0.0, QColor(42, 255, 187, 68 if self.good else 32))
             glow.setColorAt(0.62, QColor(27, 102, 86, 40))
         glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(r, glow)
+        surface = QPainterPath()
+        surface.addRoundedRect(r, 28, 28)
+        p.fillPath(surface, glow)
 
         g = QLinearGradient(r.topLeft(), r.bottomRight())
         if armed_alarm:
@@ -8798,14 +8630,14 @@ class InfoTile(HoldCard):
             g.setColorAt(1.0, QColor(23, 12, 29, 236))
             border_color = QColor(255, 67, 111, 178 + min(pulse, 40))
         elif open_door:
-            g.setColorAt(0.0, QColor(126, 73, 23, 222))
+            g.setColorAt(0.0, QColor(151, 106, 59, 208))
             g.setColorAt(0.48, QColor(58, 41, 27, 218))
             g.setColorAt(1.0, QColor(18, 22, 35, 232))
             border_color = QColor(255, 190, 91, 148)
         else:
-            g.setColorAt(0.0, QColor(24, 102, 89, 216 if self.good else 166))
+            g.setColorAt(0.0, QColor(54, 121, 110, 192 if self.good else 150))
             g.setColorAt(0.48, QColor(16, 53, 60, 214))
-            g.setColorAt(1.0, QColor(12, 23, 39, 232))
+            g.setColorAt(1.0, QColor(17, 34, 39, 225))
             border_color = QColor(80, 245, 202, 136 if self.good else 78)
         if pressed:
             # Darken the face and strengthen the border so the response remains
@@ -9091,7 +8923,7 @@ class RoomScreen(Page):
             if item.widget(): item.widget().deleteLater()
         active = nested_get(self.config, "roomControl", "room", default="living")
         room = nested_get(self.config, "roomControl", "rooms", active, default={}) or {}
-        self.title.setText(f"<span style='color:#46e8ff; letter-spacing:4px; font-size:11px; font-weight:900'>ROOM CONTROL</span><br><span style='font-size:38px; font-weight:1000; color:#ffffff'>{room.get('label') or active}</span>")
+        self.title.setText(f"<span style='color:#a9ebd9; letter-spacing:2px; font-size:11px; font-weight:700'>ROOM CONTROL</span><br><span style='font-size:34px; font-weight:700; color:#ffffff'>{room.get('label') or active}</span>")
         controls = room.get("controls") or []
         for idx, control in enumerate(controls):
             card = RoomControlCard(control)
@@ -9576,7 +9408,7 @@ class LightsScreen(Page):
             if item.widget(): item.widget().deleteLater()
         active = nested_get(self.config, "lights", "room", default="living")
         room = nested_get(self.config, "lights", "rooms", active, default={}) or {}
-        self.title.setText(f"<span style='color:#46e8ff; letter-spacing:4px; font-size:11px; font-weight:900'>LIGHT CONTROL</span><br><span style='font-size:38px; font-weight:1000; color:#ffffff'>{room.get('label') or active}</span>")
+        self.title.setText(f"<span style='color:#a9ebd9; letter-spacing:2px; font-size:11px; font-weight:700'>LIGHT CONTROL</span><br><span style='font-size:34px; font-weight:700; color:#ffffff'>{room.get('label') or active}</span>")
         for idx, light in enumerate(room.get("lights") or []):
             card = LightCard(light)
             card.powerClicked.connect(self.toggle_light)
@@ -10068,15 +9900,16 @@ class BlindCard(GlassPanel):
     def __init__(self, blind: dict, parent=None):
         super().__init__(parent, radius=24)
         self.blind = blind
-        self.setMinimumSize(244, 520)
+        self.setMinimumSize(244, 476)
+        self.setMaximumWidth(440)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.name = QLabel(self)
         self.pos = QLabel(self)
         self.open_btn = RoundButton("Open", active=False, min_h=38, parent=self)
         self.close_btn = RoundButton("Close", active=False, min_h=38, parent=self)
         self.preview = BlindPreview(parent=self)
-        self.open_btn.setStyleSheet(button_style(False) + "QPushButton{background:#ffe8a6;color:#2b2116;border-radius:18px;}" )
-        self.close_btn.setStyleSheet(button_style(False) + "QPushButton{background:#f2eee4;color:#2b2116;border-radius:18px;}" )
+        self.open_btn.setStyleSheet(button_style(True) + "QPushButton{border-radius:18px;padding:0;} QPushButton:pressed{padding:0;}" )
+        self.close_btn.setStyleSheet(button_style(False) + "QPushButton{border-radius:18px;padding:0;} QPushButton:pressed{padding:0;}" )
         self.open_btn.clicked.connect(lambda: self.openClicked.emit(self.blind))
         self.close_btn.clicked.connect(lambda: self.closeClicked.emit(self.blind))
         self.preview.positionPreviewed.connect(self.preview_position)
@@ -10145,7 +9978,7 @@ class BlindsScreen(Page):
         self.panel = GlassPanel(radius=30)
         root.addWidget(self.panel, 1)
         self.lay = QVBoxLayout(self.panel)
-        self.lay.setContentsMargins(24, 14, 24, 18)
+        self.lay.setContentsMargins(24, 14, 24, 60)
         self.lay.setSpacing(8)
 
         top = QHBoxLayout()
@@ -10212,7 +10045,7 @@ class BlindsScreen(Page):
             if item.widget(): item.widget().deleteLater()
         active = nested_get(self.config, "blinds", "room", default="living")
         room = nested_get(self.config, "blinds", "rooms", active, default={}) or {}
-        self.title.setText(f"<span style='color:#46e8ff; letter-spacing:3px; font-size:10px; font-weight:900'>SHADE CONTROL</span><br><span style='font-size:34px; font-weight:1000; color:#ffffff'>{room.get('label') or active}</span>")
+        self.title.setText(f"<span style='color:#a9ebd9; letter-spacing:2px; font-size:11px; font-weight:700'>SHADE CONTROL</span><br><span style='font-size:34px; font-weight:700; color:#ffffff'>{room.get('label') or active}</span>")
         for idx, blind in enumerate(room.get("blinds") or []):
             card = BlindCard(blind)
             card.openClicked.connect(lambda b: self.blind_action(b, "open"))
@@ -10221,7 +10054,8 @@ class BlindsScreen(Page):
             card.assignRequested.connect(lambda b: self.requestAssign.emit("cover", b, "blind"))
             self.cards.append(card)
             self.grid.addWidget(card, 0, idx)
-        self.grid.setColumnStretch(len(self.cards), 1)
+        for col in range(self.grid.columnCount()):
+            self.grid.setColumnStretch(col, 1 if col < len(self.cards) else 0)
 
     def sync(self, config, thermostat):
         first = self.config is not config
@@ -10379,7 +10213,7 @@ class AudioScreen(Page):
         now = QLabel("NOW PLAYING")
         now.setAlignment(Qt.AlignCenter)
         now.setFont(font(9, QFont.Black, 28))
-        now.setStyleSheet("color:#46e8ff; letter-spacing:5px;")
+        now.setStyleSheet("color:#a9ebd9; letter-spacing:3px;")
         lay.addWidget(now)
 
         self.now_card = GlassPanel(radius=30)
@@ -10409,7 +10243,7 @@ class AudioScreen(Page):
         text_col.setSpacing(8)
         self.track = QLabel("Nothing\nPlaying")
         self.track.setWordWrap(True)
-        self.track.setFont(font(38, QFont.Black))
+        self.track.setFont(font(34, QFont.DemiBold))
         self.track.setStyleSheet("color:#f6f8ff; line-height:0.96;")
         self.artist_label = QLabel("Livingroom Sonos")
         self.artist_label.setWordWrap(True)
@@ -10498,7 +10332,7 @@ class AudioScreen(Page):
         self.source = QComboBox()
         self.source.setMinimumWidth(145)
         self.source.setMinimumHeight(48)
-        self.source.setStyleSheet("QComboBox{background:rgba(22,36,52,0.88); color:#f6f8ff; border:1px solid rgba(71,224,255,0.20); border-radius:16px; padding:8px 10px; font-weight:900;} QAbstractItemView{background:#182235;color:#fff; selection-background-color:#45e5ff; selection-color:#071420;}")
+        self.source.setStyleSheet("QComboBox{background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(123,163,166,0.26),stop:1 rgba(17,34,40,0.93)); color:#f6f8ff; border:1px solid rgba(194,230,224,0.32); border-radius:16px; padding:8px 10px; font-weight:900;} QAbstractItemView{background:#1b3035;color:#fff; selection-background-color:#a9ebd9; selection-color:#102a2d;}")
         self.source.activated[str].connect(lambda text: self.media_action("source", text))
         source_col.addWidget(source_text)
         source_col.addWidget(self.source)
@@ -10545,12 +10379,7 @@ class AudioScreen(Page):
         self.volume = TouchFriendlySlider(Qt.Horizontal)
         self.volume.setRange(0, 100)
         self.volume.setMinimumHeight(58)
-        self.volume.setStyleSheet("""
-            QSlider::groove:horizontal { height:18px; border-radius:9px; background:rgba(160,170,190,0.23); }
-            QSlider::sub-page:horizontal { height:18px; border-radius:9px; background:#49e6ff; }
-            QSlider::add-page:horizontal { height:18px; border-radius:9px; background:rgba(110,92,180,0.42); }
-            QSlider::handle:horizontal { width:46px; height:46px; margin:-14px 0; border-radius:23px; background:#f8f5ff; border:1px solid rgba(255,255,255,0.42); }
-        """)
+        self.volume.setStyleSheet(slider_style("horizontal", 18, 46, 14))
         self.tv_power = ModernAudioButton("tv", "TV Power", min_h=64, holdable=True)
         self.tv_power.setMinimumWidth(126)
         self.projector = ModernAudioButton("projector", "Projector", min_h=64, holdable=True)
@@ -10598,12 +10427,7 @@ class AudioScreen(Page):
             sl.setValue(50)
             sl.setMinimumWidth(68)
             sl.setMinimumHeight(168)
-            sl.setStyleSheet("""
-                QSlider::groove:vertical { width:18px; border-radius:9px; background:rgba(160,170,190,0.23); }
-                QSlider::add-page:vertical { width:18px; border-radius:9px; background:#49e6ff; }
-                QSlider::sub-page:vertical { width:18px; border-radius:9px; background:rgba(110,92,180,0.42); }
-                QSlider::handle:vertical { height:46px; width:46px; margin:0 -14px; border-radius:23px; background:#f8f5ff; border:1px solid rgba(255,255,255,0.42); }
-            """)
+            sl.setStyleSheet(slider_style("vertical", 18, 46, 14))
             v.addWidget(label)
             v.addWidget(sl, 1, Qt.AlignHCenter)
             self.eq_sliders[key] = (sl, label)
@@ -12176,7 +12000,7 @@ class PeopleSelectionDialog(QDialog):
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         self.loadCompleted.connect(self._handle_people_loaded)
@@ -12376,7 +12200,7 @@ class AlexaLockoutSelectionDialog(QDialog):
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         self.loadCompleted.connect(self._handle_loaded)
@@ -12937,7 +12761,7 @@ class DeviceInternetSelectionDialog(QDialog):
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
             QLineEdit {
                 background:rgba(7,13,25,0.96);
@@ -13242,7 +13066,7 @@ class DeviceInternetScheduleEditDialog(QDialog):
         self.setMinimumSize(700, 500)
         self.resize(980, 650)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
             QScrollArea { background:transparent; border:0; }
             QScrollBar:vertical { background:rgba(255,255,255,0.06); width:10px; border-radius:5px; }
@@ -13540,7 +13364,7 @@ class ThermostatSyncSelectionDialog(QDialog):
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         self.loadCompleted.connect(self._handle_peers_loaded)
@@ -13795,7 +13619,7 @@ class HouseSyncSelectionDialog(QDialog):
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         self.loadCompleted.connect(self._handle_peers_loaded)
@@ -14131,7 +13955,7 @@ class LightColorDialog(QDialog):
         self.setModal(True)
         self.resize(900, 520)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         root = QVBoxLayout(self)
@@ -14264,7 +14088,7 @@ class RoomManagerSettingsDialog(QDialog):
         self.setMinimumSize(760, 500)
         self.resize(1280, 800)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
 
@@ -14870,7 +14694,7 @@ class SimplePageSettingsDialog(QDialog):
         self.setMinimumSize(640, 420)
         self.resize(1280, 800)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
         """)
         root = QVBoxLayout(self)
@@ -15194,7 +15018,7 @@ class AudioVolumeLockDialog(QDialog):
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.resize(1040, 650)
         self.setStyleSheet("""
-            QDialog { background:#09111f; color:#f7fbff; }
+            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
             QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
             QCheckBox { color:#eef5ff; font-size:14px; font-weight:900; spacing:8px; min-height:30px; }
             QCheckBox::indicator { width:24px; height:24px; }
@@ -16184,7 +16008,7 @@ class SettingsDialog(QDialog):
         self.resize(1280, 800)
         self.setStyleSheet("""
             QDialog {
-                background:#07101f;
+                background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #293d40,stop:0.48 #172c32,stop:1 #101a22);
                 color:#f7fbff;
             }
             QLabel {

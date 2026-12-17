@@ -4094,6 +4094,10 @@ def _config_transfer_closed_html() -> str:
     .eyebrow { color:#46e8ff; font-size:12px; font-weight:900; letter-spacing:4px; text-transform:uppercase; }
     h1 { margin:8px 0 10px; font-size:clamp(32px,5vw,54px); line-height:.95; }
     p { color:#a8b6cf; line-height:1.5; font-size:17px; }
+    body { background:radial-gradient(ellipse at 22% 0%,#4c5045,transparent 55%),radial-gradient(ellipse at 70% 55%,#365d5d,transparent 65%),#101b20; }
+    .card { background:linear-gradient(145deg,rgba(192,221,215,.15),rgba(21,38,43,.75)); border-color:rgba(211,239,234,.25); box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 16px 36px rgba(4,15,18,.24); }
+    .eyebrow { color:#a9ebd9; letter-spacing:2px; }
+    p { color:#c5d4d6; }
   </style>
 </head>
 <body>
@@ -5427,6 +5431,32 @@ def _config_transfer_html(server_port: int | str | None = None) -> str:
     @media(max-width:900px) {{ .summary-grid {{ grid-template-columns:repeat(3,1fr); }} .section-grid {{ grid-template-columns:1fr; }} .full {{ grid-column:auto; }} #tab-thermostat .settings-section.full {{ grid-column:1/-1; }} }}
     @media(max-width:720px) {{ .hero,.actions {{ display:grid; grid-template-columns:1fr; }} .form-grid {{ grid-template-columns:1fr; }} .checks {{ grid-template-columns:1fr 1fr; }} .pill {{ white-space:normal; }} #tab-thermostat .section-grid {{ grid-template-columns:1fr; }} #tab-thermostat .settings-section.full {{ grid-column:auto; }} #tab-thermostat .form-grid {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} .audio-grid,.scene-grid {{ grid-template-columns:1fr; }} .audio-wide {{ grid-column:auto; }} .rule-row {{ grid-template-columns:1fr 1fr; }} }}
     @media(max-width:480px) {{ .summary-grid {{ grid-template-columns:1fr 1fr; }} .checks {{ grid-template-columns:1fr; }} .test-row {{ grid-template-columns:1fr; }} #tab-thermostat .form-grid {{ grid-template-columns:1fr; }} }}
+
+    /* 17.15: coordinated glass appearance, with the existing responsive layout
+       and all control/safety selectors left intact. No external assets. */
+    :root {{ --glass-accent:#a9ebd9; --glass-rim:rgba(211,239,234,.25); }}
+    body {{ background:radial-gradient(ellipse at 7% 0%,#4c5045 0%,transparent 52%),radial-gradient(ellipse at 58% 22%,#365d5d 0%,transparent 61%),#101b20; background-attachment:fixed; }}
+    .eyebrow,.subsection-title {{ color:var(--glass-accent); letter-spacing:2px; }}
+    h1,h2,h3 {{ letter-spacing:-.025em; }}
+    .card {{ background:linear-gradient(145deg,rgba(192,221,215,.15),rgba(21,38,43,.75)); border-color:var(--glass-rim); box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 16px 36px rgba(4,15,18,.24); backdrop-filter:none; }}
+    .label,.hint,.muted {{ color:#c5d4d6; }}
+    .pill {{ background:linear-gradient(145deg,rgba(188,225,217,.14),rgba(23,45,50,.55)); border-color:var(--glass-rim); }}
+    .tabs {{ gap:6px; padding:6px; border-radius:27px; background:linear-gradient(145deg,rgba(176,210,206,.17),rgba(12,28,33,.86)); border-color:var(--glass-rim); box-shadow:inset 0 1px 1px rgba(255,255,255,.14); }}
+    .tab-button {{ border-radius:21px; color:#e1eeed; }}
+    .tab-button.active {{ color:#132e2d; border-color:#c3f8e6; background:linear-gradient(180deg,#b4f4e1,#78bdb0); box-shadow:0 3px 15px rgba(144,240,214,.3); }}
+    button,.button {{ background:linear-gradient(180deg,#b5f4e1,#75bcae); color:#102e2e; border:1px solid rgba(229,255,246,.75); box-shadow:0 7px 18px rgba(11,29,32,.25),inset 0 1px 0 rgba(255,255,255,.26); }}
+    button.secondary {{ color:#e7f1ef; background:linear-gradient(145deg,rgba(183,215,212,.18),rgba(25,44,49,.72)); border-color:var(--glass-rim); }}
+    .settings-menu button {{ color:#e8f3f1; background:linear-gradient(145deg,rgba(132,177,174,.20),rgba(24,46,51,.85)); border-color:var(--glass-rim); }}
+    .settings-menu button:hover,.settings-menu button:focus-visible {{ border-color:var(--glass-accent); background:rgba(169,235,217,.16); }}
+    .portal-close {{ background:rgba(239,68,68,.12); color:#ffe2e4; border-color:rgba(251,113,133,.48); }}
+    .settings-section,.check,.status,.scene-card,.group-row,.knowledge-item,.multi-checklist,.entity-choice-list {{ background:rgba(10,24,29,.43); border-color:rgba(211,239,234,.18); }}
+    input[type=text],input[type=number],input[type=password],select,textarea {{ background:#182e33; border-color:rgba(211,239,234,.29); color:#f5ffff; }}
+    select option {{ background:#182e33; color:#f5ffff; }}
+    input:focus,select:focus,textarea:focus {{ outline-color:rgba(169,235,217,.62); border-color:var(--glass-accent); }}
+    button:focus-visible,.button:focus-visible {{ outline:2px solid #a9ebd9; outline-offset:3px; }}
+    input[type=range],.check input,.multi-choice input,.entity-choice input {{ accent-color:var(--glass-accent); }}
+    .knowledge-item button,.rule-row button,.group-actions button {{ color:#ffe2e4; }}
+    .tab-button:not(.active) {{ background:transparent; border-color:transparent; box-shadow:none; }}
   </style>
 </head>
 <body>

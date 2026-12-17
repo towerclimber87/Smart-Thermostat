@@ -1,0 +1,47 @@
+IHA Smart Thermostat 17.15 — Glass interface refresh
+December 17, 2026
+Base revision: supplied Smart-Thermostat-Development 17.14
+
+Visual changes
+- All five native pages share a frosted-glass style navigation rail with drawn
+  icons, a mint-lit active contour, and the original page names and touch buttons.
+- Shared panels, temperature pills, buttons, sliders, neutral modal backgrounds,
+  and the sleep/schedule controls adopt the glass color palette.
+- The climate dial has a layered glass rim with the existing setpoint markers,
+  cool/heat colors, touch zone, and limits. The adult background is now smooth,
+  temperature-reactive ambient lighting (blue at 66°F and below, warm/red at
+  72°F and above); the separate Kid Mode background remains in place.
+- Blinds have more dimensional slats, use the available width, and reserve
+  space below the cards so the sleep button does not cover Close.
+- Audio transport symbols are drawn instead of relying on emoji fonts, while
+  the existing audio player, source, volume, EQ and assignment paths remain.
+- Lights and Room cards use rounded state-tinted glows and updated control
+  surfaces. Existing state badges and color/brightness/assignment behavior remain.
+- Configuration Web UI: coordinated CSS colors and surfaces; existing HTML,
+  generated data, tab logic, JavaScript and server endpoints are unchanged.
+
+Performance
+- No external fonts/images, dependencies, new polling, persistent UI caches,
+  or additional animations. The glass appearance uses Qt gradient painting,
+  and the static background raster is cached in memory and reused.
+- Existing optional ambient pulse setting remains supported.
+
+Verification
+- Python compilation, existing 38 regression tests, and 7 new hardware-free
+  Qt smoke tests passed (45 total). All five pages were rendered and visually
+  reviewed at 1280x800 with sample entities.
+- Tested native navigation/lock, dial dead zone/off mode, blind commands/endpoints,
+  light tap/hold/slider and power-only behavior, room tap/assignment, audio
+  transport/slider, and full-window page rendering.
+- Rendered the web template with fixture data, verified all six tab/panel IDs,
+  checked JS syntax, and compared output against 17.14: only CSS changed.
+  A full browser rendering was not available in this environment.
+- A real Raspberry Pi or live Home Assistant device was not connected for
+  hardware validation. Verify the display and normal controls on one panel
+  before deploying to additional panels.
+
+Installation
+Extract this changed-files ZIP into the existing Smart-Thermostat-Development
+project root, keeping native_app/, tests/, Patch Notes/, VERSION and server.py
+in their original relative paths. No configuration or runtime data should be
+replaced. Use your normal Development branch update/restart procedure.
