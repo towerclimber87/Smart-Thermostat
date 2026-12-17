@@ -144,6 +144,7 @@ from widgets import (
     BlindPreview,
     EntityPickerDialog,
     GlassPanel,
+    GlassModeRail,
     HoldCard,
     IconCircle,
     LightCard,
@@ -5744,13 +5745,10 @@ class ThermostatScreen(Page):
         optional_status_lay.addWidget(self.schedule_shortcuts, 0)
         mid.addWidget(self.optional_status_row, 2, 0, 1, 5, Qt.AlignTop)
 
-        mode_wrap = QWidget()
-        mode_lay = QHBoxLayout(mode_wrap)
-        mode_lay.setContentsMargins(0, 0, 0, 0)
-        mode_lay.addStretch(1)
-        mode_lay.addWidget(self._mode_bar())
-        mode_lay.addStretch(1)
-        mid.addWidget(mode_wrap, 3, 2, 1, 1, Qt.AlignCenter)
+        # Modes may include a sixth Babysitter segment. Span the symmetric
+        # minus/dial/plus columns so the whole rail fits without narrowing the
+        # dial or clipping the ends of the active contour.
+        mid.addWidget(self._mode_bar(), 3, 1, 1, 3, Qt.AlignCenter)
 
         fan_wrap = QWidget()
         fan_lay = QHBoxLayout(fan_wrap)
@@ -7514,16 +7512,13 @@ class ThermostatScreen(Page):
         """
 
     def _mode_bar(self):
-        rail, lay = self._quiet_glass_rail("modeRail")
+        self.mode_rail = GlassModeRail()
         for mode in ["off", "cool", "heat", "away", "arriving", "babysitter"]:
             label = "Arriving" if mode == "arriving" else mode.capitalize()
-            b = RoundButton(label, active=False, min_h=38)
-            b.setFixedSize(100 if mode == "babysitter" else 94 if mode == "arriving" else 76, 38)
-            b.setStyleSheet(self._quiet_segment_style(False))
+            b = self.mode_rail.add_mode(mode, label, 100 if mode == "babysitter" else 94 if mode == "arriving" else 76)
             b.clicked.connect(lambda checked=False, m=mode: self.set_mode(m))
             self.mode_buttons[mode] = b
-            lay.addWidget(b)
-        return rail
+        return self.mode_rail
 
     def attach_quick_controls(self, sync_button, intimacy_button):
         """Move the original connected controls into the thermostat layout."""
@@ -8289,15 +8284,28 @@ class ThermostatScreen(Page):
         kid_mode = self.kid_mode_active()
         arriving = self.arriving_override_active(t) and not away
         babysitter = self.babysitter_override_active(t) and not away
+        mode_visibility_changed = False
         for m, b in self.mode_buttons.items():
             selected = (m == mode and not away and not arriving and not babysitter) or (m == "away" and away) or (m == "arriving" and arriving) or (m == "babysitter" and babysitter)
             if b.property("quietSelected") != selected:
-                b.setProperty("quietSelected", selected)
-                b.setStyleSheet(self._quiet_segment_style(selected))
+                b.setActive(selected)
             if m == "arriving":
-                b.setVisible(not kid_mode)
+                show_button = not kid_mode
             elif m == "babysitter":
-                b.setVisible(not kid_mode and (babysitter or (away and str(t.get("awaySource") or "").lower() in {"presence", "auto"} and bool(self.auto_away_entity_ids(t)))))
+                show_button = not kid_mode and (babysitter or (away and str(t.get("awaySource") or "").lower() in {"presence", "auto"} and bool(self.auto_away_entity_ids(t))))
+            else:
+                show_button = True
+            if b.isHidden() == show_button:
+                b.setVisible(show_button)
+                mode_visibility_changed = True
+        if mode_visibility_changed:
+            # Finish both layouts in this update. A hidden/visible segment
+            # changes the fixed rail width, and its center must not jump on
+            # the next status refresh while Qt processes the deferred resize.
+            self.mode_rail.layout_bar.activate()
+            self.controls_grid.invalidate()
+            self.controls_grid.activate()
+        self.mode_rail.update()
         fan = str(t.get("fan") or "auto").lower()
         if self.cooling_is_active(t) and fan == "off":
             fan = "auto"

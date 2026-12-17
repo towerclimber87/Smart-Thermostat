@@ -1,0 +1,33 @@
+IHA Smart Thermostat 17.17 — Mode arches and glossy thermostat dial
+2026-12-17
+
+- The main thermostat's Off/Cool/Heat/Away/Arriving mode rail now follows
+  the main navigation's raised, mint-lit arch, at a more restrained scale.
+  The active state follows the original thermostat state logic rather than
+  the decorative component selecting modes itself.
+- The optional Babysitter segment shares the contour. The rail automatically
+  remains centered beneath the dial when optional segments appear/disappear,
+  including Kid Mode.
+- The central dial uses darker polished glass, a directional specular bezel,
+  restrained curved reflections, brighter scale ticks, a glossy target knob,
+  and mode-appropriate cooling, heating, and neutral Off lens colors.
+- All existing touch/drag geometry, mode commands, safety and lock behavior
+  remain in the existing code paths.
+- The 17.16 routine bar, Sync placement, Fan/Intimacy Hold/Sleep ordering,
+  Intimacy Hold feature settings and other pages are left intact.
+- No backend, integration or data/configuration changes and no added periodic
+  storage writes, timers, or graphical effects requiring GPU blur.
+
+Validation:
+- Python compilation passed.
+- All 53 automated tests passed, including native Qt render/interaction smoke
+  tests, dial drag and lower dead zone, confirmed mode/preset selection, all
+  visible mode arch positions, touch-release tolerance, Kid Mode/lock behavior,
+  and the 17.16 Intimacy Hold/settings regression suite.
+- Inspected actual demo renders at 1280x800 for Cool, Heat, Off, Arriving,
+  Babysitter and Kid Mode. The live Raspberry Pi/HA setup was not available.
+
+Deployment: overlay the changed files on the existing 17.16 project root.
+Deploy using the normal update workflow or restart the native UI after
+copying, with the usual version-aware service restart. No configuration or
+state files are included.

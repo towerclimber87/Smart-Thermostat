@@ -60,6 +60,61 @@ class GlassUiTests(unittest.TestCase):
         QTest.mouseClick(header.nav.buttons["Audio"], Qt.LeftButton)
         self.assertEqual(len(spy), 6)
 
+    def test_mode_arch_tracks_confirmed_state_and_preserves_touch(self):
+        rail = self.widgets.GlassModeRail()
+        buttons = [rail.add_mode(name.lower(), name, 94 if name == "Arriving" else 76)
+                   for name in ("Off", "Cool", "Heat", "Away", "Arriving")]
+        self.show(rail, 436, 44)
+        # Active contour is drawn behind the real touch buttons, including the
+        # first and last segments. The rail does not select a mode on its own.
+        for button in buttons:
+            before = rail.grab().toImage()
+            button.setActive(True)
+            self.app.processEvents()
+            self.assertIs(rail.active_button(), button)
+            self.assertNotEqual(rail.grab().toImage(), before)
+            self.assertTrue(button.property("quietSelected"))
+            button.setActive(False)
+            self.app.processEvents()
+        self.assertIsNone(rail.active_button())
+        buttons[1].setActive(True)
+        click = QSignalSpy(buttons[-1].clicked)
+        QTest.mouseClick(buttons[-1], Qt.LeftButton)
+        self.assertEqual(len(click), 1)
+        self.assertIs(rail.active_button(), buttons[1])
+        QTest.mousePress(buttons[-1], Qt.LeftButton, pos=QPoint(91, 18))
+        QTest.mouseRelease(buttons[-1], Qt.LeftButton, pos=QPoint(97, 18))
+        self.assertEqual(len(click), 2)
+        buttons[-1].setEnabled(False)
+        QTest.mouseClick(buttons[-1], Qt.LeftButton)
+        self.assertEqual(len(click), 2)
+        enabled_render = rail.grab().toImage()
+        buttons[1].setEnabled(False)
+        self.app.processEvents()
+        self.assertNotEqual(rail.grab().toImage(), enabled_render)
+        buttons[1].hide()
+        self.app.processEvents()
+        self.assertIsNone(rail.active_button())
+
+    def test_glossy_dial_mode_colors_and_drag(self):
+        dial = self.show(self.widgets.ThermostatDial(), 420, 420)
+        limits = {"cool": {"min": 60, "max": 80}, "heat": {"min": 55, "max": 75}}
+        dial.setData(68, 72, "cool", "cool", limits)
+        cool = dial.grab().toImage().pixelColor(211, 142)
+        dial.setData(68, 72, "heat", "heat", limits)
+        heat = dial.grab().toImage().pixelColor(211, 142)
+        self.assertGreater(cool.blue(), cool.red())
+        self.assertGreater(heat.red(), heat.blue())
+        self.assertEqual((dial.min_temp, dial.max_temp), (55, 75))
+        spy = QSignalSpy(dial.targetChanged)
+        QTest.mousePress(dial, Qt.LeftButton, pos=QPoint(210, 30))
+        self.assertTrue(dial.dragging)
+        QTest.mouseMove(dial, QPoint(390, 210))
+        QTest.mouseRelease(dial, Qt.LeftButton, pos=QPoint(390, 210))
+        self.assertFalse(dial.dragging)
+        self.assertEqual(len(spy), 1)
+        self.assertEqual(spy[0][0], dial._temp_for_pos(QPoint(390, 210)))
+
     def test_dial_keeps_dead_zone_and_off_mode(self):
         dial = self.show(self.widgets.ThermostatDial(), 420, 420)
         dial.setData(70, 72, "cool", "cool", {"cool": {"min": 60, "max": 80}})
@@ -216,6 +271,30 @@ class GlassUiTests(unittest.TestCase):
                 self.assertLess(right(window.intimacy_button), left(window.sleep_button))
                 self.assertLessEqual(abs(center_y(window.intimacy_button) - center_y(window.sleep_button)), 5)
                 self.assertTrue(page.mode_buttons["cool"].property("quietSelected"))
+                self.assertIs(page.mode_rail.active_button(), page.mode_buttons["cool"])
+                # Confirm that real backend snapshots drive the arch, including
+                # timed presets and the normally-hidden Babysitter segment.
+                import time
+                base_thermostat = dict(window.s.thermostat)
+                for selected, patch_state in (
+                    ("off", {"mode": "off"}),
+                    ("heat", {"mode": "heat"}),
+                    ("away", {"away": True, "awaySource": "manual"}),
+                    ("arriving", {"presenceHomeOverride": {"active": True, "reason": "arriving", "expiresAt": int(time.time()*1000)+60000}}),
+                    ("babysitter", {"presenceHomeOverride": {"active": True, "reason": "babysitter", "expiresAt": int(time.time()*1000)+60000}}),
+                    ("cool", {}),
+                ):
+                    window.s.thermostat = dict(base_thermostat, **patch_state)
+                    window.sync_visible_page("Thermostat")
+                    self.app.processEvents()
+                    self.assertIs(page.mode_rail.active_button(), page.mode_buttons[selected])
+                    self.assertTrue(page.mode_buttons[selected].isVisible())
+                    self.assertTrue(page.mode_rail.rect().contains(page.mode_buttons[selected].geometry()))
+                    self.assertLessEqual(abs(page.mode_rail.geometry().center().x() - page.dial.geometry().center().x()), 2)
+                    self.assertFalse(page.mode_rail.grab().isNull())
+                window.s.thermostat = base_thermostat
+                window.sync_visible_page("Thermostat")
+                self.app.processEvents()
                 with patch.object(page, "set_mode") as set_mode:
                     QTest.mouseClick(page.mode_buttons["heat"], Qt.LeftButton)
                     set_mode.assert_called_once_with("heat")
@@ -256,6 +335,10 @@ class GlassUiTests(unittest.TestCase):
                 self.app.processEvents()
                 self.assertFalse(window.intimacy_button.isVisible())
                 self.assertFalse(window.sync_button.isVisible())
+                self.assertFalse(page.mode_buttons["arriving"].isVisible())
+                self.assertFalse(page.mode_buttons["babysitter"].isVisible())
+                self.assertIs(page.mode_rail.active_button(), page.mode_buttons["cool"])
+                self.assertLessEqual(abs(page.mode_rail.geometry().center().x() - page.dial.geometry().center().x()), 2)
                 window.s.thermostat["kidMode"] = False
                 window.sync_runtime_only()
                 window.position_sleep_controls()
@@ -271,6 +354,8 @@ class GlassUiTests(unittest.TestCase):
                 QTest.mouseClick(window.header.nav.buttons["Room"], Qt.LeftButton)
                 self.assertEqual(window.current_name, "Thermostat")
                 self.assertTrue(window.security_lock_active)
+                self.assertFalse(page.mode_buttons["cool"].isEnabled())
+                self.assertIs(page.mode_rail.active_button(), page.mode_buttons["cool"])
                 window.set_navigation_locked(False)
                 QTest.mouseClick(window.header.nav.buttons["Room"], Qt.LeftButton)
                 self.assertEqual(window.current_name, "Room")

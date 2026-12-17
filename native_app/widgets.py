@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QLayout,
     QListWidget,
     QListWidgetItem,
     QPushButton,
@@ -622,6 +623,135 @@ class NavBar(QWidget):
         p.drawLine(QPointF(right, bottom), QPointF(shell.right()-25, bottom))
 
 
+class GlassModeButton(RoundButton):
+    """Text-only thermostat segment; the rail paints the shared active arch."""
+
+    def refresh(self):
+        # Retain the original QPushButton mechanics (including touch slop).
+        # The transparent button is only responsible for its label and feedback.
+        self.setProperty("quietSelected", self._active)
+        self.update()
+        if self.parentWidget() is not None:
+            self.parentWidget().update()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.EnabledChange and self.parentWidget() is not None:
+            self.parentWidget().update()
+
+    def focusInEvent(self, event):
+        self._keyboard_focus = event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason, Qt.ShortcutFocusReason)
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        self._keyboard_focus = False
+        super().focusOutEvent(event)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        rect = QRectF(self.rect())
+        enabled = self.isEnabled()
+        color = T.GLASS_ACCENT if self._active else T.TEXT_DIM
+        if not enabled:
+            color = QColor(161, 183, 184, 123)
+        if enabled and self.isDown():
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(190, 255, 237, 28))
+            p.drawRoundedRect(rect.adjusted(5, 4, -5, -4), 15, 15)
+        p.setFont(font(11, QFont.Bold if self._active else QFont.DemiBold))
+        p.setPen(color)
+        dy = (-3 if self._active else 2) + (1 if self.isDown() else 0)
+        p.drawText(rect.translated(0, dy), Qt.AlignCenter, self.text())
+        if enabled and self.hasFocus() and getattr(self, "_keyboard_focus", False):
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(T.TEXT, 1.1, Qt.DashLine))
+            p.drawRoundedRect(rect.adjusted(4, 4, -4, -4), 13, 13)
+
+
+class GlassModeRail(QWidget):
+    """Quiet, compact version of the header's luminous selected-tab arch.
+
+    The actual selected state is supplied by the thermostat screen, never by
+    this decorative rail. No clicks, HVAC commands or timers live here.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.buttons = {}
+        self.layout_bar = QHBoxLayout(self)
+        self.layout_bar.setContentsMargins(13, 3, 13, 3)
+        self.layout_bar.setSpacing(3)
+        self.layout_bar.setSizeConstraint(QLayout.SetFixedSize)
+
+    def add_mode(self, name: str, label: str, width: int):
+        button = GlassModeButton(label, min_h=38, parent=self)
+        button.setFixedSize(width, 38)
+        button.setAccessibleName(label)
+        self.buttons[name] = button
+        self.layout_bar.addWidget(button)
+        return button
+
+    def active_button(self):
+        return next((b for b in self.buttons.values() if b._active and not b.isHidden()), None)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        shell = QRectF(self.rect()).adjusted(2.0, 2.5, -2.0, -2.5)
+        paint_glass(p, shell, shell.height() / 2, strong=False)
+        button = self.active_button()
+        if button is None:
+            return
+
+        # Adapt the header contour to text-only segments and retain space at
+        # the outer corners when Off or Arriving/Babysitter is selected.
+        x = float(button.geometry().center().x())
+        half_peak = min(29.0, button.width() * 0.29)
+        shoulder = button.width() * 0.53 + 12.0
+        left = max(shell.left() + 13.0, x - shoulder)
+        right = min(shell.right() - 13.0, x + shoulder)
+        bottom, peak = shell.bottom() - 2.0, shell.top() + 1.0
+        left_run = x - half_peak - left
+        right_run = right - x - half_peak
+        path = QPainterPath(QPointF(left, bottom))
+        path.cubicTo(QPointF(left + left_run * 0.55, bottom),
+                     QPointF(left + left_run * 0.46, peak),
+                     QPointF(x - half_peak, peak))
+        path.lineTo(x + half_peak, peak)
+        path.cubicTo(QPointF(right - right_run * 0.46, peak),
+                     QPointF(right - right_run * 0.55, bottom),
+                     QPointF(right, bottom))
+        clip = QPainterPath()
+        clip.addRoundedRect(shell, shell.height() / 2, shell.height() / 2)
+        p.setClipPath(clip)
+        enabled = button.isEnabled()
+        fill = QPainterPath(path)
+        fill.closeSubpath()
+        tint = QLinearGradient(0.0, peak, 0.0, bottom)
+        tint.setColorAt(0, QColor(161, 250, 223, 63 if enabled else 14))
+        tint.setColorAt(0.50, QColor(100, 205, 185, 32 if enabled else 8))
+        tint.setColorAt(1, QColor(41, 115, 109, 40 if enabled else 12))
+        p.fillPath(fill, tint)
+        p.setBrush(Qt.NoBrush)
+        # The mode arch echoes the header, but with a narrower, quieter halo.
+        for width, alpha in ((8.0, 12), (4.0, 28), (1.7, 176)):
+            p.setPen(QPen(QColor(149, 255, 220, alpha if enabled else alpha // 4),
+                          width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(path)
+        edge = QLinearGradient(shell.left(), 0.0, shell.right(), 0.0)
+        edge.setColorAt(0, QColor(152, 240, 218, 0))
+        edge.setColorAt(0.25, QColor(152, 240, 218, 74 if enabled else 24))
+        edge.setColorAt(0.75, QColor(152, 240, 218, 74 if enabled else 24))
+        edge.setColorAt(1, QColor(152, 240, 218, 0))
+        p.setPen(QPen(QBrush(edge), 1.1, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(shell.left()+13, bottom), QPointF(left, bottom))
+        p.drawLine(QPointF(right, bottom), QPointF(shell.right()-13, bottom))
+
+
 class ThermostatDial(QWidget):
     targetChanged = pyqtSignal(float)
 
@@ -705,6 +835,28 @@ class ThermostatDial(QWidget):
         pct = max(0, min(1, pct))
         return round(self.min_temp + pct * (self.max_temp - self.min_temp))
 
+    @staticmethod
+    def _glass_reflection(p: QPainter, lens: QRectF, tint: QColor, alpha: int):
+        """Paint a soft, swept reflection across the top of a circular lens."""
+        p.save()
+        clip = QPainterPath()
+        clip.addEllipse(lens)
+        p.setClipPath(clip)
+        x, y, w, h = lens.x(), lens.y(), lens.width(), lens.height()
+        reflection = QPainterPath(QPointF(x, y))
+        reflection.lineTo(x+w, y)
+        reflection.lineTo(x+w, y+h*0.28)
+        reflection.cubicTo(QPointF(x+w*0.73, y+h*0.49),
+                           QPointF(x+w*0.24, y+h*0.41),
+                           QPointF(x, y+h*0.63))
+        reflection.closeSubpath()
+        light = QLinearGradient(x+w*0.22, y, x+w*0.40, y+h*0.56)
+        light.setColorAt(0, QColor(tint.red(), tint.green(), tint.blue(), alpha))
+        light.setColorAt(0.42, QColor(tint.red(), tint.green(), tint.blue(), alpha // 3))
+        light.setColorAt(1, QColor(tint.red(), tint.green(), tint.blue(), 0))
+        p.fillPath(reflection, light)
+        p.restore()
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
@@ -719,21 +871,40 @@ class ThermostatDial(QWidget):
         p.fillRect(self.rect(), shadow)
 
         outer = rect.adjusted(side * 0.035, side * 0.035, -side * 0.035, -side * 0.035)
-        rim = QLinearGradient(outer.topLeft(), outer.bottomRight())
-        rim.setColorAt(0, QColor(205, 230, 229, 185))
-        rim.setColorAt(0.30, QColor(97, 129, 134, 150))
-        rim.setColorAt(0.65, QColor(24, 41, 46, 240))
-        rim.setColorAt(1, QColor(175, 206, 205, 135))
+        # Deep, almost-black glass with a narrow polished edge. The conical
+        # specular reflections read as a glossy rim without washing out the face.
+        rim = QConicalGradient(center, 124)
+        for pos, color in (
+            (0.00, "#c4e4e6"), (0.07, "#61949e"), (0.20, "#21343c"),
+            (0.36, "#0b171f"), (0.52, "#688f96"), (0.59, "#25434c"),
+            (0.77, "#101c25"), (0.91, "#40646b"), (1.00, "#c4e4e6"),
+        ):
+            rim.setColorAt(pos, QColor(color))
         face = QLinearGradient(outer.topLeft(), outer.bottomRight())
-        face.setColorAt(0, QColor(54, 75, 83, 240))
-        face.setColorAt(0.48, QColor(20, 35, 42, 246))
-        face.setColorAt(1, QColor(9, 18, 24, 248))
+        face.setColorAt(0, QColor("#213943"))
+        face.setColorAt(0.36, QColor("#111f2a"))
+        face.setColorAt(0.70, QColor("#071119"))
+        face.setColorAt(1, QColor("#040b12"))
         p.setBrush(face)
         p.setPen(QPen(QBrush(rim), side * 0.021))
         p.drawEllipse(outer)
+
+        # A restrained curved reflection follows the upper glass face. This is
+        # clipped before the tick marks are drawn, keeping all readings crisp.
+        polished_face = outer.adjusted(5, 5, -5, -5)
+        self._glass_reflection(p, polished_face, QColor(210, 248, 255), 43)
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(220, 244, 240, 55), 1))
+        p.setPen(QPen(QColor(191, 232, 235, 56), 1.0))
         p.drawEllipse(outer.adjusted(8, 8, -8, -8))
+        specular = QLinearGradient(outer.topLeft(), outer.bottomRight())
+        specular.setColorAt(0, QColor(242, 255, 255, 205))
+        specular.setColorAt(0.24, QColor(190, 240, 241, 125))
+        specular.setColorAt(0.58, QColor(190, 240, 241, 0))
+        specular.setColorAt(1, QColor(190, 240, 241, 0))
+        p.setPen(QPen(QBrush(specular), 1.8, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(outer.adjusted(4, 4, -4, -4), 48 * 16, 106 * 16)
+        p.setPen(QPen(QColor(151, 207, 219, 56), 1.2, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(outer.adjusted(4, 4, -4, -4), 222 * 16, 98 * 16)
 
         tick_rect = rect.adjusted(side * 0.12, side * 0.12, -side * 0.12, -side * 0.12)
         c = tick_rect.center()
@@ -782,7 +953,7 @@ class ThermostatDial(QWidget):
                 col = QColor(active_color.red(), active_color.green(), active_color.blue(), alpha)
                 width = 5 if is_major else 4 if is_mid else 3
             else:
-                col = QColor(176, 202, 210, 100 if is_major else 64 if is_mid else 40)
+                col = QColor(191, 220, 226, 132 if is_major else 81 if is_mid else 47)
                 width = 4 if is_major else 3 if is_mid else 2
             p.setPen(QPen(col, width, Qt.SolidLine, Qt.RoundCap))
             p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
@@ -790,7 +961,7 @@ class ThermostatDial(QWidget):
         arc_rect = rect.adjusted(side * 0.165, side * 0.165, -side * 0.165, -side * 0.165)
         start_angle = int(225 * 16)
         span = int(-270 * 16)
-        p.setPen(QPen(QColor(155, 186, 192, 46), side * 0.048, Qt.SolidLine, Qt.RoundCap))
+        p.setPen(QPen(QColor(155, 186, 192, 60), side * 0.048, Qt.SolidLine, Qt.RoundCap))
         p.drawArc(arc_rect, start_angle, span)
         target_ang = self._angle_for_temp(self.target)
         current_ang = self._angle_for_temp(self.current)
@@ -817,24 +988,36 @@ class ThermostatDial(QWidget):
             p.drawArc(arc_rect, int(band_start_ang * 16), band_span)
 
         inner = rect.adjusted(side * 0.29, side * 0.29, -side * 0.29, -side * 0.29)
+        # A richer dark lens keeps the large white temperature numerals clear
+        # while retaining the existing cool/heat/off distinction.
         g = QLinearGradient(inner.topLeft(), inner.bottomRight())
         if self.off_mode:
-            g.setColorAt(0, QColor(83, 103, 110))
-            g.setColorAt(1, QColor(22, 34, 40))
+            g.setColorAt(0, QColor("#31444d"))
+            g.setColorAt(0.48, QColor("#14232d"))
+            g.setColorAt(1, QColor("#09131d"))
         elif heat_active:
-            g.setColorAt(0, QColor(153, 71, 66))
-            g.setColorAt(0.55, QColor(105, 38, 38))
-            g.setColorAt(1, QColor(52, 27, 35))
+            g.setColorAt(0, QColor("#71372e"))
+            g.setColorAt(0.47, QColor("#381b1d"))
+            g.setColorAt(1, QColor("#150d15"))
         else:
-            g.setColorAt(0, QColor(48, 113, 129))
-            g.setColorAt(0.55, QColor(31, 76, 95))
-            g.setColorAt(1, QColor(15, 41, 58))
-        p.setPen(QPen(QColor(active_color.red(), active_color.green(), active_color.blue(), 125), 1.7))
+            g.setColorAt(0, QColor("#23516a"))
+            g.setColorAt(0.47, QColor("#102c40"))
+            g.setColorAt(1, QColor("#080f20"))
+        accent = QColor(active_color.red(), active_color.green(), active_color.blue(), 195)
+        lens_rim = QLinearGradient(inner.topLeft(), inner.bottomRight())
+        lens_rim.setColorAt(0, QColor(236, 252, 255, 190))
+        lens_rim.setColorAt(0.30, accent)
+        lens_rim.setColorAt(0.70, QColor(active_color.red(), active_color.green(), active_color.blue(), 70))
+        lens_rim.setColorAt(1, accent)
+        p.setPen(QPen(QBrush(lens_rim), 1.8))
         p.setBrush(g)
         p.drawEllipse(inner)
-        p.setPen(QPen(QColor(255, 255, 255, 38), 1))
+        self._glass_reflection(p, inner.adjusted(2, 2, -2, -2), QColor(230, 248, 255), 48)
+        p.setPen(QPen(QColor(255, 255, 255, 44), 1))
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(inner.adjusted(4, 4, -4, -4))
+        p.setPen(QPen(QColor(230, 249, 255, 145), 1.3, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(inner.adjusted(4, 4, -4, -4), 62 * 16, 62 * 16)
 
         p.setPen(T.TEXT)
         # The mode/equipment text is already shown above the dial, so keep the
@@ -891,8 +1074,12 @@ class ThermostatDial(QWidget):
         if not self.off_mode:
             ang = math.radians(target_ang)
             knob = QPointF(c.x() + math.cos(ang) * rr, c.y() - math.sin(ang) * rr)
-            p.setBrush(T.TEXT)
-            p.setPen(QPen(QColor(active_color.red(), active_color.green(), active_color.blue(), 170), 3))
+            knob_glass = QLinearGradient(knob.x()-7, knob.y()-12, knob.x()+7, knob.y()+12)
+            knob_glass.setColorAt(0, QColor("#ffffff"))
+            knob_glass.setColorAt(0.45, QColor("#e8fbff"))
+            knob_glass.setColorAt(1, QColor("#a8c9d6"))
+            p.setBrush(knob_glass)
+            p.setPen(QPen(QColor(active_color.red(), active_color.green(), active_color.blue(), 225), 3))
             p.drawEllipse(knob, 12, 12)
             if self.dragging:
                 self._draw_drag_bubble(p, c, rr, side, active_color)
