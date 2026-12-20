@@ -662,6 +662,9 @@ class GlassNavButton(RoundButton):
             p.drawPath(path)
             line(8, 20, 16, 20)
             line(10, 23, 14, 23)
+        elif name == "House":
+            for x, y in ((2, 4), (13, 4), (2, 15), (13, 15)):
+                p.drawRoundedRect(QRectF(x, y, 8, 7), 2, 2)
         elif name == "Room":
             path = QPainterPath(QPointF(2, 11))
             path.lineTo(12, 2)
@@ -698,7 +701,7 @@ class NavBar(QWidget):
         for tab in self.tabs:
             b = GlassNavButton(tab, tab == self.active, min_h=58)
             b.clicked.connect(lambda checked=False, t=tab: self.setActive(t, emit=True))
-            b.setMinimumWidth(122)
+            b.setMinimumWidth(102 if len(self.tabs) > 5 else 122)
             b.setAccessibleName(tab)
             b.setToolTip(tab)
             self.buttons[tab] = b

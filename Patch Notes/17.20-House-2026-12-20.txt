@@ -1,0 +1,44 @@
+Smart Thermostat 17.20 | December 20, 2026
+
+Install
+Apply the ZIP over the 17.19 project root on each participating panel.
+Preserve the folder structure. Restart both the backend and native display
+services on each updated panel. No new packages or settings are required.
+For a staged rollout, start with two panels. Older versions do not appear.
+Use distinct thermostat names. Addresses are shown to distinguish duplicates.
+
+House
+Tap House after Room. Select a thermostat to open its center dial. Use the
+dial, +/- buttons, mode rail or fan buttons. House returns to the list.
+Done returns to the local thermostat. Both views return to the local
+thermostat after 30 seconds without input. The remote setting stays in
+effect under the receiving unit's normal schedule and control rules.
+
+The list refreshes every six seconds. The open panel checks status every
+2.5 seconds. Commands are serialized and rapid target changes coalesce.
+The receiving panel runs its usual thermostat transaction and output logic.
+House skips group Sync. Locks, Kid Mode and active temperature holds limit
+remote changes. An unreachable unit disables its controls. After a restart
+or address change, reopen the list and select the panel again.
+
+Network
+Use a trusted private IPv4 LAN. Discovery uses UDP broadcast on port 45819.
+Control uses the existing HTTP backend port (normally TCP 8080). The
+standard service listens on 0.0.0.0. Client isolation, VLAN boundaries or
+blocked broadcasts can prevent discovery. No cloud, MQTT or Home Assistant
+lookup is required. The instance ID prevents stale selection after reboot.
+It does not authenticate users. Other devices on the trusted network can
+discover panels and submit commands. Do not expose these ports publicly.
+Existing Home Assistant integrations remain configured. Equipment using
+HA switches and presets relying on HA presence still need HA for those
+functions.
+
+Verification
+On two updated units, open House on A, select B and adjust by one degree.
+Check B's display, verify A did not change, then restore B's target. Leave
+the popup untouched for 30 seconds and verify A returns home. Test on the
+actual network before rolling out to remaining units.
+
+Rollback
+Restore the 17.19 copies of server.py, native_app/main.py,
+native_app/widgets.py and VERSION and restart both services.

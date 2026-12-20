@@ -17312,6 +17312,112 @@ def _call_cover_service(ha_url: str, token: str, entity_id: str, action: str, po
     return state
 
 
+# House uses a fresh instance ID on every restart. A stale card cannot send
+# a command to a replacement device at the same DHCP address.
+_HOUSE_ID = secrets.token_hex(16)
+_HOUSE_PORT = 45819
+_HOUSE_PREFIX = b"IHA-HOUSE/1 "
+
+
+def _house_responder(port):
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("", _HOUSE_PORT))
+            while True:
+                data, addr = sock.recvfrom(128)
+                if not (data.startswith(_HOUSE_PREFIX) and len(data) == len(_HOUSE_PREFIX) + 16
+                        and ipaddress.ip_address(addr[0]).is_private):
+                    continue
+                try:
+                    t = _read_thermostat_record()["thermostat"]
+                    reply = {"id": _HOUSE_ID, "port": port,
+                             "name": str(t.get("name") or "Thermostat").strip()[:64]}
+                    sock.sendto(data + json.dumps(reply).encode(), addr)
+                except Exception as exc:
+                    print(f"House reply skipped: {exc}", flush=True)
+    except OSError as exc:
+        print(f"House discovery unavailable: {exc}", flush=True)
+
+
+def _house_discover(destination="255.255.255.255"):
+    query = _HOUSE_PREFIX + secrets.token_bytes(16)
+    peers = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for _ in range(2):
+            sock.sendto(query, (destination, _HOUSE_PORT))
+            end = time.monotonic() + 0.45
+            while time.monotonic() < end and len(peers) < 64:
+                sock.settimeout(max(0.001, end - time.monotonic()))
+                try:
+                    raw, (ip, source_port) = sock.recvfrom(1536)
+                except socket.timeout:
+                    break
+                if (source_port != _HOUSE_PORT or not raw.startswith(query)
+                        or not ipaddress.ip_address(ip).is_private):
+                    continue
+                try:
+                    info = json.loads(raw[len(query):])
+                    key = info["id"]
+                    if key == _HOUSE_ID or not isinstance(key, str) or not re.fullmatch("[a-f0-9]{32}", key):
+                        continue
+                    port = int(info["port"])
+                    if 1 <= port <= 65535:
+                        peers[key] = dict(id=key, host=ip, port=port,
+                                          name=str(info["name"])[:64].strip() or "Thermostat")
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    continue
+    return sorted(peers.values(), key=lambda p: (p["name"].casefold(), p["host"]))
+
+
+def _house_panel(payload):
+    if not isinstance(payload, dict) or payload.get("id") != _HOUSE_ID:
+        raise ValueError("Panel changed. Reopen House.")
+    action = payload.get("action", "status")
+    value = payload.get("value")
+    with _THERMOSTAT_RECORD_LOCK:
+        t = _read_thermostat_record()["thermostat"]
+        reason = ""
+        if _thermal_protection_status().get("active"):
+            reason = "Thermal protection active"
+        elif _screen_lock_status_payload()["locked"] or t.get("kidMode"):
+            reason = "Remote controls locked"
+        elif _intimacy_hold_is_active(t):
+            reason = "Temperature hold active"
+        if action != "status" and not reason:
+            if action == "mode" and value in ("off", "cool", "heat"):
+                change = dict(mode=value, modeChangeSource="panel", away=False, awaySource="",
+                              manualAwayPresenceLatch=None, presenceHomeOverride=None)
+            elif action == "fan" and value in ("off", "on", "auto"):
+                change = dict(fan=value)
+            elif action == "preset" and value in ("home", "away", "arriving", "babysitter"):
+                change = dict(preset_mode=value, presetChangeSource="panel")
+            elif action == "target" and type(value) is int:
+                mode = t.get("mode")
+                if mode == "off" and not t.get("away"):
+                    raise ValueError("Thermostat is off")
+                if mode == "auto":
+                    mode = t.get("autoActiveMode") or t.get("activeMode") or "cool"
+                limits = t.get("limits") or {}
+                bounds = limits.get(mode) or limits.get("auto") or {}
+                if not float(bounds.get("min", 55)) <= value <= float(bounds.get("max", 90)):
+                    raise ValueError("Outside temperature limits")
+                change = dict(targetTemp=value, lastComfortTarget=value, targetChangeSource="panel")
+            else:
+                raise ValueError("Invalid House command")
+            # Same transaction and output scheduling as local controls. Skip
+            # the outer group-sync dispatcher and HA status enrichment.
+            t, _, _ = _handle_thermostat_update_locked({"thermostat": change})
+        state = {k: t.get(k) for k in ("name", "currentTemp", "targetTemp", "mode",
+                 "autoActiveMode", "activeMode", "limits", "away", "fan")}
+        override = t.get("presenceHomeOverride") or {}
+        state["preset"] = ("away" if t.get("away") else
+                           override.get("reason") if override.get("active") else "")
+        state["canBabysit"] = bool(t.get("away") and t.get("awaySource") in ("presence", "auto")
+                                   and _thermostat_auto_away_entity_ids(t))
+        return {"ok": True, "id": _HOUSE_ID, "state": state, "locked": reason}
+
+
 class SmartThermostatHandler(BaseHTTPRequestHandler):
     server_version = "SmartThermostatServer/0.1"
 
@@ -17326,6 +17432,13 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
         audio_path = _assistant_audio_path_from_request(path)
         if audio_path is not None:
             return _send_assistant_audio(self, audio_path, head_only=False)
+        if path == "/api/house/peers":
+            if not _request_client_is_loopback(self):
+                return _json(self, 403, {"ok": False})
+            try:
+                return _json(self, 200, {"ok": True, "peers": _house_discover()})
+            except OSError:
+                return _json(self, 503, {"ok": False})
         if path == "/api/health":
             return _json(self, 200, {"ok": True})
         if path == "/api/system/info":
@@ -17457,12 +17570,24 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/security/settings/verify", "/api/config/alarm", "/api/config", "/api/thermostat/status", "/api/thermostat/control", "/api/thermostat/run-schedule", "/api/system/fetch-update", "/api/system/reboot", "/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-export-usb", "/api/system/config-import", "/api/system/config-import-usb", "/api/hardware/relay", "/api/hardware/rgb", "/api/hardware/release", "/api/hardware/motion", "/api/hardware/temperature-sensors", "/api/screen/lock-status", "/api/screen/lock-control", "/api/ha/covers", "/api/ha/cover/action", "/api/ha/cover/states", "/api/ha/entities", "/api/ha/entity/state", "/api/ha/alexa-lockout/devices", "/api/ha/weather/state", "/api/ha/media_players", "/api/ha/media/action", "/api/ha/media/group", "/api/ha/media/states", "/api/ha/audio/controls", "/api/ha/audio/control_states", "/api/ha/audio/control/action", "/api/ha/audio/switch_states", "/api/ha/audio/switch/action", "/api/ha/alarm/states", "/api/ha/alarm/action", "/api/ha/binary_sensor/states", "/api/ha/light/states", "/api/ha/light/action", "/api/ha/room/states", "/api/ha/room/action", "/api/device-internet/config", "/api/device-internet/config/sync", "/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync", "/api/sync/thermostats", "/api/sync/apply", "/api/house-sync/apply", "/api/sync/dispatch", "/api/sync/arm", "/api/assistant/process", "/api/assistant/playback", "/api/assistant/config", "/api/assistant/knowledge", "/api/settings/web", "/api/settings/web/room", "/api/settings/house-sync", "/api/ha/connection"}:
+        if path not in {"/api/house/panel", "/api/security/settings/verify", "/api/config/alarm", "/api/config", "/api/thermostat/status", "/api/thermostat/control", "/api/thermostat/run-schedule", "/api/system/fetch-update", "/api/system/reboot", "/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-export-usb", "/api/system/config-import", "/api/system/config-import-usb", "/api/hardware/relay", "/api/hardware/rgb", "/api/hardware/release", "/api/hardware/motion", "/api/hardware/temperature-sensors", "/api/screen/lock-status", "/api/screen/lock-control", "/api/ha/covers", "/api/ha/cover/action", "/api/ha/cover/states", "/api/ha/entities", "/api/ha/entity/state", "/api/ha/alexa-lockout/devices", "/api/ha/weather/state", "/api/ha/media_players", "/api/ha/media/action", "/api/ha/media/group", "/api/ha/media/states", "/api/ha/audio/controls", "/api/ha/audio/control_states", "/api/ha/audio/control/action", "/api/ha/audio/switch_states", "/api/ha/audio/switch/action", "/api/ha/alarm/states", "/api/ha/alarm/action", "/api/ha/binary_sensor/states", "/api/ha/light/states", "/api/ha/light/action", "/api/ha/room/states", "/api/ha/room/action", "/api/device-internet/config", "/api/device-internet/config/sync", "/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync", "/api/sync/thermostats", "/api/sync/apply", "/api/house-sync/apply", "/api/sync/dispatch", "/api/sync/arm", "/api/assistant/process", "/api/assistant/playback", "/api/assistant/config", "/api/assistant/knowledge", "/api/settings/web", "/api/settings/web/room", "/api/settings/house-sync", "/api/ha/connection"}:
             self.send_error(404, "Not found")
             return
 
         if path in {"/api/config", "/api/config/alarm", "/api/security/settings/verify"} and not _request_client_is_loopback(self):
             return _json(self, 403, {"ok": False, "error": "Panel configuration is local-only."})
+
+        if path == "/api/house/panel":
+            if not _request_client_is_private_network(self) or self.headers.get_content_type() != "application/json":
+                return _json(self, 403, {"ok": False})
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 512:
+                    raise ValueError()
+                result = _house_panel(json.loads(self.rfile.read(length)))
+            except (ValueError, TypeError):
+                return _json(self, 400, {"ok": False})
+            return _json(self, 200, result)
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -17925,6 +18050,8 @@ def main() -> None:
     _start_thermostat_control_loop()
 
     httpd = SmartThermostatHTTPServer((args.host, args.port), SmartThermostatHandler)
+    if args.host == "0.0.0.0":
+        threading.Thread(target=_house_responder, args=(httpd.server_port,), name="house-discovery", daemon=True).start()
     print(f"Smart Thermostat server running at http://{args.host}:{args.port}")
     print("Open http://localhost:%s" % args.port)
     try:

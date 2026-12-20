@@ -2957,7 +2957,7 @@ class Header(QWidget):
         self.lock_button = ScreenLockButton()
         self.current_pill = TopPill("--", "Current")
         self.set_pill = TopPill("--", "Set", active=True)
-        self.nav = NavBar(["Blinds", "Audio", "Thermostat", "Lights", "Room"])
+        self.nav = NavBar(["Blinds", "Audio", "Thermostat", "Lights", "Room", "House"])
         self.time_pill = QLabel("--:--")
         self.time_pill.setAlignment(Qt.AlignCenter)
         self.time_pill.setFont(font(10, QFont.Black))
@@ -3023,7 +3023,7 @@ class Header(QWidget):
         # The thermostat page already has the large center dial, so the small
         # Current/Set pills are redundant there. Keep them visible on Blinds,
         # Audio, Lights, and Room where they provide useful context.
-        show_temp_pills = name != "Thermostat"
+        show_temp_pills = name not in {"Thermostat", "House"}
         self.lock_button.setVisible(name == "Thermostat")
         self.current_pill.setVisible(show_temp_pills)
         self.set_pill.setVisible(show_temp_pills)
@@ -5667,6 +5667,272 @@ def open_alarm_entity_picker(owner, run, on_saved, still_allowed):
             on_saved()
         run("alarm-assign-save", lambda: state.api.post("/api/config/alarm", {"entityId": eid}, timeout=12), saved, failed)
     run("alarm-assign-load", lambda: state.api.post("/api/ha/entities", payload, timeout=12), loaded, failed)
+
+
+def house_request(peer, action, value):
+    # Direct numeric address, no browser proxy, redirects, or HA credentials.
+    import http.client
+    import json
+    connection = http.client.HTTPConnection(peer["host"], peer["port"], timeout=4)
+    try:
+        body = json.dumps(dict(id=peer["id"], action=action, value=value))
+        connection.request("POST", "/api/house/panel", body, {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("House request refused")
+        result = json.loads(response.read(16384))
+        if result.get("id") != peer["id"] or not result.get("ok"):
+            raise ValueError("Panel changed")
+        state = result["state"]
+        for key in ("currentTemp", "targetTemp"):
+            if not math.isfinite(float(state[key])):
+                raise ValueError("Invalid reading")
+        if state["mode"] not in ("auto", "off", "cool", "heat") or not isinstance(state["limits"], dict):
+            raise ValueError("Invalid mode or limits")
+        for bounds in state["limits"].values():
+            if not isinstance(bounds, dict) or not all(math.isfinite(float(bounds[k])) for k in ("min", "max")):
+                raise ValueError("Invalid temperature range")
+        if not {"preset", "fan", "canBabysit"} <= state.keys() or not isinstance(result["locked"], str):
+            raise ValueError("Incomplete status")
+        return result
+    finally:
+        connection.close()
+
+
+class HouseScreen(Page):
+    home = pyqtSignal()
+
+    def __init__(self, state):
+        super().__init__(state)
+        self.generation = 0
+        self.peer = None
+        self.busy = False
+        self.pending = None
+        self.remote = {}
+        self.idle = QTimer(self)
+        self.idle.setSingleShot(True)
+        self.idle.setTimerType(Qt.PreciseTimer)
+        self.idle.setInterval(30000)
+        self.idle.timeout.connect(self.home.emit)
+        self.poll_timer = QTimer(self)
+        self.poll_timer.timeout.connect(self.refresh)
+        self.stack = QStackedWidget()
+        QVBoxLayout(self).addWidget(self.stack)
+        self.listing = QWidget()
+        self.stack.addWidget(self.listing)
+        listing = QVBoxLayout(self.listing)
+        listing.setContentsMargins(120, 28, 120, 28)
+        self.summary = self.label("Finding thermostats…", 18)
+        listing.addWidget(self.summary)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea {background:transparent; border:none;}")
+        scroll.viewport().setAutoFillBackground(False)
+        rows = QWidget()
+        self.rows = QVBoxLayout(rows)
+        self.rows.setAlignment(Qt.AlignTop)
+        self.rows.setSpacing(12)
+        scroll.setWidget(rows)
+        rows.setAutoFillBackground(False)
+        QScroller.grabGesture(scroll.viewport(), QScroller.LeftMouseButtonGesture)
+        listing.addWidget(scroll)
+        reload_button = RoundButton("Refresh", min_h=52)
+        reload_button.clicked.connect(self.refresh)
+        listing.addWidget(reload_button, 0, Qt.AlignCenter)
+
+        overlay = QWidget()
+        self.stack.addWidget(overlay)
+        card = GlassPanel(strong=True)
+        QVBoxLayout(overlay).addWidget(card, 0, Qt.AlignCenter)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(32, 14, 32, 14)
+        layout.setSpacing(7)
+        top = QHBoxLayout()
+        self.title = self.label("", 17)
+        back = RoundButton("‹  House")
+        back.clicked.connect(self.show_list)
+        done = RoundButton("Done")
+        done.clicked.connect(self.home.emit)
+        for button in (back, done):
+            button.setFixedWidth(122)
+        top.addWidget(back)
+        top.addWidget(self.title, 1)
+        top.addWidget(done)
+        layout.addLayout(top)
+        self.rail = GlassModeRail()
+        for mode in ("off", "cool", "heat", "away", "arriving", "babysitter"):
+            button = self.rail.add_mode(mode, mode.capitalize(), 115 if len(mode) > 6 else 86)
+            button.clicked.connect(lambda _, m=mode: self.mode(m))
+        layout.addWidget(self.rail, 0, Qt.AlignCenter)
+        center = QHBoxLayout()
+        self.dial = ThermostatDial()
+        self.dial.setFixedSize(400, 400)
+        self.dial.targetChanged.connect(self.target)
+        self.minus = IconCircle("−", "minus", 70)
+        self.plus = IconCircle("+", "plus", 70)
+        self.minus.clicked.connect(lambda: self.target(self.dial.target - 1))
+        self.plus.clicked.connect(lambda: self.target(self.dial.target + 1))
+        for widget in (self.minus, self.dial, self.plus):
+            center.addWidget(widget, 0, Qt.AlignCenter)
+        layout.addLayout(center)
+        fans = QHBoxLayout()
+        fans.addStretch()
+        fans.addWidget(self.label("Fan   ", 12))
+        self.fans = {}
+        for mode in ("off", "auto", "on"):
+            button = RoundButton(mode.capitalize())
+            button.clicked.connect(lambda _, m=mode: self.send("fan", m))
+            self.fans[mode] = button
+            fans.addWidget(button)
+        fans.addStretch()
+        layout.addLayout(fans)
+        self.message = self.label("", 11)
+        layout.addWidget(self.message)
+
+    @staticmethod
+    def label(text, size):
+        label = QLabel(text)
+        label.setTextFormat(Qt.PlainText)
+        label.setFont(font(size, QFont.Bold))
+        label.setAlignment(Qt.AlignCenter)
+        label.setStyleSheet("color:#eefafa; background:transparent")
+        return label
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.idle.start()
+        self.show_list()
+
+    def hideEvent(self, event):
+        self.generation += 1
+        self.idle.stop()
+        self.poll_timer.stop()
+        self.peer = self.pending = None
+        super().hideEvent(event)
+
+    def show_list(self):
+        self.generation += 1
+        self.peer = self.pending = None
+        self.busy = False
+        self.stack.setCurrentIndex(0)
+        self.summary.setText("Finding thermostats…")
+        self.populate([])
+        self.poll_timer.start(6000)
+        self.refresh()
+
+    def populate(self, peers):
+        if getattr(self, "peers", None) == peers:
+            return
+        self.peers = peers
+        while self.rows.count():
+            self.rows.takeAt(0).widget().deleteLater()
+        for peer in peers:
+            name = peer["name"].replace("&", "&&")
+            button = RoundButton(f"{name}    ·    {peer['host']}", min_h=74)
+            button.clicked.connect(lambda _, p=peer: self.select(p))
+            self.rows.addWidget(button)
+
+    def select(self, peer):
+        self.generation += 1
+        self.peer = peer
+        self.busy = False
+        self.remote = {}
+        self.title.setText(self.title.fontMetrics().elidedText(peer["name"], Qt.ElideRight, 360))
+        self.stack.setCurrentIndex(1)
+        self.rail.refresh_theme()
+        self.dial.dragging = False
+        self.dial.hide()
+        for button in (*self.rail.buttons.values(), *self.fans.values()):
+            button.setActive(False)
+        self.rail.buttons["babysitter"].hide()
+        self.controls(False)
+        self.message.setText("Connecting…")
+        self.poll_timer.start(2500)
+        self.refresh()
+
+    def refresh(self):
+        if not self.busy and not self.dial.dragging:
+            self.send("status", None)
+
+    def controls(self, enabled):
+        self.rail.setEnabled(enabled)
+        for button in self.fans.values():
+            button.setEnabled(enabled)
+        adjustable = enabled and (self.remote.get("mode") != "off" or self.remote.get("away"))
+        for widget in (self.minus, self.plus, self.dial):
+            widget.setEnabled(bool(adjustable))
+
+    def mode(self, mode):
+        if mode in ("off", "cool", "heat"):
+            self.send("mode", mode)
+        else:
+            self.send("preset", "home" if mode == self.remote.get("preset") else mode)
+
+    def target(self, value):
+        value = int(clamp(round(value), self.dial.min_temp, self.dial.max_temp))
+        self.dial.setData(target=value)
+        self.send("target", value)
+
+    def send(self, action, value):
+        if not self.isVisible():
+            return
+        if action != "status":
+            if self.s.thermostat.get("kidMode") or getattr(self.window(), "navigation_locked", False):
+                self.home.emit()
+                return
+            self.message.setText("Updating…")
+            if action != "target":
+                self.controls(False)
+        if self.busy:
+            self.pending = (action, value)
+            return
+        self.busy = True
+        generation, peer = self.generation, self.peer
+
+        def failed(error):
+            if generation != self.generation:
+                return
+            self.busy = False
+            self.pending = None
+            if peer:
+                self.controls(False)
+                self.message.setText("Unable to confirm settings. Reconnecting…")
+            else:
+                self.populate([])
+                self.summary.setText("Discovery unavailable. Check the network.")
+
+        def received(result):
+            if generation != self.generation:
+                return
+            self.busy = False
+            if not peer:
+                peers = result["peers"]
+                self.populate(peers)
+                self.summary.setText("House thermostats" if peers else "No other thermostats found on this network")
+                return
+            pending, self.pending = self.pending, None
+            if pending and not result["locked"]:
+                self.send(*pending)
+                return
+            t = self.remote = result["state"]
+            mode = t["mode"]
+            if mode == "auto":
+                mode = t.get("autoActiveMode") or t.get("activeMode") or "cool"
+            self.dial.setData(t["currentTemp"], t["targetTemp"], mode, mode, t["limits"])
+            self.dial.show()
+            selected = t["preset"] or mode
+            for key, button in self.rail.buttons.items():
+                button.setActive(key == selected)
+            self.rail.buttons["babysitter"].setVisible(bool(t["canBabysit"] or selected == "babysitter"))
+            self.rail.update()
+            for key, button in self.fans.items():
+                button.setActive(key == t["fan"])
+            self.controls(not result["locked"] and not self.s.thermostat.get("kidMode"))
+            self.message.setText(result["locked"] or ("Kid mode active" if self.s.thermostat.get("kidMode")
+                                 else f"{peer['host']}    ·    {mode.capitalize()}    ·    Target {float(t['targetTemp']):g}°F"))
+
+        self.run_async("house", lambda: house_request(peer, action, value) if peer else
+                       self.s.api.get("/api/house/peers", timeout=3), received, failed)
 
 
 class ThermostatScreen(Page):
@@ -22089,7 +22355,9 @@ class MainWindow(Background):
             "Thermostat": ThermostatScreen(self.s),
             "Lights": LightsScreen(self.s),
             "Room": RoomScreen(self.s),
+            "House": HouseScreen(self.s),
         }
+        self.pages["House"].home.connect(lambda: self.set_page("Thermostat", force=True))
         self.pages["Thermostat"].attach_quick_controls(self.sync_button, self.intimacy_button)
         for name, page in self.pages.items():
             self.stack.addWidget(page)
@@ -23285,6 +23553,8 @@ class MainWindow(Background):
                 if now < getattr(self, "_modal_touch_block_until", 0.0):
                     return True
                 if event_type in self.display_activity_event_types():
+                    if getattr(self, "current_name", "") == "House":
+                        self.pages["House"].idle.start()
                     self._last_user_activity_at = now
                     self._last_motion_activity_at = now
 
@@ -23887,7 +24157,7 @@ class MainWindow(Background):
             if (
                 is_playing
                 and not was_playing
-                and self.current_name != "Audio"
+                and self.current_name not in {"Audio", "House"}
                 and audio_auto_navigate_enabled(self.s.config)
                 and not getattr(self, "navigation_locked", False)
                 and QApplication.activeModalWidget() is None
@@ -23903,6 +24173,8 @@ class MainWindow(Background):
         page.run_async("audio-auto-nav-poll", lambda: self.s.api.post("/api/ha/media/states", payload), done, failed)
 
     def check_auto_navigation(self):
+        if self.current_name == "House":
+            return
         try:
             if not audio_auto_navigate_enabled(self.s.config):
                 return
@@ -23952,6 +24224,9 @@ class MainWindow(Background):
 
     def set_page(self, name: str, force: bool = False):
         if name not in self.pages:
+            return
+        if name == "House" and self.current_name == "House" and not self.navigation_locked:
+            self.pages["House"].show_list()
             return
         if getattr(self, "navigation_locked", False) and name != "Thermostat":
             self.current_name = "Thermostat"
