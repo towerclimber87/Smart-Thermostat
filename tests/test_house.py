@@ -23,6 +23,7 @@ class HouseTests(unittest.TestCase):
     def setUp(self):
         self.state = server._merge_thermostat_state(dict(name="Bedroom", mode="cool",
             currentTemp=70, targetTemp=74, lastComfortTarget=74))
+        self.schedule_sync = server._schedule_armed_thermostat_sync
         self.sync = Mock()
         self.outputs = Mock()
         mocks = patch.multiple(server,
@@ -56,6 +57,7 @@ class HouseTests(unittest.TestCase):
     @unittest.skipUnless(QApplication, "Needs PyQt5")
     def test_remote_touch_and_readback(self):
         self.app = QApplication.instance() or QApplication([])
+        self.state["kidMode"] = True
         http = server.ThreadingHTTPServer(("127.0.0.1", 0), server.SmartThermostatHandler)
         self.addCleanup(http.server_close)
         self.addCleanup(http.shutdown)
@@ -99,6 +101,7 @@ class HouseTests(unittest.TestCase):
         page.fans["on"].click()
         wait()
         self.assertEqual(self.state["fan"], "on")
+        self.assertTrue(self.state["kidMode"])
         self.assertEqual(local.thermostat, {"targetTemp": 66})
         self.outputs.assert_called()
         self.sync.assert_not_called()
@@ -187,3 +190,40 @@ class HouseTests(unittest.TestCase):
         self.assertEqual(page.tile_active, 0)
         self.assertIsNone(page.rows.itemAt(1).widget().readings)
         self.assertFalse(page.tile_queue)
+
+    def test_kid_mode_does_not_override_separate_locks_or_send_sync(self):
+        self.state["kidMode"] = True
+        for secure, label in ((True, "Security Lock active"), (False, "Guest Lock active")):
+            with patch.object(server, "_screen_lock_status_payload",
+                              return_value={"locked": True, "securityLocked": secure}):
+                result = server._house_panel(dict(id=server._HOUSE_ID, action="target", value=70))
+                self.assertEqual(result["locked"], label)
+        self.outputs.assert_not_called()
+        with patch.object(server, "_sync_status_payload", return_value={"active": True}):
+            result = self.schedule_sync({"targetTemp": 72})
+            self.assertFalse(result["queued"])
+            self.assertEqual(result["reason"], "kid-mode")
+        result = server._call_ha_sync_thermostat_services("", "", ["climate.office"], mode="cool")
+        self.assertEqual(result["count"], 0)
+        self.assertIn("Kid Mode", result["error"])
+
+    @unittest.skipUnless(QApplication, "Needs PyQt5")
+    def test_kid_source_house_is_read_only(self):
+        self.app = QApplication.instance() or QApplication([])
+        local = main.AppState(Mock())
+        local.thermostat = {"kidMode": True}
+        page = main.HouseScreen(local)
+        self.addCleanup(page.close)
+        jobs = []
+        page.run_async = lambda *args: jobs.append(args)
+        page.show()
+        self.app.processEvents()
+        jobs.clear()
+        page.select(dict(id="remote", name="Office", host="192.168.1.101", port=8080))
+        jobs.pop()[2](server._house_panel({"id": server._HOUSE_ID}))
+        self.assertFalse(page.rail.isEnabled())
+        self.assertFalse(page.plus.isEnabled())
+        self.assertFalse(page.fans["on"].isEnabled())
+        for action, value in (("target", 72), ("fan", "on"), ("mode", "heat"), ("preset", "away")):
+            page.send(action, value)
+        self.assertEqual(jobs, [])

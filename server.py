@@ -16001,6 +16001,10 @@ def _call_ha_sync_thermostat_services(
     climate entities expose ``iha_panel_url`` so the source panel can address the
     destination directly and receive a real HTTP success/failure response.
     """
+    # Recheck at delivery in case Kid Mode began after Sync was armed.
+    if _read_thermostat_record()["thermostat"].get("kidMode"):
+        return {"ok": False, "error": "Kid Mode blocks outgoing Sync",
+                "synced": [], "skipped": [], "errors": [], "count": 0}
     wanted = _ordered_unique_entity_ids(entity_ids, {"climate"})
     if not wanted:
         return {"ok": True, "synced": [], "skipped": [], "errors": [], "count": 0}
@@ -16329,6 +16333,9 @@ def _schedule_armed_thermostat_sync(changes: dict) -> dict:
         return {"ok": False, "queued": False, "active": bool(status.get("active")), "error": "Nothing to sync"}
     if not status.get("active"):
         return {"ok": True, "queued": False, "active": False, "reason": "sync-not-armed"}
+
+    if _read_thermostat_record()["thermostat"].get("kidMode"):
+        return {"ok": True, "queued": False, "active": True, "reason": "kid-mode"}
 
     payload: dict[str, object] = {}
     mode = _sync_hvac_mode_for_ha(changes.get("mode", changes.get("hvacMode", changes.get("hvac_mode"))))
@@ -17380,8 +17387,10 @@ def _house_panel(payload):
         reason = ""
         if _thermal_protection_status().get("active"):
             reason = "Thermal protection active"
-        elif _screen_lock_status_payload()["locked"] or t.get("kidMode"):
-            reason = "Remote controls locked"
+        # Kid Mode limits the originating touchscreen. A receiving kids'
+        # thermostat still accepts House commands unless separately locked.
+        elif (screen_lock := _screen_lock_status_payload())["locked"]:
+            reason = "Security Lock active" if screen_lock.get("securityLocked") else "Guest Lock active"
         elif _intimacy_hold_is_active(t):
             reason = "Temperature hold active"
         if action != "status" and not reason:

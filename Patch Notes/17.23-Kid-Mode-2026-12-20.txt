@@ -1,0 +1,15 @@
+Smart Thermostat 17.23 | December 20, 2026
+
+Apply over 17.22, especially on the kids' thermostats. Restart the
+smart-thermostat-backend service on each updated unit. Reopen House
+after the restart so discovery can pick up the new panel instance.
+
+- An unrestricted touchscreen can change the temperature, mode, presets
+  and fan on a Kid Mode thermostat without turning Kid Mode off.
+- House remains read-only on a Kid Mode touchscreen. Outgoing thermostat
+  group Sync is blocked even if it was armed before Kid Mode started.
+- Guest Lock and Security Lock still block remote changes independently.
+  The popup identifies the specific lock. Holds and thermal protection
+  continue to apply.
+- House still assumes a trusted private LAN. Kid Mode restricts touchscreen
+  actions and group Sync. It does not authenticate network clients.
