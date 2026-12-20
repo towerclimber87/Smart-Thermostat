@@ -1,0 +1,15 @@
+Smart Thermostat 17.22 | December 20, 2026
+
+Apply over 17.21 and restart the native display service on the panels
+where you want the new tiles. No backend or Home Assistant changes.
+
+House tiles show Current and Set in Fahrenheit. The list reads each
+responding panel once on entry, again when returning from a remote dial
+or tapping Refresh, and once for newly discovered panels. These are
+snapshots. Routine discovery does not repeatedly read temperatures.
+
+Only two tile reads can run concurrently. Leaving the list clears queued
+reads and discards late replies. A failed read shows Unavailable until
+Refresh or the next visit. The existing selected dial still polls its
+one panel as before. The existing background presence check remains
+in place so House can appear when a second panel comes online.

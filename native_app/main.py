@@ -5670,11 +5670,11 @@ def open_alarm_entity_picker(owner, run, on_saved, still_allowed):
     run("alarm-assign-load", lambda: state.api.post("/api/ha/entities", payload, timeout=12), loaded, failed)
 
 
-def house_request(peer, action, value):
+def house_request(peer, action, value, *, timeout=4):
     # Direct numeric address, no browser proxy, redirects, or HA credentials.
     import http.client
     import json
-    connection = http.client.HTTPConnection(peer["host"], peer["port"], timeout=4)
+    connection = http.client.HTTPConnection(peer["host"], peer["port"], timeout=timeout)
     try:
         body = json.dumps(dict(id=peer["id"], action=action, value=value))
         connection.request("POST", "/api/house/panel", body, {"Content-Type": "application/json"})
@@ -5705,6 +5705,9 @@ class HouseScreen(Page):
 
     def __init__(self, state):
         super().__init__(state)
+        self.tile_queue = []
+        self.tile_active = 0
+        self.snapshots = {}
         self.generation = 0
         self.peer = None
         self.busy = False
@@ -5732,14 +5735,14 @@ class HouseScreen(Page):
         rows = QWidget()
         self.rows = QGridLayout(rows)
         self.rows.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-        self.rows.setContentsMargins(0, 26, 0, 10)
+        self.rows.setContentsMargins(0, 12, 0, 8)
         self.rows.setSpacing(18)
         scroll.setWidget(rows)
         rows.setAutoFillBackground(False)
         QScroller.grabGesture(scroll.viewport(), QScroller.LeftMouseButtonGesture)
         listing.addWidget(scroll)
         reload_button = RoundButton("Refresh", min_h=52)
-        reload_button.clicked.connect(self.refresh)
+        reload_button.clicked.connect(self.reload_tiles)
         listing.addWidget(reload_button, 0, Qt.AlignCenter)
 
         overlay = QWidget()
@@ -5806,6 +5809,7 @@ class HouseScreen(Page):
         self.show_list()
 
     def hideEvent(self, event):
+        self.tile_queue.clear()
         self.generation += 1
         self.idle.stop()
         self.poll_timer.stop()
@@ -5813,13 +5817,57 @@ class HouseScreen(Page):
         super().hideEvent(event)
 
     def show_list(self):
+        self.tile_queue.clear()
         self.generation += 1
         self.peer = self.pending = None
         self.busy = False
         self.stack.setCurrentIndex(0)
         self.summary.setText("House thermostats" if getattr(self, "peers", []) else "Finding thermostats…")
         self.poll_timer.start(6000)
+        self.reload_tiles()
+
+    def reload_tiles(self):
+        # Discovery may have cached an address while House was hidden.
+        # Only read temperatures from the freshly confirmed list.
+        # Recount jobs in case thermal protection discarded an earlier callback.
+        self.tile_active = sum(job.startswith("house-tile-") for job in self._async_jobs)
+        self.snapshots = {}
+        self.tile_queue.clear()
+        for i in range(self.rows.count()):
+            self.rows.itemAt(i).widget().set_readings(None)
         self.refresh()
+
+    def load_tiles(self):
+        # Called only by the visible list's discovery callback. Reuse this
+        # visit's readings across the usual six-second discovery scans.
+        for i, peer in enumerate(self.peers):
+            key = (peer["id"], peer["host"], peer["port"])
+            tile = self.rows.itemAt(i).widget()
+            tile.set_readings(self.snapshots.get(key))
+            if key not in self.snapshots:
+                self.snapshots[key] = None
+                self.tile_queue.append((peer, key))
+        self.pump_tiles()
+
+    def pump_tiles(self):
+        if not self.isVisible() or self.peer is not None:
+            return
+        while self.tile_queue and self.tile_active < 2:
+            peer, key = self.tile_queue.pop(0)
+            self.tile_active += 1
+            def finish(result, key=key, generation=self.generation, visit=self.snapshots):
+                self.tile_active -= 1
+                if generation == self.generation and visit is self.snapshots and self.isVisible():
+                    state = result["state"] if result else {}
+                    reading = (state.get("currentTemp"), state.get("targetTemp"))
+                    self.snapshots[key] = reading
+                    for index, current in enumerate(self.peers):
+                        if (current["id"], current["host"], current["port"]) == key:
+                            self.rows.itemAt(index).widget().set_readings(reading)
+                            break
+                self.pump_tiles()
+            self.run_async("house-tile", lambda p=peer: house_request(p, "status", None, timeout=1.5),
+                           finish, lambda _, done=finish: done(None))
 
     def populate(self, peers):
         if getattr(self, "peers", None) == peers:
@@ -5838,6 +5886,7 @@ class HouseScreen(Page):
             self.rows.addWidget(button, row, 4 - count + 2 * column, 1, 2)
 
     def select(self, peer):
+        self.tile_queue.clear()
         self.generation += 1
         self.peer = peer
         self.busy = False
@@ -5913,6 +5962,7 @@ class HouseScreen(Page):
             if not peer:
                 peers = result["peers"]
                 self.populate(peers)
+                self.load_tiles()
                 self.summary.setText("House thermostats" if peers else "No other thermostats found on this network")
                 return
             pending, self.pending = self.pending, None

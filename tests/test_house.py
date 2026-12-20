@@ -72,12 +72,18 @@ class HouseTests(unittest.TestCase):
         def wait():
             for _ in range(100):
                 QTest.qWait(15)
-                if not page.busy:
+                if not page.busy and not page.tile_active:
                     break
             self.assertFalse(page.busy)
 
         wait()
-        page.rows.itemAt(0).widget().click()
+        tile = page.rows.itemAt(0).widget()
+        self.assertEqual(tile.readings, (70, 74))
+        with patch.object(main, "house_request") as fetch:
+            page.refresh()
+            wait()
+            fetch.assert_not_called()
+        tile.click()
         wait()
         self.assertEqual(page.dial.target, 74)
         self.assertTrue(page.dial.isVisible())
@@ -96,6 +102,9 @@ class HouseTests(unittest.TestCase):
         self.assertEqual(local.thermostat, {"targetTemp": 66})
         self.outputs.assert_called()
         self.sync.assert_not_called()
+        page.show_list()
+        wait()
+        self.assertEqual(tile.readings[1], 71)
         expired = Mock()
         page.home.connect(expired)
         page.idle.start(20)
@@ -153,3 +162,28 @@ class HouseTests(unittest.TestCase):
                 window.close()
                 window.deleteLater()
                 self.app.processEvents()
+
+    @unittest.skipUnless(QApplication, "Needs PyQt5")
+    def test_tile_fetch_only_while_list_open(self):
+        self.app = QApplication.instance() or QApplication([])
+        page = main.HouseScreen(main.AppState(Mock()))
+        self.addCleanup(page.close)
+        peers = [dict(host=f"192.168.1.{i}", port=8080, id=str(i), name="Room") for i in range(1, 5)]
+        jobs = []
+        page.run_async = lambda *args: jobs.append(args)
+        page.populate(peers)
+        self.assertFalse(jobs)
+        page.show()
+        self.app.processEvents()
+        jobs.pop()[2]({"peers": peers})
+        self.assertEqual(len(jobs), 2)
+        jobs.pop(0)[3]("timeout")
+        self.assertEqual(page.rows.itemAt(0).widget().readings, (None, None))
+        self.assertEqual(len(jobs), 2)
+        page.hide()
+        for job in list(jobs):
+            job[2]({"state": {"currentTemp": 69, "targetTemp": 73}})
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(page.tile_active, 0)
+        self.assertIsNone(page.rows.itemAt(1).widget().readings)
+        self.assertFalse(page.tile_queue)

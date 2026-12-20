@@ -586,14 +586,23 @@ class HouseTile(RoundButton):
         super().__init__()
         self.name, self.address = peer["name"], peer["host"]
         self.setAccessibleName(f"{self.name} {self.address}")
-        self.setFixedSize(218, 194)
+        self.setFixedSize(218, 238)
+        self.readings = None
+
+    def set_readings(self, readings):
+        if self.readings == readings:
+            return
+        self.readings = readings
+        current, target = readings or (None, None)
+        self.setAccessibleDescription(f"Current {fmt_temp(current)}, Set {fmt_temp(target)} Fahrenheit")
+        self.update()
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         if self.isDown():
             p.translate(0, 3)
-        surface = QRectF(3, 3, 212, 184)
+        surface = QRectF(3, 3, 212, 228)
         paint_glass(p, surface, 26, strong=True)
         accent = QColor("#53deff" if original_theme() else "#96f4da")
         if self.isDown() or self.hasFocus():
@@ -632,7 +641,24 @@ class HouseTile(RoundButton):
         p.drawText(QRectF(10, 119, 198, 30), Qt.AlignCenter, text)
         p.setPen(QColor("#d2e7ed"))
         p.setFont(font(11, QFont.DemiBold))
-        p.drawText(QRectF(10, 148, 198, 24), Qt.AlignCenter, self.address)
+        p.drawText(QRectF(10, 145, 198, 24), Qt.AlignCenter, self.address)
+        p.setPen(QPen(QColor(213, 243, 240, 55), 1))
+        p.drawLine(20, 173, 198, 173)
+        p.drawLine(109, 182, 109, 220)
+        if self.readings == (None, None):
+            p.setPen(QColor("#d2e7ed"))
+            p.drawText(QRectF(6, 176, 206, 50), Qt.AlignCenter, "Unavailable")
+            return
+        current, target = self.readings or (None, None)
+        for x, label, value, color in ((9, "Current", current, QColor("#ffffff")),
+                                       (109, "Set", target, accent)):
+            p.setPen(QColor("#d2e7ed"))
+            p.setFont(font(10, QFont.DemiBold))
+            p.drawText(QRectF(x, 177, 100, 20), Qt.AlignCenter, label)
+            p.setPen(color)
+            p.setFont(font(16, QFont.Bold))
+            text = f"{float(value):.1f}".removesuffix(".0") + "°" if value is not None else "…"
+            p.drawText(QRectF(x, 195, 100, 30), Qt.AlignCenter, text)
 
 
 class GlassNavButton(RoundButton):
