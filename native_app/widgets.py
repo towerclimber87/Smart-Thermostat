@@ -580,6 +580,61 @@ class SectionTitle(QLabel):
             self.setText(f"<span style='color:#a9ebd9; letter-spacing:2px; font-size:11px; font-weight:700'>{eyebrow}</span><br><span style='font-size:34px; font-weight:700; color:#ffffff'>{title}</span>")
 
 
+class HouseTile(RoundButton):
+    """One touch target for the dial, panel name and network address."""
+    def __init__(self, peer):
+        super().__init__()
+        self.name, self.address = peer["name"], peer["host"]
+        self.setAccessibleName(f"{self.name} {self.address}")
+        self.setFixedSize(218, 194)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        if self.isDown():
+            p.translate(0, 3)
+        surface = QRectF(3, 3, 212, 184)
+        paint_glass(p, surface, 26, strong=True)
+        accent = QColor("#53deff" if original_theme() else "#96f4da")
+        if self.isDown() or self.hasFocus():
+            p.setPen(QPen(accent, 2))
+            p.drawRoundedRect(surface, 26, 26)
+        p.save()
+        p.translate(109, 66)
+        lens = QRadialGradient(-12, -20, 78)
+        lens.setColorAt(0, QColor("#355963"))
+        lens.setColorAt(0.75, QColor("#102630"))
+        lens.setColorAt(1, QColor("#071620"))
+        p.setPen(QPen(QColor(214, 248, 245, 145), 2))
+        p.setBrush(lens)
+        p.drawEllipse(QPointF(), 46, 46)
+        p.setBrush(Qt.NoBrush)
+        arc = QRectF(-36, -36, 72, 72)
+        p.setPen(QPen(QColor(154, 195, 208, 90), 4, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(arc, 225*16, -270*16)
+        p.setPen(QPen(accent, 4, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(arc, 225*16, -180*16)
+        p.setPen(QPen(QColor("#eefbff"), 3, Qt.SolidLine, Qt.RoundCap))
+        tube = QPainterPath(QPointF(-5, 5))
+        tube.lineTo(-5, -13)
+        tube.cubicTo(-5, -20, 5, -20, 5, -13)
+        tube.lineTo(5, 5)
+        tube.cubicTo(17, 15, -17, 23, -5, 5)
+        p.drawPath(tube)
+        p.setPen(QPen(accent, 3, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(0, -5, 0, 11)
+        p.setBrush(accent)
+        p.drawEllipse(QPointF(0, 11), 2, 2)
+        p.restore()
+        p.setPen(QColor("#ffffff"))
+        p.setFont(font(14, QFont.Bold))
+        text = p.fontMetrics().elidedText(self.name, Qt.ElideRight, 194)
+        p.drawText(QRectF(10, 119, 198, 30), Qt.AlignCenter, text)
+        p.setPen(QColor("#d2e7ed"))
+        p.setFont(font(11, QFont.DemiBold))
+        p.drawText(QRectF(10, 148, 198, 24), Qt.AlignCenter, self.address)
+
+
 class GlassNavButton(RoundButton):
     """Keep the original QPushButton signals, release tolerance and lock path."""
     def refresh(self):
@@ -743,12 +798,30 @@ class NavBar(QWidget):
         left = max(shell.left() + 25, x - half - 17)
         right = min(shell.right() - 25, x + half + 17)
         bottom, peak = shell.bottom() - 2, shell.top() + 1
-        path = QPainterPath(QPointF(left, bottom))
-        left_run = max(1.0, x - 20 - left)
-        right_run = max(1.0, right - x - 20)
-        path.cubicTo(QPointF(left + left_run*0.50, bottom), QPointF(left + left_run*0.40, peak), QPointF(x-20, peak))
-        path.lineTo(x+20, peak)
-        path.cubicTo(QPointF(right - right_run*0.40, peak), QPointF(right - right_run*0.50, bottom), QPointF(right, bottom))
+        # Follow the rounded end cap when the first or last visible
+        # tab is selected, including Room when House is hidden.
+        visible = [button for button in self.buttons.values() if not button.isHidden()]
+        if not visible or btn.isHidden():
+            return
+        diameter = bottom - peak
+        if btn is visible[0]:
+            cap = QRectF(shell.left()+1, peak, diameter, diameter)
+            left = cap.center().x()
+            path = QPainterPath(QPointF(left, bottom))
+            path.arcTo(cap, -90, -180)
+        else:
+            path = QPainterPath(QPointF(left, bottom))
+            run = max(1.0, x - 20 - left)
+            path.cubicTo(left + run*0.50, bottom, left + run*0.40, peak, x-20, peak)
+        if btn is visible[-1]:
+            cap = QRectF(shell.right()-1-diameter, peak, diameter, diameter)
+            right = cap.center().x()
+            path.lineTo(right, peak)
+            path.arcTo(cap, 90, -180)
+        else:
+            path.lineTo(x+20, peak)
+            run = max(1.0, right - x - 20)
+            path.cubicTo(right - run*0.40, peak, right - run*0.50, bottom, right, bottom)
         shell_path = QPainterPath()
         shell_path.addRoundedRect(shell, shell.height()/2, shell.height()/2)
         p.setClipPath(shell_path)

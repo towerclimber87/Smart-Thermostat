@@ -120,6 +120,20 @@ class HouseTests(unittest.TestCase):
                 self.app.processEvents()
                 house = window.pages["House"]
                 button = window.header.nav.buttons["House"]
+                self.assertTrue(button.isHidden())
+                window.house_scan_result({"peers": []})
+                self.assertTrue(button.isHidden())
+                peers = [dict(name="Bedroom Nest", host="192.168.1.116")]
+                window.house_scan_result({"peers": peers})
+                self.app.processEvents()
+                self.assertTrue(button.isVisible())
+                window.house_scan_result({"peers": []})
+                self.assertTrue(button.isVisible())
+                window.house_scan_result({"peers": []})
+                self.assertTrue(button.isHidden())
+                self.assertTrue(window.header.nav.buttons["Room"].isVisible())
+                window.house_scan_result({"peers": peers})
+                self.app.processEvents()
                 QTest.mouseClick(button, main.Qt.LeftButton)
                 self.app.processEvents()
                 self.assertTrue(house.isVisible())

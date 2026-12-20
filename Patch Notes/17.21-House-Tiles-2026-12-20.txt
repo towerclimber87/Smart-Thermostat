@@ -1,0 +1,13 @@
+Smart Thermostat 17.21 | December 20, 2026
+
+Apply over 17.20, keeping the folders intact. Restart the native display
+service on each updated panel. There is no backend or settings change.
+
+- House starts hidden. The display checks for other responding 17.20+
+  panels on startup and every 15 seconds outside House. Two consecutive
+  empty or failed scans hide House. While browsing House the tab stays
+  in place until you leave or the existing 30-second idle return runs.
+- Room and the other existing tabs remain available as before.
+- Rounded navigation highlights follow the first and last visible tabs.
+- Centered thermostat tiles display a dial icon, name and IP address.
+  Tap anywhere on a tile to open the existing remote controls.

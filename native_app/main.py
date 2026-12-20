@@ -146,6 +146,7 @@ from widgets import (
     GlassPanel,
     GlassModeRail,
     HoldCard,
+    HouseTile,
     IconCircle,
     LightCard,
     KeypadButton,
@@ -5729,9 +5730,10 @@ class HouseScreen(Page):
         scroll.setStyleSheet("QScrollArea {background:transparent; border:none;}")
         scroll.viewport().setAutoFillBackground(False)
         rows = QWidget()
-        self.rows = QVBoxLayout(rows)
-        self.rows.setAlignment(Qt.AlignTop)
-        self.rows.setSpacing(12)
+        self.rows = QGridLayout(rows)
+        self.rows.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        self.rows.setContentsMargins(0, 26, 0, 10)
+        self.rows.setSpacing(18)
         scroll.setWidget(rows)
         rows.setAutoFillBackground(False)
         QScroller.grabGesture(scroll.viewport(), QScroller.LeftMouseButtonGesture)
@@ -5815,8 +5817,7 @@ class HouseScreen(Page):
         self.peer = self.pending = None
         self.busy = False
         self.stack.setCurrentIndex(0)
-        self.summary.setText("Finding thermostats…")
-        self.populate([])
+        self.summary.setText("House thermostats" if getattr(self, "peers", []) else "Finding thermostats…")
         self.poll_timer.start(6000)
         self.refresh()
 
@@ -5825,12 +5826,16 @@ class HouseScreen(Page):
             return
         self.peers = peers
         while self.rows.count():
-            self.rows.takeAt(0).widget().deleteLater()
-        for peer in peers:
-            name = peer["name"].replace("&", "&&")
-            button = RoundButton(f"{name}    ·    {peer['host']}", min_h=74)
+            old = self.rows.takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
+        # Two grid columns per tile center a partial final row.
+        for index, peer in enumerate(peers):
+            row, column = divmod(index, 4)
+            count = min(4, len(peers) - row * 4)
+            button = HouseTile(peer)
             button.clicked.connect(lambda _, p=peer: self.select(p))
-            self.rows.addWidget(button)
+            self.rows.addWidget(button, row, 4 - count + 2 * column, 1, 2)
 
     def select(self, peer):
         self.generation += 1
@@ -22357,6 +22362,12 @@ class MainWindow(Background):
             "Room": RoomScreen(self.s),
             "House": HouseScreen(self.s),
         }
+        self.header.nav.buttons["House"].hide()
+        self.house_misses = 0
+        self.house_scan = QTimer(self)
+        self.house_scan.timeout.connect(self.check_house_peers)
+        self.house_scan.start(15000)
+        QTimer.singleShot(1500, self.check_house_peers)
         self.pages["House"].home.connect(lambda: self.set_page("Thermostat", force=True))
         self.pages["Thermostat"].attach_quick_controls(self.sync_button, self.intimacy_button)
         for name, page in self.pages.items():
@@ -24171,6 +24182,29 @@ class MainWindow(Background):
             self._auto_nav_audio_state_at = time.monotonic()
 
         page.run_async("audio-auto-nav-poll", lambda: self.s.api.post("/api/ha/media/states", payload), done, failed)
+
+    def check_house_peers(self):
+        if self.current_name == "House" or getattr(self, "_thermal_protection_active", False):
+            return
+        self.run_async("house-discovery", lambda: self.s.api.get("/api/house/peers", timeout=3),
+                       self.house_scan_result, lambda _: self.house_scan_result({}))
+
+    def house_scan_result(self, result):
+        # Never move a tab under a finger while its panel is open.
+        if self.current_name == "House":
+            return
+        peers = result.get("peers") or []
+        self.house_misses = 0 if peers else self.house_misses + 1
+        if not peers and self.house_misses < 2:
+            return
+        nav = self.header.nav
+        button = nav.buttons["House"]
+        if button.isHidden() == bool(peers):
+            button.setVisible(bool(peers))
+            nav.layout().activate()
+            nav.updateGeometry()
+            nav.update()
+        self.pages["House"].populate(peers)
 
     def check_auto_navigation(self):
         if self.current_name == "House":
