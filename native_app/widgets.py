@@ -675,16 +675,6 @@ class GlassNavButton(RoundButton):
     def refresh_theme(self):
         self.refresh()
 
-    def focusInEvent(self, event):
-        self._keyboard_focus = event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason, Qt.ShortcutFocusReason)
-        super().focusInEvent(event)
-        self.update()
-
-    def focusOutEvent(self, event):
-        self._keyboard_focus = False
-        super().focusOutEvent(event)
-        self.update()
-
     def paintEvent(self, event):
         if original_theme():
             return QPushButton.paintEvent(self, event)
@@ -760,10 +750,6 @@ class GlassNavButton(RoundButton):
         p.setFont(font(9, QFont.Bold if active else QFont.DemiBold))
         p.setPen(color)
         p.drawText(QRectF(2, y + 28, rect.width()-4, 20), Qt.AlignCenter, self.text())
-        if enabled and self.hasFocus() and getattr(self, "_keyboard_focus", False):
-            p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(T.TEXT, 1.2, Qt.DashLine))
-            p.drawRoundedRect(rect.adjusted(7, 4, -7, -3), 18, 18)
 
 
 class NavBar(QWidget):

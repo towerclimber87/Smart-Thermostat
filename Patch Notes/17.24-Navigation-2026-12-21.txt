@@ -1,0 +1,7 @@
+Smart Thermostat 17.24 | December 21, 2026
+
+Apply over 17.23 and restart the native touchscreen app.
+
+Removed the dotted keyboard focus border from all six glass navigation
+tabs. The selected page keeps its illuminated highlight. Keyboard and
+touch navigation still work, but keyboard focus has no separate outline.
