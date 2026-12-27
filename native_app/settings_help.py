@@ -9,23 +9,34 @@ GROUPS = {
         "Heating, cooling, comfort, equipment protection and sensors.",
         ("Auto Away / Home", "Range", "Safety / Mode Switches",
          "Changeover / Fan", "Temperature Differential", "Minimum Runtime",
-         "Internal / External Sources", "Doors / Comfort Pause", "Outside Temperature"),
+         "Internal / External Sources"),
     ),
     "screen": (
         "Screen Settings",
         "Display, screen behavior, security codes and thermostat name.",
         ("Screen Settings", "Security Codes", "Thermostat Unit"),
     ),
+    "home_assistant": (
+        "Home Assistant",
+        "Manage the connection and Home Assistant device assignments.",
+        ("Home Assistant Connection", "Doors / Comfort Pause", "Outside Temperature",
+         "Person Tracking", "Device Internet", "Alexa Lockout"),
+    ),
     "features": (
         "Features",
         "Optional smart-home and family features.",
-        ("Kid Mode", "Family Center Application", "Jarvis", "Device Internet",
-         "Alexa Lockout", "Intimacy Hold", "Person Tracking"),
+        ("Kid Mode", "Family Center Application", "Jarvis", "Intimacy Hold"),
     ),
 }
 
 # UI title, short description, and explanatory popup. Stable IDs are unchanged.
 SECTIONS = {
+    "Home Assistant Connection": (
+        "Connection", "Enter the server address and long-lived access token.",
+        "Connect this panel to your Home Assistant server. Test Connection verifies the address and token "
+        "without changing saved settings. Save Connection verifies and saves them. Leave the token blank "
+        "to retain the existing one when the server address is unchanged. The token is never displayed."
+    ),
     "Auto Away / Home": (
         "Auto Away / Home", "Save energy when the selected people are away.",
         "Choose the people whose Home Assistant presence determines whether the home is occupied. "

@@ -1,0 +1,41 @@
+Smart Thermostat v17.26 — Home Assistant and two-second device assignment
+December 27, 2026
+
+Cumulative changed-files-only patch for v17.24 or v17.25.
+
+Comfort Setup:
+- New Home Assistant category: Connection, Doors / Comfort Pause, Outside
+  Temperature, Person Tracking, Device Internet and Alexa Lockout.
+- Connection includes editable URL, masked long-lived access token, secure
+  touchscreen keyboard, Test Connection and Save Connection. The existing
+  verified connection API is available to the local native client; remote
+  access retains its temporary config-portal gate. Existing URL/token and
+  assignment keys are unchanged.
+- Person Tracking is no longer under Features. HVAC source configuration,
+  Auto Away / Home and display/security settings retain their prior locations.
+
+Device assignment:
+- Standard two-second hold on all existing main-screen assignment targets:
+  Doors, Alarmo, outdoor weather, blinds, lights, room controls, primary audio
+  media player, audio number controls and TV/Projector/Sub/Surround.
+- First assignment and reassignment use the same threshold. Empty operational
+  tiles no longer open assignment on a short tap. Assigned normal taps retain
+  their control actions. Alarmo retains the Settings PIN and release guard
+  to prevent the original touchscreen gesture acting on the keypad.
+- On RGB lights, hold the name/card to reassign; the existing RGB power-icon
+  shortcut is preserved. The slider and blind preview retain drag operation.
+- Device pickers use the existing searchable entity list; added search to
+  the people, Alexa, thermostat/house sync and audio group selection lists.
+  Explicit Choose buttons inside Settings remain normal tap targets.
+- No configuration migrations or renamed keys. No data or credentials are
+  included in the patch.
+
+Verification: all 84 automated tests passed in the native Qt offscreen runtime,
+including two-second timers, weather/picker search, no short-tap assignment,
+and connection testing/saving with unrelated configuration preserved.
+Physical touchscreen and live Home Assistant hardware have not been tested.
+
+Install by extracting over the existing application directory after taking a
+backup. Restart the smart-thermostat-backend.service then
+smart-thermostat-native.service when convenient. Do not delete panel-config.json,
+thermostat state, or other unit data. No configuration import/reset is required.

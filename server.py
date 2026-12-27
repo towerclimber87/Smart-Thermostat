@@ -17538,7 +17538,7 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
             include_config = str((query.get("include_config") or [""])[0]).strip().lower() in {"1", "true", "yes", "on"}
             return _json(self, 200, _assistant_status_payload(include_config=include_config))
         if path == "/api/ha/connection":
-            if not _config_web_portal_active(touch=True):
+            if not _request_client_is_loopback(self) and not _config_web_portal_active(touch=True):
                 return _json(self, 403, {"ok": False, "error": "The temporary config portal is closed."})
             return _json(self, 200, _ha_connection_settings_payload())
         if path == "/api/settings/web":
@@ -17638,7 +17638,7 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                 return _json(self, 200 if result.get("ok") else 409 if result.get("stale") else 400, result)
 
             if path == "/api/ha/connection":
-                if not _config_web_portal_active(touch=True):
+                if not _request_client_is_loopback(self) and not _config_web_portal_active(touch=True):
                     return _json(self, 403, {"ok": False, "error": "The temporary config portal is closed."})
                 try:
                     result = _ha_connection_settings_save(payload)

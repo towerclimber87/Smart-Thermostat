@@ -1596,11 +1596,14 @@ class ThermostatDial(QWidget):
             self.update()
 
 
+DEVICE_ASSIGN_HOLD_MS = 2000
+
+
 class HoldCard(GlassPanel):
     clicked = pyqtSignal()
     held = pyqtSignal()
 
-    def __init__(self, parent=None, hold_ms: int = 650, dashed: bool = False):
+    def __init__(self, parent=None, hold_ms: int = DEVICE_ASSIGN_HOLD_MS, dashed: bool = False):
         super().__init__(parent, radius=24, dashed=dashed)
         self.setCursor(Qt.PointingHandCursor)
         self._held_fired = False
@@ -1609,6 +1612,7 @@ class HoldCard(GlassPanel):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(hold_ms)
+        self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._fire_hold)
 
     def _fire_hold(self):
@@ -1624,7 +1628,7 @@ class HoldCard(GlassPanel):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if getattr(self, "hold_on_release", False) and not self.rect().contains(event.pos()):
+        if self._timer.isActive() and not self.rect().contains(event.pos()):
             self._timer.stop()
             self._press_started_inside = False
             self._held_fired = True  # cancel the tap too
@@ -1660,6 +1664,7 @@ class RoomControlCard(HoldCard):
     def __init__(self, control: dict, parent=None):
         super().__init__(parent, dashed=not bool(control.get("haEntityId")))
         self.control = control
+        self.setToolTip("Hold 2 seconds to assign or reassign this entry")
         # The Room page is designed for a 6 x 3 grid on the 10.1" panel.
         # Keep cards compact enough to avoid overlap while still scaling up
         # when the window has more space.
@@ -1973,6 +1978,7 @@ class LightCard(HoldCard):
         # still leaving normal quick taps available for simple on/off toggles.
         self._power_timer.setInterval(260)
         self._power_timer.timeout.connect(self._fire_power_hold)
+        self.setToolTip("Hold the light name or card for 2 seconds to assign. Hold an assigned RGB power icon for color.")
 
     def _power_rect(self) -> QRectF:
         w = float(self.width())
@@ -2052,12 +2058,17 @@ class LightCard(HoldCard):
     def _fire_power_hold(self):
         self._power_held = True
         self._power_pressed = False
-        self.colorRequested.emit(self.light)
+        if not self.light.get("haEntityId") or not self.light.get("colorSupported"):
+            self.held.emit()
+        else:
+            self.colorRequested.emit(self.light)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton and self._power_hit_rect().contains(QPointF(event.pos())):
             self._power_pressed = True
             self._power_held = False
+            self._power_timer.setTimerType(Qt.PreciseTimer)
+            self._power_timer.setInterval(260 if self.light.get("haEntityId") and self.light.get("colorSupported") else DEVICE_ASSIGN_HOLD_MS)
             self._power_timer.start()
             event.accept()
             return

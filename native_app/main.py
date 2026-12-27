@@ -147,7 +147,7 @@ from widgets import (
     EntityPickerDialog,
     GlassPanel,
     GlassModeRail,
-    HoldCard,
+    HoldCard, DEVICE_ASSIGN_HOLD_MS,
     HouseTile,
     IconCircle,
     LightCard,
@@ -994,12 +994,13 @@ class ScheduleClockButton(QPushButton):
 class HoldLabel(QLabel):
     held = pyqtSignal()
 
-    def __init__(self, text: str = "", hold_ms: int = 700, parent=None):
+    def __init__(self, text: str = "", hold_ms: int = DEVICE_ASSIGN_HOLD_MS, parent=None):
         super().__init__(text, parent)
         self._hold_fired = False
         self._hold_timer = QTimer(self)
         self._hold_timer.setSingleShot(True)
         self._hold_timer.setInterval(hold_ms)
+        self._hold_timer.setTimerType(Qt.PreciseTimer)
         self._hold_timer.timeout.connect(self._fire_hold)
         self.setCursor(Qt.PointingHandCursor)
 
@@ -1012,6 +1013,11 @@ class HoldLabel(QLabel):
             self._hold_fired = False
             self._hold_timer.start()
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._hold_timer.isActive() and not self.rect().contains(event.pos()):
+            self._hold_timer.stop()
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if self._hold_timer.isActive():
@@ -1217,13 +1223,14 @@ class CoverArtLabel(QLabel):
 class HoldRoundButton(RoundButton):
     held = pyqtSignal()
 
-    def __init__(self, *args, hold_ms: int = 700, **kwargs):
+    def __init__(self, *args, hold_ms: int = DEVICE_ASSIGN_HOLD_MS, **kwargs):
         super().__init__(*args, **kwargs)
         self._hold_fired = False
         self._direct_touch_hold_active = False
         self._hold_timer = QTimer(self)
         self._hold_timer.setSingleShot(True)
         self._hold_timer.setInterval(hold_ms)
+        self._hold_timer.setTimerType(Qt.PreciseTimer)
         self._hold_timer.timeout.connect(self._fire_hold)
 
     def _fire_hold(self):
@@ -1283,7 +1290,7 @@ class ModernAudioButton(QAbstractButton):
     """Smooth vector-icon audio tile used for presets and assignable controls."""
     held = pyqtSignal()
 
-    def __init__(self, icon_key: str, label: str, *, active: bool = False, kind: str = "normal", min_h: int = 76, hold_ms: int = 700, holdable: bool = False, parent=None):
+    def __init__(self, icon_key: str, label: str, *, active: bool = False, kind: str = "normal", min_h: int = 76, hold_ms: int = DEVICE_ASSIGN_HOLD_MS, holdable: bool = False, parent=None):
         super().__init__(parent)
         self.icon_key = str(icon_key or "")
         self.label_text = str(label or "")
@@ -1301,6 +1308,7 @@ class ModernAudioButton(QAbstractButton):
         self._hold_timer = QTimer(self)
         self._hold_timer.setSingleShot(True)
         self._hold_timer.setInterval(max(250, int(hold_ms)))
+        self._hold_timer.setTimerType(Qt.PreciseTimer)
         self._hold_timer.timeout.connect(self._fire_hold)
         self.setCursor(Qt.PointingHandCursor)
         self.setMinimumHeight(int(min_h))
@@ -3980,6 +3988,25 @@ class SecretMiniTextKeyboardDialog(MiniTextKeyboardDialog):
         return None
 
 
+class HAConnectionKeyboard(FamilyCenterTextKeyboardDialog):
+    def __init__(self, title, value, secret, parent):
+        self.secret = secret
+        super().__init__(title, value, parent)
+        self.setFixedSize(700, 460)
+
+    def refresh(self):
+        if self.secret:
+            self.display.setText("•" * min(len(self.result_text), 42) if self.result_text else "Enter token")
+        else:
+            # Elide the start of very long server addresses without losing characters.
+            self.display.setText(self.result_text[-65:] or "Enter server URL")
+
+    def add_char(self, ch):
+        if len(self.result_text) < (4096 if self.secret else 2048):
+            self.result_text += ch
+            self.refresh()
+
+
 class ScheduleEditDialog(QDialog):
     saved = pyqtSignal(dict)
     peopleLoaded = pyqtSignal(object)
@@ -5992,6 +6019,157 @@ class HouseScreen(Page):
                        self.s.api.get("/api/house/peers", timeout=3), received, failed)
 
 
+def open_outdoor_temperature_picker(self, load_entities, run_write, on_saved):
+    if getattr(self, "_outdoor_temp_entities_loading", False):
+        return
+    ha = self.s.ha()
+    stored = copy.deepcopy(ha.get("weatherAvailableEntities") or [])
+    existing = ha.get("outdoorTempEntity") or ha.get("weatherEntity")
+    if isinstance(existing, dict):
+        stored.insert(0, copy.deepcopy(existing))
+    button = getattr(self, "outdoor_source_choose_button", None)
+    self._outdoor_temp_entities_loading = True
+    if button is not None:
+        button.setEnabled(False)
+        button.setText("Loading…")
+
+    def restore_button():
+        self._outdoor_temp_entities_loading = False
+        button = getattr(self, "outdoor_source_choose_button", None)
+        if button is not None:
+            button.setEnabled(True)
+            button.setText("Choose HA")
+
+    def open_picker(live_entities: list[dict], load_error: str = ""):
+        restore_button()
+        if not self.isVisible() or getattr(self, "screen_control_locked", lambda: False)():
+            return
+        by_id: dict[str, dict] = {}
+        for item in list(stored) + list(live_entities or []):
+            if not isinstance(item, dict):
+                continue
+            eid = str(item.get("entityId") or item.get("entity_id") or "").strip()
+            if not eid:
+                continue
+            domain = str(item.get("domain") or (eid.split(".", 1)[0] if "." in eid else "") or "sensor")
+            if domain not in {"weather", "sensor"}:
+                continue
+            record = copy.deepcopy(item)
+            record.update({
+                "entityId": eid,
+                "name": str(item.get("name") or item.get("friendly_name") or eid),
+                "domain": domain,
+                "unitOfMeasurement": item.get("unitOfMeasurement") or item.get("unit_of_measurement") or "",
+            })
+            by_id[eid] = record
+        entities = list(by_id.values())
+        if not entities:
+            detail = f"\n\n{load_error}" if load_error else ""
+            QMessageBox.warning(self, "Outside Temperature", "No Home Assistant sensor/weather entries found." + detail)
+            return
+
+        dlg = EntityPickerDialog("Choose Outside Temperature", entities, self)
+        current_id = str((existing or {}).get("entityId") or "") if isinstance(existing, dict) else ""
+        for row in range(dlg.list.count()):
+            item = dlg.list.item(row)
+            if (item.data(Qt.UserRole) or {}).get("entityId") == current_id:
+                dlg.list.setCurrentItem(item)
+                break
+
+        def apply(e):
+            eid = str(e.get("entityId") or e.get("entity_id") or "").strip()
+            if not eid:
+                return
+            source = next(
+                (item for item in entities if str(item.get("entityId") or item.get("entity_id") or "").strip() == eid),
+                {},
+            )
+            merged = copy.deepcopy(source)
+            merged.update(e if isinstance(e, dict) else {})
+            domain = str(merged.get("domain") or (eid.split(".", 1)[0] if "." in eid else "sensor"))
+            selected = {
+                "entityId": eid,
+                "name": str(merged.get("name") or merged.get("friendly_name") or eid),
+                "domain": domain,
+                "unitOfMeasurement": str(merged.get("unitOfMeasurement") or merged.get("unit_of_measurement") or ""),
+            }
+
+            ha_config = self.s.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
+            previous = {
+                key: copy.deepcopy(ha_config.get(key))
+                for key in ("outdoorTempEntity", "weatherEntity", "weatherAvailableEntities")
+            }
+            previous_thermostat = {
+                key: (key in self.s.thermostat, copy.deepcopy(self.s.thermostat.get(key)))
+                for key in ("outdoorTempSource", "outdoorTempSourceName")
+            }
+
+            ha_config["outdoorTempEntity"] = selected
+            if domain == "weather":
+                ha_config["weatherEntity"] = selected
+            ha_config["weatherAvailableEntities"] = [selected] + [
+                copy.deepcopy(item)
+                for item in entities
+                if isinstance(item, dict) and str(item.get("entityId") or "") != eid
+            ]
+            changes = {
+                "outdoorTempSource": "home-assistant",
+                "outdoorTempSourceName": selected["name"],
+            }
+            self.s.thermostat.update(changes)
+            if hasattr(self, "outdoor_source_label"):
+                self.outdoor_source_label.setText(f"{selected['name']}\nUsing {selected['entityId']}")
+            config_snapshot = copy.deepcopy(self.s.config)
+
+            def worker():
+                config_record = self.s.api.save_config(config_snapshot)
+                thermostat_result = self.s.api.thermostat_update(changes)
+                return {"config": config_record, "thermostat": thermostat_result}
+
+            def done(result):
+                data = result if isinstance(result, dict) else {}
+                config_record = data.get("config")
+                if isinstance(config_record, dict):
+                    self.s.config = config_record.get("config") or self.s.config
+                thermostat_result = data.get("thermostat")
+                if isinstance(thermostat_result, dict):
+                    self.s.ingest_thermostat(thermostat_result)
+                on_saved()
+
+            def failed(error):
+                ha_now = self.s.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
+                for key, value in previous.items():
+                    if value is None:
+                        ha_now.pop(key, None)
+                    else:
+                        ha_now[key] = value
+                for key, (existed, value) in previous_thermostat.items():
+                    if existed:
+                        self.s.thermostat[key] = value
+                    else:
+                        self.s.thermostat.pop(key, None)
+                current = ha_now.get("outdoorTempEntity") or ha_now.get("weatherEntity")
+                if hasattr(self, "outdoor_source_label"):
+                    if isinstance(current, dict):
+                        name = current.get("name") or current.get("entityId") or "Outside Sensor"
+                        self.outdoor_source_label.setText(f"Outside: {compact_name(name, 26)}\n{current.get('entityId') or 'selected entry'}")
+                    else:
+                        self.outdoor_source_label.setText("Outside: Not selected\nChoose outside temp/weather")
+                QMessageBox.warning(self, "Outside Temperature", error)
+
+            run_write("outdoor-temp-save", worker, done, failed)
+
+        dlg.selected.connect(apply)
+        dlg.exec_()
+
+    load_entities(
+        "outdoor-temp-entities",
+        ["sensor", "weather"],
+        lambda entities: open_picker(entities, ""),
+        lambda error: open_picker([], error),
+    )
+
+
 class ThermostatScreen(Page):
     def __init__(self, app_state: AppState, parent=None):
         super().__init__(app_state, parent)
@@ -6025,7 +6203,9 @@ class ThermostatScreen(Page):
         self.status_badge.setAlignment(Qt.AlignCenter)
         self.status_badge.setFont(font(11, QFont.Black))
         self.status_badge.setStyleSheet("color:#f6f8ff; background:transparent; border:0; padding:0;")
-        self.outdoor = QLabel("OUTDOOR --°   WIND --")
+        self.outdoor = HoldLabel("OUTDOOR --°   WIND --", hold_ms=DEVICE_ASSIGN_HOLD_MS)
+        self.outdoor.setToolTip("Hold 2 seconds to choose outside temperature / weather")
+        self.outdoor.held.connect(self.choose_outdoor_temp_sensor)
         self.outdoor.setFont(font(9, QFont.Black, 20))
         themed_stylesheet(self.outdoor, """
             color:#dce7fb;
@@ -6116,23 +6296,24 @@ class ThermostatScreen(Page):
         self.away_overlay.mousePressEvent = lambda event: self.return_home_from_away()
         self.away_overlay.hide()
         # The Doors tile remains a live status card, but also acts as a secure
-        # close/lock action button. A full one-second hold opens assignment;
+        # close/lock action button. A full two-second hold opens assignment;
         # a normal tap sends the domain-appropriate Home Assistant action.
         self.door_card = InfoTile(
             "Doors",
             "CLOSED",
             "▯",
             good=True,
-            hold_ms=1000,
+            hold_ms=DEVICE_ASSIGN_HOLD_MS,
             press_feedback=True,
         )
-        self.alarm_card = InfoTile("Alarmo", "UNKNOWN", "盾", good=False, hold_ms=3000, press_feedback=True)
+        self.alarm_card = InfoTile("Alarmo", "UNKNOWN", "盾", good=False, hold_ms=DEVICE_ASSIGN_HOLD_MS, press_feedback=True)
         self.alarm_card.hold_on_release = True
         self.alarm_card._timer.setTimerType(Qt.PreciseTimer)
-        self.alarm_card.setToolTip("Tap for alarm controls; hold 3 seconds to assign an alarm entity")
+        self.alarm_card.setToolTip("Tap for alarm controls; hold 2 seconds to assign an alarm entity")
         self.kid_device_lock_card = KidDeviceLockCard(self)
         self.family_center_panel = FamilyCenterStatusPanel(self)
         self._door_action_pending = False
+        self.door_card.setToolTip("Hold 2 seconds to assign a door action")
         self.door_card.clicked.connect(self.run_door_action)
         self.door_card.held.connect(self.choose_door_action_entity)
         self.virtual_panel = VirtualOutputsPanel()
@@ -6359,6 +6540,24 @@ class ThermostatScreen(Page):
         self.fx_timer.start(1000)
         self.notice.hide()
         QTimer.singleShot(0, self.position_alert_banner)
+
+    def choose_outdoor_temp_sensor(self):
+        if self.reject_locked_control() or self.kid_mode_active():
+            return
+
+        def load_entities(name, domains, on_success, on_error):
+            payload = self.s.ha_payload({"domains": domains})
+            self.run_async(name, lambda: self.s.api.post("/api/ha/entities", payload),
+                           lambda data: on_success((data or {}).get("entities") or []), on_error)
+
+        def saved():
+            self.sync(self.s.config, self.s.thermostat)
+            self.requestToast.emit("Outside temperature source saved")
+            window = self.window()
+            if hasattr(window, "reload_all"):
+                window.reload_all()
+
+        open_outdoor_temperature_picker(self, load_entities, self.run_async, saved)
 
     def kid_mode_active(self) -> bool:
         t = self.thermostat_view()
@@ -7992,7 +8191,7 @@ class ThermostatScreen(Page):
 
         entity = self.selected_door_action_entity()
         if not entity:
-            self.requestToast.emit("Press and hold Doors for 1 second to assign an action")
+            self.requestToast.emit("Press and hold Doors for 2 seconds to assign an action")
             return
 
         entity_id = str(entity.get("entityId") or entity.get("entity_id") or "").strip()
@@ -9248,7 +9447,7 @@ class InfoTile(HoldCard):
         good: bool = False,
         parent=None,
         *,
-        hold_ms: int = 650,
+        hold_ms: int = DEVICE_ASSIGN_HOLD_MS,
         press_feedback: bool = False,
     ):
         super().__init__(parent, hold_ms=hold_ms)
@@ -10003,7 +10202,7 @@ class RoomScreen(Page):
     def toggle_control(self, ctl: dict):
         eid = ctl.get("haEntityId") or ""
         if not eid:
-            self.requestAssign.emit("room", ctl, "room")
+            self.requestToast.emit("Hold this entry for 2 seconds to assign a device")
             return
         if self._room_pending_for(ctl):
             self.requestToast.emit("Still updating Home Assistant…")
@@ -10121,8 +10320,8 @@ class LightsScreen(Page):
         center_buttons.setContentsMargins(0, 0, 0, 0)
         center_buttons.setSpacing(8)
         center_buttons.addStretch(1)
-        self.on_btn = HoldRoundButton("Room On", active=True, min_h=44)
-        self.off_btn = HoldRoundButton("Room Off", kind="purple", min_h=44)
+        self.on_btn = HoldRoundButton("Room On", active=True, min_h=44, hold_ms=700)
+        self.off_btn = HoldRoundButton("Room Off", kind="purple", min_h=44, hold_ms=700)
         self.on_btn.setMinimumWidth(148); self.off_btn.setMinimumWidth(148)
         center_buttons.addWidget(self.on_btn); center_buttons.addWidget(self.off_btn)
         center_buttons.addStretch(1)
@@ -10488,7 +10687,7 @@ class LightsScreen(Page):
 
     def open_light_color_picker(self, light: dict):
         if not light.get("haEntityId"):
-            self.requestAssign.emit("light", light, "light")
+            self.requestToast.emit("Hold this light for 2 seconds to assign a device")
             return
         if not bool(light.get("colorSupported")):
             self.requestToast.emit("That light is not marked as RGB")
@@ -10499,7 +10698,7 @@ class LightsScreen(Page):
 
     def toggle_light(self, light: dict):
         if not light.get("haEntityId"):
-            self.requestAssign.emit("light", light, "light")
+            self.requestToast.emit("Hold this light for 2 seconds to assign a device")
             return
 
         entity_id = str(light.get("haEntityId") or "").strip()
@@ -10834,20 +11033,24 @@ class LightsScreen(Page):
         self.sync(self.s.config, self.s.thermostat)
 
 
-class BlindCard(GlassPanel):
+class BlindCard(HoldCard):
     openClicked = pyqtSignal(dict)
     closeClicked = pyqtSignal(dict)
     positionRequested = pyqtSignal(dict, int)
     assignRequested = pyqtSignal(dict)
 
     def __init__(self, blind: dict, parent=None):
-        super().__init__(parent, radius=24)
+        super().__init__(parent, hold_ms=DEVICE_ASSIGN_HOLD_MS)
         self.blind = blind
+        self.held.connect(lambda: self.assignRequested.emit(self.blind))
+        self.setToolTip("Hold the blind name or card for 2 seconds to assign")
         self.setMinimumSize(244, 476)
         self.setMaximumWidth(440)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.name = QLabel(self)
         self.pos = QLabel(self)
+        self.name.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.pos.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.open_btn = RoundButton("Open", active=False, min_h=38, parent=self)
         self.close_btn = RoundButton("Close", active=False, min_h=38, parent=self)
         self.preview = BlindPreview(parent=self)
@@ -10901,14 +11104,6 @@ class BlindCard(GlassPanel):
         self.preview.setPosition(value)
         self.pos.setText(f"{value}%")
 
-    def mousePressEvent(self, event):
-        self._press_time = time.time()
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if getattr(self, "_press_time", 0) and time.time() - self._press_time > 0.7:
-            self.assignRequested.emit(self.blind)
-        super().mouseReleaseEvent(event)
 
 
 class BlindsScreen(Page):
@@ -11018,7 +11213,7 @@ class BlindsScreen(Page):
 
     def blind_action(self, blind: dict, action: str, quiet: bool = False, position: int | None = None):
         if not blind.get("haEntityId"):
-            self.requestAssign.emit("cover", blind, "blind")
+            self.requestToast.emit("Hold the blind name or card for 2 seconds to assign a device")
             return
         payload = {"entityId": blind.get("haEntityId"), "action": action}
         desired_position = None
@@ -11103,8 +11298,8 @@ class AudioScreen(Page):
         # value is still round-tripping. These are intentionally RAM-only.
         self._audio_number_local: dict[str, dict[str, Any]] = {}
         self._audio_volume_local: dict[str, Any] = {"value": None, "until": 0.0}
-        self._audio_assign_short_ms = 700
-        self._audio_assign_reassign_ms = 2000
+        self._audio_assign_short_ms = DEVICE_ASSIGN_HOLD_MS
+        self._audio_assign_reassign_ms = DEVICE_ASSIGN_HOLD_MS
         self._audio_detected_player_id = ""
         self._audio_detect_running_player_id = ""
         self._audio_detect_last_attempt: dict[str, float] = {}
@@ -11239,10 +11434,10 @@ class AudioScreen(Page):
         header.setSpacing(10)
         title_col = QVBoxLayout()
         title_col.setSpacing(4)
-        self.room_title = QPushButton("Livingroom Sonos")
+        self.room_title = HoldRoundButton("Livingroom Sonos", hold_ms=DEVICE_ASSIGN_HOLD_MS)
         self.room_title.setFont(font(24, QFont.Black))
         self.room_title.setCursor(Qt.PointingHandCursor)
-        self.room_title.setToolTip("Press to choose the Audio page media player")
+        self.room_title.setToolTip("Hold 2 seconds to choose the Audio page media player")
         self.room_title.setAccessibleName("Choose Audio media player")
         self.room_title.setStyleSheet("""
             QPushButton {
@@ -11254,7 +11449,8 @@ class AudioScreen(Page):
             }
             QPushButton:pressed { color:#49e6ff; }
         """)
-        self.room_title.clicked.connect(self.assign_primary_media_player)
+        self.room_title.held.connect(self.assign_primary_media_player)
+        self.room_title.clicked.connect(lambda: self.requestToast.emit("Hold 2 seconds to choose the audio player"))
         self.state_pill = QLabel("Idle")
         self.state_pill.setAlignment(Qt.AlignCenter)
         self.state_pill.setFont(font(9, QFont.Black))
@@ -11358,11 +11554,11 @@ class AudioScreen(Page):
         self.eq_sliders = {}
         self.eq_cards = {}
         for key, name in AUDIO_NUMBER_CONTROL_ORDER:
-            card = HoldCard(hold_ms=700)
+            card = HoldCard(hold_ms=DEVICE_ASSIGN_HOLD_MS)
             card.setMinimumHeight(232)
             card.setMaximumHeight(246)
             card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            card.setToolTip(f"Hold to assign {name}")
+            card.setToolTip(f"Hold 2 seconds to assign {name}")
             v = QVBoxLayout(card)
             v.setContentsMargins(12, 10, 12, 12)
             v.setSpacing(6)
@@ -11825,9 +12021,9 @@ class AudioScreen(Page):
                 self._clear_audio_number_local(name)
                 label.setText(self._audio_number_label_text(name, "Hold"))
                 slider.setEnabled(True)
-                label.setToolTip("Hold to assign")
+                label.setToolTip("Hold 2 seconds to assign")
                 if getattr(self, "eq_cards", {}).get(name):
-                    self.eq_cards[name].setToolTip(f"Hold to assign {title}")
+                    self.eq_cards[name].setToolTip(f"Hold 2 seconds to assign {title}")
         for name, button in getattr(self, "switch_buttons", {}).items():
             record = controls.get(name) if isinstance(controls.get(name), dict) else self.audio_control_record(name)
             assigned = isinstance(record, dict) and bool(record.get("entityId"))
@@ -11839,7 +12035,7 @@ class AudioScreen(Page):
             else:
                 on = state in {"on", "open", "true", "1"}
             button.setActive(on)
-            button.setToolTip("Hold 2 seconds to reassign" if assigned else "Hold to assign")
+            button.setToolTip("Hold 2 seconds to reassign" if assigned else "Hold 2 seconds to assign")
             # The highlight is the on/off indicator. Keep these tiles clean with no
             # ON/OFF text under Sub, Surround, or Projector.
             if hasattr(button, "setStatus"):
@@ -12074,7 +12270,7 @@ class AudioScreen(Page):
         eid = self.control_entity(name)
         if not eid:
             self._clear_audio_number_local(name)
-            self.requestToast.emit(f"No {name} control assigned")
+            self.requestToast.emit(f"Hold {name} for 2 seconds to assign")
             return
         actual_value = self._hold_audio_number_local(name, value, 8.0)
         sl_label = self.eq_sliders.get(name)
@@ -12110,7 +12306,7 @@ class AudioScreen(Page):
         eid = self.control_entity(name)
         title = AUDIO_CONTROL_LABELS.get(name, str(name or "").replace("_", " ").title())
         if not eid:
-            self.requestToast.emit(f"No {title} entity assigned")
+            self.requestToast.emit(f"Hold {title} for 2 seconds to assign")
             return
 
         record = self.audio_control_record(name)
@@ -12933,6 +13129,32 @@ class CodeKeypadDialog(QDialog):
 
 
 
+def add_device_search(dialog, layout, on_change=None):
+    """Touch-friendly search for custom entity and peer pickers."""
+    field = QLineEdit()
+    field.setObjectName("device-picker-search")
+    field.setPlaceholderText("Search name or entity ID…")
+    field.setClearButtonEnabled(True)
+    field.setMinimumHeight(48)
+    field.setStyleSheet("QLineEdit{color:#fff;background:#142b3b;border:1px solid #65bfcc;border-radius:12px;padding:10px;font-size:16px;}")
+    def keyboard(event):
+        value = MiniTextKeyboardDialog.get_text(dialog, "Search", field.text())
+        if value is not None:
+            field.setText(value)
+    field.mousePressEvent = keyboard
+    if on_change:
+        field.textChanged.connect(on_change)
+    layout.addWidget(field)
+    return field
+
+
+def device_picker_matches(field, record):
+    query = str(field.text() if field is not None else "").strip().casefold()
+    searchable = " ".join(str(record.get(key) or "") for key in
+                          ("name", "entityId", "entity_id", "serial", "controlName", "panelUrl")).casefold()
+    return not query or all(part in searchable for part in query.split())
+
+
 class PeopleSelectionDialog(QDialog):
     saved = pyqtSignal(list)
     loadCompleted = pyqtSignal(object)
@@ -13065,6 +13287,7 @@ class PeopleSelectionDialog(QDialog):
         note.setFont(font(10, QFont.Black))
         note.setStyleSheet("color:#cdd8ee; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.10); border-radius:12px; padding:8px;")
         root.addWidget(note)
+        self.search = add_device_search(self, root, self.refresh)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -13104,6 +13327,8 @@ class PeopleSelectionDialog(QDialog):
             return
         selected = self.selected_ids()
         for person in self.available_people:
+            if not device_picker_matches(self.search, person):
+                continue
             eid = str(person.get("entityId") or "")
             name = str(person.get("name") or eid)
             state = str(person.get("state") or "")
@@ -13307,6 +13532,7 @@ class AlexaLockoutSelectionDialog(QDialog):
             "border:1px solid rgba(255,255,255,0.10); border-radius:12px; padding:8px;"
         )
         root.addWidget(note)
+        self.search = add_device_search(self, root, self.refresh)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -13356,6 +13582,8 @@ class AlexaLockoutSelectionDialog(QDialog):
 
         selected = self.selected_ids()
         for entity in self.available_entities:
+            if not device_picker_matches(self.search, entity):
+                continue
             entity_id = str(entity.get("entityId") or "")
             name = str(entity.get("name") or entity_id)
             is_selected = entity_id in selected
@@ -14469,6 +14697,7 @@ class ThermostatSyncSelectionDialog(QDialog):
         note.setFont(font(10, QFont.Black))
         note.setStyleSheet("color:#cdd8ee; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.10); border-radius:12px; padding:8px;")
         root.addWidget(note)
+        self.search = add_device_search(self, root, self.refresh)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -14516,6 +14745,8 @@ class ThermostatSyncSelectionDialog(QDialog):
             return
         selected = self.selected_ids()
         for peer in self.available_peers:
+            if not device_picker_matches(self.search, peer):
+                continue
             eid = str(peer.get("entityId") or "").strip()
             name = str(peer.get("name") or eid)
             state = str(peer.get("state") or "")
@@ -14738,6 +14969,7 @@ class HouseSyncSelectionDialog(QDialog):
         note.setFont(font(10, QFont.Black))
         note.setStyleSheet("color:#cdd8ee; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.10); border-radius:12px; padding:8px;")
         root.addWidget(note)
+        self.search = add_device_search(self, root, self.refresh)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -14784,6 +15016,8 @@ class HouseSyncSelectionDialog(QDialog):
 
         selected_id = self.current_id()
         for peer in self.available_peers:
+            if not device_picker_matches(self.search, peer):
+                continue
             entity_id = str(peer.get("entityId") or "")
             name = str(peer.get("name") or entity_id)
             state = str(peer.get("state") or "")
@@ -16239,6 +16473,8 @@ class AudioGroupEditorDialog(QDialog):
         hint.setFont(font(10, QFont.Black))
         hint.setStyleSheet("color:rgba(219,227,244,0.72);")
         root.addWidget(hint)
+        self.search = add_device_search(self, root)
+        self.member_rows = []
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -16277,7 +16513,9 @@ class AudioGroupEditorDialog(QDialog):
             entity.setStyleSheet("color:rgba(219,227,244,0.56);")
             row_lay.addWidget(entity)
             member_layout.addWidget(row)
+            self.member_rows.append((row, player))
         member_layout.addStretch(1)
+        self.search.textChanged.connect(lambda: [row.setVisible(device_picker_matches(self.search, player)) for row, player in self.member_rows])
         scroll.setWidget(member_body)
         root.addWidget(scroll, 1)
         QTimer.singleShot(0, self.fit_to_screen)
@@ -20327,8 +20565,112 @@ class SettingsDialog(QDialog):
             self.kid_mode_button.setActive(enabled)
             self.kid_mode_button.repaint()
 
+    def build_ha_connection_section(self):
+        section = self.add_section("Home Assistant Connection", -5, 0, 1, 4)
+        ha = self.s.ha()
+        self.ha_connection_original_url = str(ha.get("url") or "").strip()
+        note = QLabel("Connect this screen to Home Assistant. Test first, then save. Existing device assignments are preserved.")
+        note.setWordWrap(True)
+        note.setFont(font(12, QFont.Bold))
+        section.layout().addWidget(note)
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        self.ha_url_field = QLineEdit(self.ha_connection_original_url)
+        self.ha_url_field.setObjectName("ha-connection-url")
+        self.ha_url_field.setPlaceholderText("http://homeassistant.local:8123")
+        self.ha_url_field.setMinimumHeight(52)
+        self.ha_url_field.setMaxLength(2048)
+        self.ha_token_field = QLineEdit()
+        self.ha_token_field.setObjectName("ha-connection-token")
+        self.ha_token_field.setEchoMode(QLineEdit.Password)
+        self.ha_token_field.setMaxLength(4096)
+        self.ha_token_field.setMinimumHeight(52)
+        self.ha_token_field.setPlaceholderText("Saved token — leave blank to keep" if ha.get("token") else "Enter long-lived access token")
+        for row, label, field, secret in ((0, "Server URL", self.ha_url_field, False),
+                                           (1, "Access token", self.ha_token_field, True)):
+            grid.addWidget(QLabel(label), row, 0)
+            grid.addWidget(field, row, 1)
+            edit = RoundButton("Keyboard", min_h=46)
+            edit.clicked.connect(lambda checked=False, f=field, k=secret: self.edit_ha_connection_field(f, k))
+            grid.addWidget(edit, row, 2)
+        grid.setColumnStretch(1, 1)
+        section.layout().addLayout(grid)
+        self.ha_connection_status = QLabel("Connection configured — test to verify" if ha.get("url") and ha.get("token") else "Home Assistant is not configured")
+        self.ha_connection_status.setWordWrap(True)
+        self.ha_connection_status.setFont(font(12, QFont.Bold))
+        section.layout().addWidget(self.ha_connection_status)
+        row = QHBoxLayout()
+        self.ha_connection_test = RoundButton("Test Connection", min_h=48)
+        self.ha_connection_save = RoundButton("Save Connection", active=True, min_h=48)
+        self.ha_connection_test.clicked.connect(lambda: self.submit_ha_connection(True))
+        self.ha_connection_save.clicked.connect(lambda: self.submit_ha_connection(False))
+        row.addWidget(self.ha_connection_test)
+        row.addWidget(self.ha_connection_save)
+        section.layout().addLayout(row)
+        hint = QLabel("Create a long-lived access token in your Home Assistant user profile. Tokens are masked. A different server address requires a newly entered token.")
+        hint.setWordWrap(True)
+        hint.setFont(font(10, QFont.Bold))
+        section.layout().addWidget(hint)
+
+    def edit_ha_connection_field(self, field, secret):
+        dialog = HAConnectionKeyboard("Access token" if secret else "Home Assistant URL", field.text(), secret, self._active_section_dialog or self)
+        if dialog.exec_() == QDialog.Accepted:
+            field.setText(dialog.result_text.strip())
+        dialog.deleteLater()
+
+    def submit_ha_connection(self, test_only):
+        url = self.ha_url_field.text().strip()
+        token = self.ha_token_field.text().strip()
+        if not url or not url.lower().startswith(("http://", "https://")):
+            self.ha_connection_status.setText("Enter an address beginning with http:// or https://.")
+            return
+        if not token and (not self.s.ha().get("token") or url.rstrip("/") != self.ha_connection_original_url.rstrip("/")):
+            self.ha_connection_status.setText("Enter a token for this server address.")
+            return
+        payload = {"url": url, "token": token, "testOnly": bool(test_only)}
+        for button in (self.ha_connection_test, self.ha_connection_save):
+            button.setEnabled(False)
+        self.ha_connection_status.setText("Checking connection…")
+
+        def worker():
+            result = self.s.api.post("/api/ha/connection", payload, timeout=15.0)
+            if not result.get("ok"):
+                raise ApiError("Home Assistant connection could not be verified")
+            return result
+
+        def finish():
+            for button in (self.ha_connection_test, self.ha_connection_save):
+                button.setEnabled(True)
+
+        def done(result):
+            finish()
+            if test_only:
+                self.ha_connection_status.setText("Connection verified. Press Save Connection to keep it.")
+                return
+            # Update just the credential keys in the existing UI config, preserving
+            # unsaved screen edits and every pre-existing entity mapping.
+            connection = result.get("connection") or {}
+            ha = self.s.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
+            ha["url"] = str(connection.get("url") or url)
+            if token:
+                ha["token"] = token
+            self.ha_connection_original_url = ha["url"]
+            self.ha_url_field.setText(ha["url"])
+            self.ha_token_field.clear()
+            self.ha_token_field.setPlaceholderText("Saved token — leave blank to keep")
+            self.ha_connection_status.setText("Home Assistant connected and saved.")
+            self.saved.emit()
+
+        def failed(_error):
+            finish()
+            # Never place credential-bearing exceptions on screen or in logs.
+            self.ha_connection_status.setText("Connection failed. Check the address, token and network. Saved settings were not changed.")
+
+        self.run_settings_write("ha-connection", worker, done, failed)
+
     def build(self):
         t = self.s.thermostat or {}
+        self.build_ha_connection_section()
 
         kid_mode = self.add_section("Kid Mode", -4, 0, 1, 4)
         kid_note = QLabel("Restricts the main thermostat screen for kid use. Intimacy and Sync are hidden, schedule shortcut buttons are hidden, Arriving is hidden, Off/Cool/Heat/Away become display-only, and Alarmo cannot be opened.")
@@ -21583,146 +21925,7 @@ class SettingsDialog(QDialog):
 
 
     def choose_outdoor_temp_sensor(self):
-        if getattr(self, "_outdoor_temp_entities_loading", False):
-            return
-        ha = self.s.ha()
-        stored = copy.deepcopy(ha.get("weatherAvailableEntities") or [])
-        existing = ha.get("outdoorTempEntity") or ha.get("weatherEntity")
-        if isinstance(existing, dict):
-            stored.insert(0, copy.deepcopy(existing))
-        button = getattr(self, "outdoor_source_choose_button", None)
-        self._outdoor_temp_entities_loading = True
-        if button is not None:
-            button.setEnabled(False)
-            button.setText("Loading…")
-
-        def restore_button():
-            self._outdoor_temp_entities_loading = False
-            button = getattr(self, "outdoor_source_choose_button", None)
-            if button is not None:
-                button.setEnabled(True)
-                button.setText("Choose HA")
-
-        def open_picker(live_entities: list[dict], load_error: str = ""):
-            restore_button()
-            by_id: dict[str, dict] = {}
-            for item in list(stored) + list(live_entities or []):
-                if not isinstance(item, dict):
-                    continue
-                eid = str(item.get("entityId") or item.get("entity_id") or "").strip()
-                if not eid:
-                    continue
-                domain = str(item.get("domain") or (eid.split(".", 1)[0] if "." in eid else "") or "sensor")
-                record = copy.deepcopy(item)
-                record.update({
-                    "entityId": eid,
-                    "name": str(item.get("name") or item.get("friendly_name") or eid),
-                    "domain": domain,
-                    "unitOfMeasurement": item.get("unitOfMeasurement") or item.get("unit_of_measurement") or "",
-                })
-                by_id[eid] = record
-            entities = list(by_id.values())
-            if not entities:
-                detail = f"\n\n{load_error}" if load_error else ""
-                QMessageBox.warning(self, "Outside Temperature", "No Home Assistant sensor/weather entries found." + detail)
-                return
-
-            dlg = EntityPickerDialog("Choose Outside Temperature", entities, self)
-
-            def apply(e):
-                eid = str(e.get("entityId") or e.get("entity_id") or "").strip()
-                if not eid:
-                    return
-                source = next(
-                    (item for item in entities if str(item.get("entityId") or item.get("entity_id") or "").strip() == eid),
-                    {},
-                )
-                merged = copy.deepcopy(source)
-                merged.update(e if isinstance(e, dict) else {})
-                domain = str(merged.get("domain") or (eid.split(".", 1)[0] if "." in eid else "sensor"))
-                selected = {
-                    "entityId": eid,
-                    "name": str(merged.get("name") or merged.get("friendly_name") or eid),
-                    "domain": domain,
-                    "unitOfMeasurement": str(merged.get("unitOfMeasurement") or merged.get("unit_of_measurement") or ""),
-                }
-
-                ha_config = self.s.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
-                previous = {
-                    key: copy.deepcopy(ha_config.get(key))
-                    for key in ("outdoorTempEntity", "weatherEntity", "weatherAvailableEntities")
-                }
-                previous_thermostat = {
-                    key: (key in self.s.thermostat, copy.deepcopy(self.s.thermostat.get(key)))
-                    for key in ("outdoorTempSource", "outdoorTempSourceName")
-                }
-
-                ha_config["outdoorTempEntity"] = selected
-                if domain == "weather":
-                    ha_config["weatherEntity"] = selected
-                ha_config["weatherAvailableEntities"] = [selected] + [
-                    copy.deepcopy(item)
-                    for item in entities
-                    if isinstance(item, dict) and str(item.get("entityId") or "") != eid
-                ]
-                changes = {
-                    "outdoorTempSource": "home-assistant",
-                    "outdoorTempSourceName": selected["name"],
-                }
-                self.apply_thermostat_changes_locally(changes)
-                if hasattr(self, "outdoor_source_label"):
-                    self.outdoor_source_label.setText(f"{selected['name']}\nUsing {selected['entityId']}")
-                config_snapshot = copy.deepcopy(self.s.config)
-
-                def worker():
-                    config_record = self.s.api.save_config(config_snapshot)
-                    thermostat_result = self.s.api.thermostat_update(changes)
-                    return {"config": config_record, "thermostat": thermostat_result}
-
-                def done(result):
-                    data = result if isinstance(result, dict) else {}
-                    config_record = data.get("config")
-                    if isinstance(config_record, dict):
-                        self.s.config = config_record.get("config") or self.s.config
-                    thermostat_result = data.get("thermostat")
-                    if isinstance(thermostat_result, dict):
-                        self.s.ingest_thermostat(thermostat_result)
-                    self.saved.emit()
-
-                def failed(error):
-                    ha_now = self.s.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
-                    for key, value in previous.items():
-                        if value is None:
-                            ha_now.pop(key, None)
-                        else:
-                            ha_now[key] = value
-                    for key, (existed, value) in previous_thermostat.items():
-                        if existed:
-                            self.s.thermostat[key] = value
-                        else:
-                            self.s.thermostat.pop(key, None)
-                    current = ha_now.get("outdoorTempEntity") or ha_now.get("weatherEntity")
-                    if hasattr(self, "outdoor_source_label"):
-                        if isinstance(current, dict):
-                            name = current.get("name") or current.get("entityId") or "Outside Sensor"
-                            self.outdoor_source_label.setText(f"Outside: {compact_name(name, 26)}\n{current.get('entityId') or 'selected entry'}")
-                        else:
-                            self.outdoor_source_label.setText("Outside: Not selected\nChoose outside temp/weather")
-                    QMessageBox.warning(self, "Outside Temperature", error)
-
-                self.run_settings_write("outdoor-temp-save", worker, done, failed)
-
-            dlg.selected.connect(apply)
-            dlg.exec_()
-
-        self.load_ha_entities_async(
-            "outdoor-temp-entities",
-            ["sensor", "weather"],
-            lambda entities: open_picker(entities, ""),
-            lambda error: open_picker([], error),
-        )
-
-
+        open_outdoor_temperature_picker(self, self.load_ha_entities_async, self.run_settings_write, self.saved.emit)
 
     def show_hardware(self):
         if getattr(self, "_hardware_info_loading", False):

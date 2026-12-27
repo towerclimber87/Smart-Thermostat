@@ -93,10 +93,10 @@ class ComfortSetupNavigationTests(unittest.TestCase):
         if self.errors:
             raise self.errors[0]
 
-    def test_menu_has_five_entries_and_every_original_section_is_reachable(self):
+    def test_menu_has_six_entries_and_every_original_section_is_reachable(self):
         visible = {b.accessibleName() for b in self.dialog.findChildren(QPushButton)
                    if b.isVisible() and b.objectName().startswith("settings-section:")}
-        self.assertEqual(visible, {"Thermostat Settings", "Screen Settings", "Features", "Sync", "Audio Settings"})
+        self.assertEqual(visible, {"Thermostat Settings", "Screen Settings", "Home Assistant", "Features", "Sync", "Audio Settings"})
         entries = [entry["title"] for entry in self.dialog._section_entries]
         grouped = [entry for _, _, section_ids in self.catalog.GROUPS.values() for entry in section_ids]
         flattened = grouped + ["Sync", "Audio Settings"]
