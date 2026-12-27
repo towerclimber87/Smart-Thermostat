@@ -1,0 +1,40 @@
+IHA Smart Thermostat — 17.28
+December 27, 2026
+Base: 17.27
+
+Settings navigation
+- Home Assistant > Device Lockout opens the searchable selection list directly.
+  Each selected device has its existing ON/OFF target displayed inline.
+- Home Assistant > Person Tracking opens the searchable person list directly.
+  This setting continues to be separate from Auto Away / Home.
+- Removed both intermediate summary/Choose screens.
+- Cancel returns directly to the parent menu without saving. Save Selected
+  returns directly and saves in the background with pending/success/error
+  feedback. A failed write is not reported as successful.
+- The shared multi-select picker displays saved selections immediately and
+  loads the catalog asynchronously with a connection-scoped in-memory cache.
+  Search covers the full catalog; lists are paged at 24 rows per page.
+- All Comfort Setup category buttons use equal-width two-column tiles.
+  Unpaired final buttons remain the same width as the other buttons.
+
+Hardware and history
+- Hardware is now a modern read-only settings page with System,
+  Temperature & GPIO, Outputs, and Onboard Sensors cards, Refresh and Back.
+  Data is fetched asynchronously; missing data is not presented as a reading.
+- Removed the nonfunctional standalone HVAC History button and its native
+  screen. The existing screen was incompatible with the backend response.
+  Historical data, the backend history API, and logging remain intact.
+
+Compatibility
+- No server.py changes, JSON schema/key changes, configuration file
+  replacements, database changes, or thermostat control logic changes.
+- Existing lockout targets and person selections use their existing save paths.
+- 99 automated tests passed in the offscreen Qt environment, including new
+  direct picker, responsiveness, paging/search, equal-width, and hardware tests.
+  Physical thermostat hardware and live Home Assistant were not tested.
+
+Installation
+- Back up the current application, then overlay this changed-files-only ZIP
+  on the existing v17.27 application directory, preserving relative paths.
+- Restart smart-thermostat-native.service. Backend changes are not required.
+- The separately provided visual PDF uses demonstration device/status values.

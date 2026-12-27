@@ -138,7 +138,8 @@ from PyQt5.QtWidgets import (
 )
 
 from api import ApiClient, ApiError
-from device_lockout import DOMAINS as LOCKOUT_DOMAINS, ALEXA_KEY, DEVICE_KEY, normalize as normalize_lockout, records as lockout_records, save_records as save_lockout_records
+from hardware_info import HardwareInformationDialog
+from device_lockout import DOMAINS as LOCKOUT_DOMAINS, ALEXA_KEY, DEVICE_KEY, normalize as normalize_lockout, records as lockout_records
 from settings_help import GROUPS as SETTINGS_GROUPS, CONTROLS as SETTINGS_HELP_CONTROLS, section_title, section_description, help_content
 from theme import T, SLIDER_H, button_style, font, slider_style, current_theme, original_theme, normalize_theme, set_ui_theme, themed_stylesheet, themed_font, refresh_themed_widget
 from widgets import (
@@ -13054,6 +13055,69 @@ def device_picker_matches(field, record):
     return not query or all(part in searchable for part in query.split())
 
 
+PICKER_PAGE_SIZE = 24
+
+
+def picker_cache_key(state, kind):
+    ha = state.ha()
+    return (kind, str(ha.get("url") or ""), hash(str(ha.get("token") or "")))
+
+
+def picker_cached_entities(state, kind):
+    return copy.deepcopy(getattr(state, "_picker_catalog", {}).get(picker_cache_key(state, kind), []))
+
+
+def remember_picker_entities(state, kind, entities):
+    if not hasattr(state, "_picker_catalog"):
+        state._picker_catalog = {}
+    # Keep one catalog per picker and connection. Nothing is written to JSON.
+    for key in list(state._picker_catalog):
+        if key[0] == kind:
+            del state._picker_catalog[key]
+    state._picker_catalog[picker_cache_key(state, kind)] = copy.deepcopy(entities)
+
+
+def add_picker_paging(dialog, layout):
+    dialog._page_index = 0
+    bar = QHBoxLayout()
+    dialog._page_previous = RoundButton("Previous", min_h=38)
+    dialog._page_next = RoundButton("Next", min_h=38)
+    dialog._page_label = QLabel()
+    dialog._page_label.setAlignment(Qt.AlignCenter)
+    dialog._page_label.setFont(font(10, QFont.Bold))
+    bar.addWidget(dialog._page_previous)
+    bar.addWidget(dialog._page_label, 1)
+    bar.addWidget(dialog._page_next)
+    layout.addLayout(bar)
+    def navigate(delta):
+        dialog._page_index = max(0, dialog._page_index + delta)
+        dialog.refresh()
+        dialog._picker_scroll.verticalScrollBar().setValue(0)
+    dialog._page_previous.clicked.connect(lambda: navigate(-1))
+    dialog._page_next.clicked.connect(lambda: navigate(1))
+
+
+def picker_page(dialog, items, selected_count):
+    total = len(items)
+    last = max(0, (total - 1) // PICKER_PAGE_SIZE)
+    dialog._page_index = min(last, dialog._page_index)
+    start = dialog._page_index * PICKER_PAGE_SIZE
+    end = min(total, start + PICKER_PAGE_SIZE)
+    dialog._page_previous.setVisible(total > PICKER_PAGE_SIZE)
+    dialog._page_next.setVisible(total > PICKER_PAGE_SIZE)
+    dialog._page_previous.setEnabled(start > 0)
+    dialog._page_next.setEnabled(end < total)
+    dialog._page_label.setText(f"{selected_count} selected  ·  {start + 1}–{end} of {total}" if total else f"{selected_count} selected  ·  No matches")
+    return items[start:end]
+
+
+def picker_search_changed(dialog):
+    dialog._page_index = 0
+    dialog.refresh()
+    if hasattr(dialog, "_picker_scroll"):
+        dialog._picker_scroll.verticalScrollBar().setValue(0)
+
+
 class PeopleSelectionDialog(QDialog):
     saved = pyqtSignal(list)
     loadCompleted = pyqtSignal(object)
@@ -13068,6 +13132,8 @@ class PeopleSelectionDialog(QDialog):
         self.available_people: list[dict] = []
         self.buttons: dict[str, RoundButton] = {}
         self._people_loading = False
+        self._picker_closed = False
+        self.finished.connect(lambda _result: setattr(self, "_picker_closed", True))
         self.setModal(True)
         self.setWindowTitle(self.dialog_title)
         self.setWindowFlag(Qt.FramelessWindowHint, True)
@@ -13082,9 +13148,14 @@ class PeopleSelectionDialog(QDialog):
         """)
         self.loadCompleted.connect(self._handle_people_loaded)
         self._seed_selected_people()
+        cached = picker_cached_entities(self.s, "people")
+        by_id = {item["entityId"]: item for item in self.available_people}
+        for item in cached:
+            if isinstance(item, dict) and str(item.get("entityId") or "").startswith("person."):
+                by_id[item["entityId"]] = item
+        self.available_people = sorted(by_id.values(), key=lambda item: str(item.get("name") or item["entityId"]).lower())
         self.build()
         QTimer.singleShot(0, self.load_people)
-        QTimer.singleShot(0, self.fit_to_screen)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -13114,8 +13185,13 @@ class PeopleSelectionDialog(QDialog):
 
     def _handle_people_loaded(self, info: object):
         self._people_loading = False
+        if self._picker_closed:
+            return
         data = info if isinstance(info, dict) else {}
-        by_id: dict[str, dict] = {}
+        error = bool(data.get("error"))
+        self.load_status.setText("Could not refresh people. Saved and previously loaded selections are still available." if error else "")
+        self.load_status.setVisible(error)
+        by_id: dict[str, dict] = {item["entityId"]: item for item in self.available_people} if error else {}
         for person in self.selected_people:
             if not isinstance(person, dict):
                 continue
@@ -13130,7 +13206,7 @@ class PeopleSelectionDialog(QDialog):
             if not isinstance(person, dict):
                 continue
             entity_id = str(person.get("entityId") or person.get("entity_id") or "").strip()
-            if entity_id:
+            if entity_id.startswith("person."):
                 by_id[entity_id] = {
                     "entityId": entity_id,
                     "name": str(person.get("name") or person.get("friendly_name") or entity_id),
@@ -13140,12 +13216,16 @@ class PeopleSelectionDialog(QDialog):
             by_id.values(),
             key=lambda item: str(item.get("name") or item.get("entityId") or "").lower(),
         )
+        if not error:
+            remember_picker_entities(self.s, "people", self.available_people)
         self.refresh()
 
     def load_people(self):
-        if self._people_loading:
+        if self._people_loading or self._picker_closed:
             return
         self._people_loading = True
+        self.load_status.setText("Refreshing Home Assistant people…")
+        self.load_status.show()
         self.refresh()
         payload = self.s.ha_payload({"domains": ["person"]})
 
@@ -13186,9 +13266,15 @@ class PeopleSelectionDialog(QDialog):
         note.setFont(font(10, QFont.Black))
         note.setStyleSheet("color:#cdd8ee; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.10); border-radius:12px; padding:8px;")
         root.addWidget(note)
-        self.search = add_device_search(self, root, self.refresh)
+        self.search = add_device_search(self, root, lambda: picker_search_changed(self))
 
+        self.load_status = QLabel("")
+        self.load_status.setWordWrap(True)
+        self.load_status.setStyleSheet("color:#b3cdd5;background:transparent;")
+        root.addWidget(self.load_status)
+        self.load_status.hide()
         scroll = QScrollArea()
+        self._picker_scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setStyleSheet("QScrollArea{background:transparent;border:0;} QScrollBar:vertical{background:rgba(255,255,255,0.05); width:12px; border-radius:6px;} QScrollBar::handle:vertical{background:rgba(110,225,255,0.50); min-height:28px; border-radius:6px;}")
         body = QWidget()
@@ -13197,6 +13283,7 @@ class PeopleSelectionDialog(QDialog):
         self.body_lay.setSpacing(8)
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
+        add_picker_paging(self, root)
 
         bottom = QHBoxLayout()
         cancel = RoundButton("Cancel", active=False, min_h=42)
@@ -13218,16 +13305,12 @@ class PeopleSelectionDialog(QDialog):
             if item.widget():
                 item.widget().deleteLater()
         self.buttons = {}
-        if not self.available_people:
-            none = QLabel("Loading Home Assistant people…" if self._people_loading else "No Home Assistant person entities found.")
-            none.setWordWrap(True)
-            none.setStyleSheet("color:#c4d0e5; background:rgba(255,255,255,0.05); border-radius:12px; padding:12px;")
-            self.body_lay.addWidget(none)
-            return
         selected = self.selected_ids()
-        for person in self.available_people:
-            if not device_picker_matches(self.search, person):
-                continue
+        matches = [p for p in self.available_people if device_picker_matches(self.search, p)]
+        matches.sort(key=lambda p: (p.get("entityId") not in selected, str(p.get("name") or "").lower()))
+        if not matches:
+            self.body_lay.addWidget(QLabel("Loading Home Assistant people…" if self._people_loading else "No matching people."))
+        for person in picker_page(self, matches, len(selected)):
             eid = str(person.get("entityId") or "")
             name = str(person.get("name") or eid)
             state = str(person.get("state") or "")
@@ -13256,8 +13339,9 @@ class PeopleSelectionDialog(QDialog):
         self.refresh()
 
     def save(self):
-        self.saved.emit(self.selected_people)
+        selected = copy.deepcopy(self.selected_people)
         self.accept()
+        self.saved.emit(selected)
 
 
 
@@ -13271,9 +13355,11 @@ class DeviceLockoutSelectionDialog(QDialog):
         super().__init__(parent)
         self.s = state
         self.selected_entities = [item for raw in (selected_entities or []) if (item := self._normalize_selection(raw))]
-        self.available_entities: list[dict] = []
+        self.available_entities = [item for raw in picker_cached_entities(self.s, "lockout") if (item := self._normalize_device(raw))]
         self.buttons: dict[str, RoundButton] = {}
         self._loading = False
+        self._picker_closed = False
+        self.finished.connect(lambda _result: setattr(self, "_picker_closed", True))
         self.setModal(True)
         self.setWindowTitle("Device Lockout")
         self.setWindowFlag(Qt.FramelessWindowHint, True)
@@ -13289,7 +13375,6 @@ class DeviceLockoutSelectionDialog(QDialog):
         self.loadCompleted.connect(self._handle_loaded)
         self.build()
         QTimer.singleShot(0, self.load_entities)
-        QTimer.singleShot(0, self.fit_to_screen)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -13318,9 +13403,11 @@ class DeviceLockoutSelectionDialog(QDialog):
         return {item["entityId"] for item in self.selected_entities}
 
     def load_entities(self):
-        if self._loading:
+        if self._loading or self._picker_closed:
             return
         self._loading = True
+        self.load_status.setText("Refreshing Home Assistant devices…")
+        self.load_status.show()
         self.refresh()
         payload = self.s.ha_payload({"domains": list(LOCKOUT_DOMAINS)})
         def worker():
@@ -13337,18 +13424,23 @@ class DeviceLockoutSelectionDialog(QDialog):
 
     def _handle_loaded(self, info):
         self._loading = False
+        if self._picker_closed:
+            return
         data = info if isinstance(info, dict) else {}
-        available = {}
+        error = bool(data.get("error"))
+        self.load_status.setText("Could not refresh devices. Saved and previously loaded selections are still available." if error else "")
+        self.load_status.setVisible(error)
+        available = {item["entityId"]: item for item in self.available_entities} if error else {}
         for raw in data.get("entities") or []:
             item = self._normalize_device(raw)
             if item:
                 available[item["entityId"]] = item
         self.available_entities = list(available.values())
+        if not error:
+            remember_picker_entities(self.s, "lockout", self.available_entities)
         # Preserve saved metadata, classification and desired state even if HA
         # is offline or returns a renamed device.
         self.refresh()
-        if data.get("error"):
-            QMessageBox.warning(self, "Device Lockout", "Could not refresh devices. Saved selections are still available.")
 
     def build(self):
         root = QVBoxLayout(self)
@@ -13376,9 +13468,15 @@ class DeviceLockoutSelectionDialog(QDialog):
             "border:1px solid rgba(255,255,255,0.10); border-radius:12px; padding:8px;"
         )
         root.addWidget(note)
-        self.search = add_device_search(self, root, self.refresh)
+        self.search = add_device_search(self, root, lambda: picker_search_changed(self))
 
+        self.load_status = QLabel("")
+        self.load_status.setWordWrap(True)
+        self.load_status.setStyleSheet("color:#b3cdd5;background:transparent;")
+        root.addWidget(self.load_status)
+        self.load_status.hide()
         scroll = QScrollArea()
+        self._picker_scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setStyleSheet("QScrollArea{background:transparent;border:0;} QScrollBar:vertical{background:rgba(255,255,255,0.05); width:12px; border-radius:6px;} QScrollBar::handle:vertical{background:rgba(110,225,255,0.50); min-height:28px; border-radius:6px;}")
         body = QWidget()
@@ -13387,6 +13485,7 @@ class DeviceLockoutSelectionDialog(QDialog):
         self.body_lay.setSpacing(8)
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
+        add_picker_paging(self, root)
 
         bottom = QHBoxLayout()
         cancel = RoundButton("Cancel", active=False, min_h=42)
@@ -13411,11 +13510,9 @@ class DeviceLockoutSelectionDialog(QDialog):
         available = {x["entityId"]: x for x in self.available_entities}
         available.update(selected)
         self.state_buttons = {}
-        count = 0
-        for eid, item in sorted(available.items(), key=lambda kv: (kv[0] not in selected, not kv[1].get("alexa"), kv[1]["name"].lower())):
-            if not device_picker_matches(self.search, item):
-                continue
-            count += 1
+        matches = [(eid, item) for eid, item in available.items() if device_picker_matches(self.search, item)]
+        matches.sort(key=lambda kv: (kv[0] not in selected, not kv[1].get("alexa"), kv[1]["name"].lower()))
+        for eid, item in picker_page(self, matches, len(selected)):
             row = QWidget()
             lay = QHBoxLayout(row)
             lay.setContentsMargins(0, 0, 0, 0)
@@ -13435,7 +13532,7 @@ class DeviceLockoutSelectionDialog(QDialog):
                     self.state_buttons[(eid, target)] = state_button
                     lay.addWidget(state_button)
             self.body_lay.addWidget(row)
-        if not count:
+        if not matches:
             self.body_lay.addWidget(QLabel("Loading devices…" if self._loading else "No matching lights, switches or input booleans."))
         self.body_lay.addStretch(1)
 
@@ -13461,8 +13558,9 @@ class DeviceLockoutSelectionDialog(QDialog):
         self.refresh()
 
     def save(self):
-        self.saved.emit(copy.deepcopy(self.selected_entities))
+        selected = copy.deepcopy(self.selected_entities)
         self.accept()
+        self.saved.emit(selected)
 
 
 class ThermostatSyncSelectionDialog(QDialog):
@@ -16250,15 +16348,12 @@ class SettingsDialog(QDialog):
         header.addWidget(title)
         header.addStretch(1)
         self.hardware = RoundButton("Hardware", active=False, min_h=44)
-        self.history = RoundButton("History", active=False, min_h=44)
         self.bottom_save = RoundButton("Save Settings", active=True, min_h=44)
         self.done = RoundButton("Done", active=True, min_h=44)
         self.hardware.setMinimumWidth(110)
-        self.history.setMinimumWidth(96)
         self.bottom_save.setMinimumWidth(142)
         self.done.setMinimumWidth(92)
         header.addWidget(self.hardware)
-        header.addWidget(self.history)
         header.addWidget(self.bottom_save)
         header.addWidget(self.done)
         root.addLayout(header)
@@ -16279,7 +16374,7 @@ class SettingsDialog(QDialog):
         self.grid = QGridLayout(body)
         self.grid.setSpacing(12)
         self.grid.setContentsMargins(2, 2, 2, 6)
-        for col in range(4):
+        for col in range(2):
             self.grid.setColumnStretch(col, 1)
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
@@ -16356,7 +16451,6 @@ class SettingsDialog(QDialog):
         self.finalize_section_index()
         self.done.clicked.connect(self.close_settings)
         self.hardware.clicked.connect(self.show_hardware)
-        self.history.clicked.connect(self.show_history)
         self.bottom_save.clicked.connect(self.save_all)
         self.source_temp_refresh_timer = QTimer(self)
         self.source_temp_refresh_timer.setInterval(3000)
@@ -16418,6 +16512,12 @@ class SettingsDialog(QDialog):
                 self.bottom_save.setText("Saving…" if busy else "Save Settings")
         if hasattr(self, "done"):
             self.done.setEnabled(not busy and not getattr(self, "house_sync_running", False))
+        active = getattr(self, "_active_section_dialog", None)
+        if active is not None and active.objectName() == "settings-category:home_assistant":
+            for key in ("Device Lockout", "Person Tracking"):
+                button = active.findChild(QPushButton, "settings-section:" + key)
+                if button:
+                    button.setEnabled(not busy)
 
     def run_settings_write(
         self,
@@ -16857,9 +16957,8 @@ class SettingsDialog(QDialog):
         button.setObjectName("settings-section:" + title)
         button.setAccessibleName(display_title)
         button.setAccessibleDescription(description)
-        button.setMinimumHeight(112 if menu else 82)
-        button.setMaximumHeight(126 if menu else 94)
-        button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        button.setFixedHeight(112 if menu else 94)
+        button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         button.setStyleSheet("""
             QPushButton {
                 background:qlineargradient(x1:0,y1:0,x2:1,y2:0,
@@ -16958,6 +17057,7 @@ class SettingsDialog(QDialog):
     def section_menu_tile(self, header: QPushButton, key: str, *, menu: bool = False) -> QWidget:
         tile = QWidget()
         tile.setStyleSheet("background:transparent; border:0;")
+        tile.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         layout = QHBoxLayout(tile)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
@@ -17005,6 +17105,13 @@ class SettingsDialog(QDialog):
         hint.setFont(font(11, QFont.Bold))
         hint.setStyleSheet("color:#aebfd0;")
         layout.addWidget(hint)
+        if group == "home_assistant":
+            status = QLabel("")
+            status.setObjectName("settings-selection-status")
+            status.setStyleSheet("color:#a0eee5; background:transparent;")
+            status.setWordWrap(True)
+            status.hide()
+            layout.addWidget(status)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -17017,16 +17124,21 @@ class SettingsDialog(QDialog):
         for index, section_id in enumerate(section_ids):
             entry = entries[section_id]
             button = self.section_header_button(section_id)
-            button.clicked.connect(lambda checked=False, item=entry: self.open_section_dialog(item["title"], item["panel"], category=dlg))
+            if entry["panel"] is None:
+                button.clicked.connect(lambda checked=False, name=section_id: self.open_direct_selection(name, dlg))
+            else:
+                button.clicked.connect(lambda checked=False, item=entry: self.open_section_dialog(item["title"], item["panel"], category=dlg))
             tile = self.section_menu_tile(button, section_id)
-            # Expand a final unpaired tile across both columns.
-            span = 2 if index == len(section_ids) - 1 and index % 2 == 0 else 1
-            grid.addWidget(tile, index // 2, index % 2, 1, span)
+            # Keep the last unpaired entry at the same width as every other entry.
+            grid.addWidget(tile, index // 2, index % 2)
         for col in range(2):
             grid.setColumnStretch(col, 1)
         grid.setRowStretch((len(section_ids) + 1) // 2, 1)
         scroll.setWidget(container)
         layout.addWidget(scroll, 1)
+        self._refresh_settings_write_controls()
+        if group == "home_assistant" and hasattr(self, "_selection_feedback"):
+            self._selection_status(*self._selection_feedback)
         QTimer.singleShot(0, lambda: self.center_settings_dialog(dlg))
         try:
             dlg.exec_()
@@ -17063,8 +17175,7 @@ class SettingsDialog(QDialog):
                 # entire page. Large sections continue to scroll normally.
                 entry["panel"].layout().addStretch(1)
         for index, tile in enumerate(tiles):
-            span = 4 if index == len(tiles) - 1 and index % 2 == 0 else 2
-            self.grid.addWidget(tile, index // 2, (index % 2) * 2, 1, span)
+            self.grid.addWidget(tile, index // 2, index % 2)
         self.grid.setRowStretch((len(tiles) + 1) // 2, 1)
 
     def open_section_dialog(self, title: str, panel: QFrame, *, category: QDialog | None = None):
@@ -17297,48 +17408,76 @@ class SettingsDialog(QDialog):
             prefix="Auto Away uses",
         )
 
-    def people_summary_text(self) -> str:
-        people = self.s.thermostat.get("people") if isinstance(self.s.thermostat, dict) else []
-        return self.person_names_summary(
-            people,
-            empty="No home-screen people assigned. Tap Choose Tracking to add.",
-            prefix="Home screen shows",
-        )
-
     def selected_device_lockout_entities(self):
         return lockout_records(self.s.ha())
 
-    def device_lockout_summary_text(self):
-        entities = self.selected_device_lockout_entities()
-        if not entities:
-            return "No devices selected. Screen lock will not change Home Assistant devices."
-        names = [f"{item['name']} → {item['lockedState'].upper()}" for item in entities]
-        return "While locked: " + ", ".join(names[:5]) + (f" +{len(names)-5} more" if len(names) > 5 else "")
+    def open_direct_selection(self, title, category):
+        if self._active_section_dialog is not category or self._settings_write_jobs:
+            return
+        if title == "Device Lockout":
+            self.choose_device_lockout_entities(category)
+        elif title == "Person Tracking":
+            self.choose_person_tracking_people(category)
 
-    def choose_device_lockout_entities(self):
+    def _show_direct_picker(self, picker, title, category, on_save):
+        """Return to the category before starting a save; no nested picker exec loop."""
+        self._active_section_dialog = picker
+        picker.setObjectName("settings-detail:" + title)
+        def finished(result):
+            selection = copy.deepcopy(picker.selected_entities if title == "Device Lockout" else picker.selected_people)
+            self._active_section_dialog = category
+            picker.hide()
+            picker.deleteLater()
+            if result == QDialog.Accepted:
+                on_save(selection)
+            else:
+                self._refresh_settings_write_controls()
+        picker.finished.connect(finished)
+        picker.open()
+
+    def _selection_status(self, message, error=False):
+        self._selection_feedback = (message, error)
+        active = self._active_section_dialog
+        if active and active.objectName() == "settings-category:home_assistant":
+            label = active.findChild(QLabel, "settings-selection-status")
+            if label:
+                label.setText(message)
+                label.setStyleSheet("color:#ffbcad; background:transparent;" if error else "color:#a0eee5; background:transparent;")
+                label.setVisible(bool(message))
+
+    def choose_device_lockout_entities(self, category=None):
         if self._settings_write_jobs:
             return
-        dlg = DeviceLockoutSelectionDialog(self.s, self.selected_device_lockout_entities(), self)
+        category = category if isinstance(category, QDialog) else self._active_section_dialog
+        if category is None:
+            return
+        dlg = DeviceLockoutSelectionDialog(self.s, self.selected_device_lockout_entities(), category)
         def apply(entities):
-            # Only write feature-owned fields; other configuration edits can proceed safely.
-            snapshot = copy.deepcopy(self.s.config)
-            ha = snapshot.setdefault("integrations", {}).setdefault("homeAssistant", {})
-            save_lockout_records(ha, entities)
+            self._selection_status("Saving Device Lockout…")
             def done(record):
                 actual = record.get("config") if isinstance(record, dict) else None
-                saved_ha = (actual or snapshot).get("integrations", {}).get("homeAssistant", {})
+                saved_ha = (actual or {}).get("integrations", {}).get("homeAssistant", {})
+                def targets(items):
+                    return {item["entityId"]: (item["lockedState"], bool(item.get("alexa"))) for item in items}
+                if (not all(key in saved_ha for key in (ALEXA_KEY, DEVICE_KEY, "alexaLockoutSchemaVersion"))
+                    or targets(lockout_records(saved_ha)) != targets(entities)):
+                    failed("The backend did not confirm the saved devices. Reopen the list and retry.")
+                    return
                 live_ha = self.s.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
                 for key in (ALEXA_KEY, DEVICE_KEY, "alexaLockoutSchemaVersion"):
                     live_ha[key] = copy.deepcopy(saved_ha[key])
-                self.device_lockout_summary.setText(self.device_lockout_summary_text())
+                self._selection_status("Device Lockout saved")
                 self.saved.emit()
                 parent = self.parent()
                 if parent is not None and hasattr(parent, "apply_alexa_lockout_state"):
                     parent.apply_alexa_lockout_state(bool(getattr(parent, "navigation_locked", False)))
-            self.run_settings_write("device-lockout-save", lambda: self.s.api.post("/api/settings/feature-config", {"deviceLockout": entities}), done,
-                lambda error: QMessageBox.warning(self, "Device Lockout", error))
-        dlg.saved.connect(apply)
-        dlg.exec_()
+            def failed(error):
+                self._selection_status("Device Lockout was not confirmed: " + str(error), True)
+                # Keep previous values; show the error even if user backed out of the category.
+                if self._active_section_dialog is None:
+                    QMessageBox.warning(self, "Device Lockout", str(error))
+            self.run_settings_write("device-lockout-save", lambda: self.s.api.post("/api/settings/feature-config", {"deviceLockout": entities}, timeout=5.0), done, failed)
+        self._show_direct_picker(dlg, "Device Lockout", category, apply)
 
     def refresh_volume_lock_feature(self):
         enabled = audio_volume_lock_config(self.s.config)["featureEnabled"]
@@ -17645,46 +17784,39 @@ class SettingsDialog(QDialog):
         dlg.exec_()
 
 
-    def choose_person_tracking_people(self):
+    def choose_person_tracking_people(self, category=None):
+        if self._settings_write_jobs:
+            return
+        category = category if isinstance(category, QDialog) else self._active_section_dialog
+        if category is None:
+            return
         current = self.s.thermostat.get("people") if isinstance(self.s.thermostat, dict) else []
         dlg = PeopleSelectionDialog(
-            self.s,
-            current if isinstance(current, list) else [],
-            self,
+            self.s, current if isinstance(current, list) else [], category,
             title="Person Tracking",
-            note="Select the Home Assistant person entries that appear on the main thermostat screen. This list is display-only and does not control Auto Away/Home.",
+            note="Select people to show on the main thermostat screen. This is separate from Auto Away / Home.",
         )
-
         def apply(people):
-            previous = copy.deepcopy(self.s.thermostat.get("people") or [])
+            self._selection_status("Saving Person Tracking…")
             clean = copy.deepcopy(people if isinstance(people, list) else [])
-            self.s.thermostat["people"] = clean
-            if hasattr(self, "person_tracking_summary"):
-                self.person_tracking_summary.setText(self.people_summary_text())
-                self.person_tracking_summary.repaint()
-
             def done(result):
-                if isinstance(result, dict):
-                    self.s.ingest_thermostat(result)
-                if hasattr(self, "person_tracking_summary"):
-                    self.person_tracking_summary.setText(self.people_summary_text())
+                detail = thermostat_detail_payload(result) if isinstance(result, dict) else {}
+                def ids(items):
+                    return [str(item.get("entityId") or item.get("entity_id") or "").strip()
+                            for item in items if isinstance(item, dict)]
+                reported = detail.get("people")
+                if not isinstance(reported, list) or ids(reported) != ids(clean):
+                    failed("The backend did not confirm the selected people. Reopen the list and retry.")
+                    return
+                self.s.ingest_thermostat(result)
+                self._selection_status("Person Tracking saved")
                 self.saved.emit()
-
             def failed(error):
-                self.s.thermostat["people"] = previous
-                if hasattr(self, "person_tracking_summary"):
-                    self.person_tracking_summary.setText(self.people_summary_text())
-                QMessageBox.warning(self, "Person Tracking", error)
-
-            self.run_settings_write(
-                "person-tracking",
-                lambda: self.s.api.thermostat_update({"people": clean}),
-                done,
-                failed,
-            )
-
-        dlg.saved.connect(apply)
-        dlg.exec_()
+                self._selection_status("Person Tracking was not confirmed: " + str(error), True)
+                if self._active_section_dialog is None:
+                    QMessageBox.warning(self, "Person Tracking", str(error))
+            self.run_settings_write("person-tracking", lambda: self.s.api.thermostat_update({"people": clean}), done, failed)
+        self._show_direct_picker(dlg, "Person Tracking", category, apply)
 
     def current_inside_door_entry(self) -> dict | None:
         pause = self.s.thermostat.get("pauseFunction") if isinstance(self.s.thermostat, dict) else {}
@@ -19354,17 +19486,7 @@ class SettingsDialog(QDialog):
         jarvis_save_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
         jarvis.layout().addWidget(jarvis_save_note)
 
-        device_lockout = self.add_section("Device Lockout", -2, 2, 1, 2)
-        lock_note = QLabel("Choose lights, switches, input booleans or Alexa access switches. For each, select ON or OFF while this screen is locked. Devices are checked every 30 seconds. Unlocking restores Alexa access and releases all other devices.")
-        lock_note.setWordWrap(True)
-        lock_note.setFont(font(10, QFont.Bold))
-        device_lockout.layout().addWidget(lock_note)
-        self.device_lockout_summary = QLabel(self.device_lockout_summary_text())
-        self.device_lockout_summary.setWordWrap(True)
-        device_lockout.layout().addWidget(self.device_lockout_summary)
-        choose = RoundButton("Choose Devices", active=True, min_h=44)
-        choose.clicked.connect(self.choose_device_lockout_entities)
-        device_lockout.layout().addWidget(choose)
+        self.add_section_link("Device Lockout", -2, 2, self.choose_device_lockout_entities, 1, 2)
 
         volume_feature = self.add_section("Volume Lock", -2, 0, 1, 2)
         note = QLabel("Enable this feature to show Volume Lock on the Audio screen. Disable it to hide the button and stop this panel's volume limits and schedule. Saved limits are retained.")
@@ -19691,24 +19813,7 @@ class SettingsDialog(QDialog):
         intimacy_behavior.setStyleSheet("color:#c6d4e7; background:rgba(5,10,20,0.34); border:1px solid rgba(229,151,201,0.20); border-radius:8px; padding:6px 8px;")
         intimacy.layout().addWidget(intimacy_behavior)
 
-        person_tracking = self.add_section("Person Tracking", 4, 2, 1, 2)
-        self.person_tracking_summary = QLabel(self.people_summary_text())
-        self.person_tracking_summary.setWordWrap(True)
-        self.person_tracking_summary.setFont(font(7, QFont.Black))
-        self.person_tracking_summary.setStyleSheet("color:#c4d0e5; background:rgba(5,10,20,0.42); border:1px dashed rgba(160,180,210,0.26); border-radius:8px; padding:4px;")
-        pick_people = RoundButton("Choose Tracking", active=True, min_h=28)
-        pick_people.setMinimumWidth(148)
-        pick_people.clicked.connect(self.choose_person_tracking_people)
-        person_row = QHBoxLayout()
-        person_row.setSpacing(6)
-        person_row.addWidget(self.person_tracking_summary, 1)
-        person_row.addWidget(pick_people)
-        person_tracking.layout().addLayout(person_row)
-        person_note = QLabel("These entries only decide what appears on the main thermostat screen. They do not control Auto Away/Home.")
-        person_note.setWordWrap(True)
-        person_note.setFont(font(7, QFont.Black))
-        person_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
-        person_tracking.layout().addWidget(person_note)
+        self.add_section_link("Person Tracking", 4, 2, self.choose_person_tracking_people, 1, 2)
 
         door_source = self.add_section("Doors / Comfort Pause", 3, 0, 1, 2)
         self.inside_door_label = QLabel(self.inside_door_summary_text())
@@ -20482,75 +20587,40 @@ class SettingsDialog(QDialog):
         open_outdoor_temperature_picker(self, self.load_ha_entities_async, self.run_settings_write, self.saved.emit)
 
     def show_hardware(self):
-        if getattr(self, "_hardware_info_loading", False):
+        if self._active_section_dialog is not None:
             return
-        self._hardware_info_loading = True
-        self.hardware.setEnabled(False)
-        self.hardware.setText("Loading…")
-
-        def worker():
-            info = self.s.api.get("/api/system/info")
-            hw = self.s.api.get("/api/hardware/status")
-            return {"info": info, "hardware": hw}
-
-        def finish():
-            self._hardware_info_loading = False
-            self.hardware.setEnabled(True)
-            self.hardware.setText("Hardware")
-
-        def done(result):
-            finish()
-            data = result if isinstance(result, dict) else {}
-            info = data.get("info") if isinstance(data.get("info"), dict) else {}
-            hw = data.get("hardware") if isinstance(data.get("hardware"), dict) else {}
-            msg = (
-                f"{info.get('thermostatName') or info.get('name')}\n"
-                f"{info.get('address')}\n"
-                f"Version {info.get('version')}\n"
-                f"{info.get('uptime')}\n"
-                f"Thermal {info.get('thermal')}\n\n"
-                f"Relays: {hw.get('relays') or hw}"
-            )
-            QMessageBox.information(self, "Hardware Information", msg)
-
-        def failed(error):
-            finish()
-            QMessageBox.warning(self, "Hardware Information", error)
-
-        self.run_settings_async("hardware-info", worker, done, failed)
-
-
-    def show_history(self):
-        if getattr(self, "_history_loading", False):
-            return
-        self._history_loading = True
-        self.history.setEnabled(False)
-        self.history.setText("Loading…")
-
-        def worker():
-            return self.s.api.get("/api/history")
-
-        def finish():
-            self._history_loading = False
-            self.history.setEnabled(True)
-            self.history.setText("History")
-
-        def done(result):
-            finish()
-            hist = result if isinstance(result, dict) else {}
-            items = hist.get("events") or hist.get("history") or []
-            if not items:
-                msg = "No HVAC history entries yet."
-            else:
-                msg = "\n".join(str(x)[:180] for x in items[-15:])
-            QMessageBox.information(self, "History", msg)
-
-        def failed(error):
-            finish()
-            QMessageBox.warning(self, "History", error)
-
-        self.run_settings_async("history", worker, done, failed)
-
+        dlg = HardwareInformationDialog(self, self.s.system_info)
+        self._active_section_dialog = dlg
+        def finished(_result):
+            if self._active_section_dialog is dlg:
+                self._active_section_dialog = None
+            dlg.deleteLater()
+        dlg.finished.connect(finished)
+        def refresh():
+            if dlg.loading or self._active_section_dialog is not dlg:
+                return
+            dlg.set_loading(True)
+            def worker():
+                result = {}
+                for key, route, timeout in (("info", "/api/system/info", 5.0), ("hardware", "/api/hardware/status", 12.0)):
+                    try:
+                        data = self.s.api.get(route, timeout=timeout)
+                        if not isinstance(data, dict) or data.get("ok") is False:
+                            raise RuntimeError("No valid response")
+                        result[key] = data
+                    except Exception as exc:
+                        result[key + "Error"] = str(exc)
+                return result
+            def done(result):
+                if self._active_section_dialog is dlg:
+                    dlg.set_result(result)
+            def failed(error):
+                if self._active_section_dialog is dlg:
+                    dlg.set_result({"infoError": str(error), "hardwareError": str(error)})
+            self.run_settings_async("hardware-info", worker, done, failed)
+        dlg.refresh_requested.connect(refresh)
+        dlg.open()
+        refresh()
 
 
 class AlarmCountdownRing(QWidget):
