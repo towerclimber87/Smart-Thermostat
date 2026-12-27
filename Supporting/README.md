@@ -1,6 +1,10 @@
-## Current bundled IHA integration (10.20.3)
+## Current bundled IHA integration (10.20.4)
 
-The included `Supporting/iha.zip` contains IHA integration version **10.20.3**. Install/merge this package into Home Assistant's existing `/config/custom_components/iha/` directory and restart Home Assistant after updating.
+The included `Supporting/iha.zip` contains IHA integration version **10.20.4**. Install/merge this package into Home Assistant's existing `/config/custom_components/iha/` directory and restart Home Assistant after updating.
+
+## JARVIS automatic Alexa Devices speech routing (10.20.4)
+
+The integration now automatically distinguishes the official Alexa Devices integration (`alexa_devices`), the Alexa Media Player custom integration (`alexa_media`), and standard media players. The selected media player on each thermostat determines the route. For Alexa Devices, IHA resolves the matching enabled and available Speak notification entity on the same Home Assistant device and config entry, then calls `notify.send_message` with the announcement text. If Speak is unavailable, an available Announce entity on that same device is used instead (with the Echo's announcement chime). No room-specific names or notification IDs are hardcoded. The Alexa Media Player and Sonos routes are preserved. Both JARVIS announcement and Ask JARVIS share this logic. Alexa uses its own voice and estimated playback duration; other players continue using the configured Home Assistant TTS voice. No dashboard YAML or thermostat firmware updates are needed.
 
 ## JARVIS Alexa Media Player speech routing (10.20.3)
 

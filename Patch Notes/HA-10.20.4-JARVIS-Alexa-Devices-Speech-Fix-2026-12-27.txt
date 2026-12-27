@@ -1,0 +1,37 @@
+IHA Smart Thermostat — Home Assistant integration 10.20.4
+December 27, 2026
+
+JARVIS automatic Alexa Devices speech routing
+
+Fixes the official Alexa Devices integration where generic TTS playback
+returned "Music provider music is not available" and notify.alexa_media
+did not exist. The user verified native notify.send_message with the
+Echo's Speak entity in Home Assistant.
+
+The updated IHA integration automatically reads the selected media player's
+integration platform every time JARVIS speaks:
+- Official Alexa Devices: resolve Speak (or available Announce fallback)
+  on the same registered device/account. Call notify.send_message.
+- Alexa Media Player custom integration: existing notify.alexa_media TTS.
+- Sonos and other compatible standard media players: existing tts.speak.
+
+Notification targets are not hardcoded, and a renamed Speak entity is
+resolved via registry metadata. An unavailable or ambiguous notification
+target produces a clear error instead of sending to another room. Both
+Ask JARVIS and JARVIS Announcement use the shared routing function.
+Preserves panel text/display, configured announcement volume, and restoration.
+Alexa uses its own device voice; playback duration is estimated.
+
+Install:
+1. Extract this ZIP into the root of the Smart-Thermostat Development repo,
+   overwriting matching files. Commit/push these changes as usual.
+2. Update Home Assistant: extract Supporting/iha.zip into the existing
+   /config/custom_components/ directory so the iha folder is merged.
+   Do not remove other existing integration files.
+3. Restart Home Assistant and test the existing JARVIS card on an Alexa room
+   and a Sonos room. No dashboard/YAML or thermostat updates needed.
+
+Wall-panel software version remains 17.27. Integration version 10.20.4.
+Validation: all Python/JSON and card JavaScript syntax checked. Mocked
+service routing, device matching, failure, volume restoration, and timing
+tests passed. The complete patch has not been tested on a running HA system.
