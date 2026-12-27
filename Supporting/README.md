@@ -1,6 +1,10 @@
-## Current bundled IHA integration (10.20.2)
+## Current bundled IHA integration (10.20.3)
 
-The included `Supporting/iha.zip` contains IHA integration version **10.20.2**. Install/merge this package into Home Assistant's existing `/config/custom_components/iha/` directory and restart Home Assistant after updating.
+The included `Supporting/iha.zip` contains IHA integration version **10.20.3**. Install/merge this package into Home Assistant's existing `/config/custom_components/iha/` directory and restart Home Assistant after updating.
+
+## JARVIS Alexa Media Player speech routing (10.20.3)
+
+JARVIS now detects Alexa Media Player speakers using the selected entity's integration platform and sends native speech via `notify.alexa_media` rather than passing an audio URL to the Echo. Sonos and other media players retain the existing `tts.speak` route. Alexa uses its device voice; the configured Home Assistant voice continues to apply to Sonos. Announcement volume restoration and visual synchronization remain in IHA. No dashboard or wall-panel software changes are required.
 
 ## JARVIS Announcement dashboard card (10.20.2)
 

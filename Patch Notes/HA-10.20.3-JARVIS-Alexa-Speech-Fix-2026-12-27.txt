@@ -1,0 +1,65 @@
+Repository-root patch for IHA 10.20.3. Extract into the existing GitHub project root. Do not unpack the nested Supporting/iha.zip into the root. Wall-panel version 17.26 and all wall-panel software are unchanged.
+
+# IHA Smart Thermostat 10.20.3 — 2026-12-27
+
+## JARVIS Alexa Media Player speech fix
+
+### Issue
+JARVIS announcements worked with Sonos but failed on Alexa speakers with
+"Music provider music is not available." The previous integration sent all
+speakers through Home Assistant's generic `tts.speak` action, which passes
+a generated audio URL to the media player.
+
+### Changes
+- Identify Alexa Media Player entities from their Home Assistant entity
+  registry platform (`alexa_media`), not the entity name or room name.
+- For Alexa speakers, route the same spoken text to `notify.alexa_media`
+  with `data.type: tts` and the exact selected media_player entity as target.
+- Continue using the existing native `tts.speak` route, configured voice,
+  and language for Sonos and other speakers.
+- Keep both `iha.jarvis_announcement` and `iha.ask_jarvis` on their shared
+  speech path. No dashboard YAML, service arguments or thermostat firmware
+  configuration changes are necessary.
+- Apply the configured announcement volume and restore the prior volume
+  after the speech window or on a reported playback failure.
+- Keep the panel's visual overlay and text synchronized with speech.
+  Alexa hides notification speech from regular playback state, so its
+  cleanup uses the existing text-derived duration plus a delivery buffer.
+- If the Alexa Media Player notify action is missing, report a clear
+  error without modifying the speaker's volume.
+
+### Important
+Alexa uses the Echo device's native voice and language settings. The
+Home Assistant cloud TTS voice, such as JennyNeural, still applies to Sonos
+but cannot be imposed via Alexa's native speech action. Amazon cloud delay
+may vary, and overlay/volume restoration timing is estimated for Alexa.
+This fix targets the existing Alexa Media Player custom integration
+(`alexa_media`); it requires its `notify.alexa_media` action to be available.
+
+### Update
+Replace the existing bundled `Supporting/iha.zip` with this version using
+the repository-root patch. Install/merge the integration into
+`/config/custom_components/iha/` as before and restart Home Assistant.
+The existing JARVIS dashboard card continues to work; no card re-addition
+is needed. Refresh the browser if required.
+
+Test the same announcement on an Alexa-connected thermostat, then on a
+Sonos-connected thermostat. If Alexa still fails, verify the
+`notify.alexa_media` action directly in Developer Tools using:
+
+```yaml
+action: notify.alexa_media
+data:
+  message: This is a JARVIS audio test.
+  target:
+    - media_player.YOUR_ECHO_ENTITY
+  data:
+    type: tts
+```
+
+### Validation
+- Python and JavaScript syntax checks passed.
+- Mocked action routing tests passed for Alexa and Sonos, exact target
+  selection, volume restoration, overlay timing, missing notify action,
+  failure handling, disabled speech and media-player overrides.
+- No live Alexa or Sonos playback test was performed.
