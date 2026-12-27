@@ -1,0 +1,43 @@
+IHA Smart Thermostat — 17.29
+December 27, 2026
+Base: 17.28
+
+Live Web UI
+- The primary browser interface now displays the actual X11/Qt touchscreen,
+  preserving all existing navigation, settings pages, dialogs, themes,
+  conditional controls, and native device/control paths.
+- System summary retains Version, Host, Thermal, Uptime, Config Version,
+  and Updated. Backup & Restore is a button immediately to the left of
+  Shut Down Web UI, above the live screen.
+- Remote click, press-and-hold, drag, scroll, and fullscreen viewing.
+  Uses existing on-screen text keyboards and PIN dialogs. Browser and wall
+  panel share one real screen (not independent sessions).
+- Frames use high-quality JPEG in memory, captured on demand and throttled
+  (normal maximum 4 frames/sec at the bridge; browser about 3/sec).
+  No screen history, cache images, or routine SD writes are introduced.
+- Existing native settings/comfort/HVAC/HA/relay logic is not duplicated
+  or changed. Native screen sleep, wake-only first touch and thermal
+  input protection apply. Lost gestures are released by a short watchdog.
+- Existing temporary portal remains compatible with the Home Assistant
+  Web UI switch. Continue to Screen dismisses the address popup while
+  keeping the portal active. Explicit shutdown, HA switch-off and
+  inactivity timeout terminate browser access. Passive streaming does not
+  renew the timeout. Mirror access requires the active portal, local LAN,
+  same-origin requests and a temporary memory-only session token.
+- Original verified backup format and transactional restore retained.
+  Browser restore requires the native panel to be unlocked, awake, and
+  not busy; input is suspended until the asynchronous configuration reload.
+  Advanced legacy web-only forms including JARVIS settings remain
+  separately accessible rather than silently removing them.
+
+Deployment
+- Changed-files-only ZIP, paths relative to existing application root.
+- Includes VERSION, server.py, web_mirror.py, web_ui/panel.html,
+  native_app/main.py, native_app/panel_mirror.py, scripts/install-native.sh,
+  README.md, tests, and this patch note. No data/ files are included.
+- Restart both smart-thermostat-backend.service and
+  smart-thermostat-native.service after deployment. The installer checks
+  libxtst6, normally already present with the X11 kiosk stack.
+- No changes to persisted configuration keys/schema or HA integration.
+- Full physical Pi/X11/LAN integration was not available in development.
+  Verify live screen and input on the wall unit after installation.

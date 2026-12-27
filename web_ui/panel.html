@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Thermostat Web UI</title>
+<style>
+:root { color-scheme:dark; font-family:Arial,Helvetica,sans-serif; color:#f7fbff; background:#101b20; }
+* { box-sizing:border-box; }
+body { margin:0; min-height:100vh; background:radial-gradient(ellipse at 15% 0%,#4c5045,transparent 55%),radial-gradient(ellipse at 70% 55%,#365d5d,transparent 65%),#101b20; }
+.wrap { width:min(1480px,calc(100% - 32px)); margin:auto; padding:22px 0 32px; }
+.hero { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; }
+.eyebrow { color:#a9ebd9; font-size:12px; font-weight:900; letter-spacing:2px; text-transform:uppercase; }
+h1 { font-size:clamp(30px,4vw,50px); line-height:1.05; margin:6px 0 8px; }
+h2 { font-size:24px; margin:0 0 8px; }
+p { margin:8px 0; }
+.muted { color:#c5d4d6; line-height:1.45; }
+.pill, .card, dialog { border:1px solid rgba(211,239,234,.25); background:linear-gradient(145deg,rgba(192,221,215,.15),rgba(21,38,43,.75)); box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 12px 28px rgba(4,15,18,.17); }
+.pill { padding:10px 14px; border-radius:999px; white-space:nowrap; font-size:14px; }
+.summary-grid { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:10px; margin:16px 0 12px; }
+.card { border-radius:18px; padding:14px; min-width:0; }
+.label { color:#aac5c4; font-size:11px; text-transform:uppercase; font-weight:900; letter-spacing:1px; margin-bottom:7px; }
+.value { font-size:15px; font-weight:800; overflow-wrap:anywhere; }
+.portal-controls { display:flex; gap:10px; align-items:center; justify-content:flex-end; flex-wrap:wrap; margin:0 0 12px; }
+button, .button { font:inherit; font-size:14px; font-weight:800; color:#effffd; border:1px solid #8bb6ac66; background:#406560; border-radius:12px; padding:11px 16px; min-height:42px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; text-decoration:none; }
+button:hover, .button:hover { background:#527a73; }
+button:disabled { opacity:.5; cursor:not-allowed; }
+button:focus-visible, a:focus-visible, #panel-image:focus-visible { outline:2px solid #a9ebd9; outline-offset:3px; }
+.secondary { background:#243b3d; }
+.danger { background:#692f35; border-color:#eb999c77; color:#ffe4e4; }
+.danger:hover { background:#853f44; }
+.mirror { margin:0 auto; width:min(1280px,100%); }
+.mirror-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:0 0 9px; }
+.live-state { font-size:13px; color:#c5d4d6; display:flex; align-items:center; gap:8px; }
+.dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#e1a76c; flex:none; }
+.dot.live { background:#8be3b2; }
+.screen-shell { position:relative; width:100%; display:grid; place-items:center; overflow:hidden; border:1px solid #b4dad233; border-radius:14px; background:#05090b; box-shadow:0 16px 45px #0007; }
+#panel-image { width:100%; display:block; height:auto; touch-action:none; user-select:none; -webkit-user-drag:none; cursor:default; }
+#panel-image.ready { cursor:pointer; }
+#screen-placeholder { min-height:clamp(230px,45vw,600px); display:flex; flex-direction:column; justify-content:center; align-items:center; max-width:80%; text-align:center; }
+[hidden] { display:none !important; }
+#screen-message { margin-top:8px; }
+.screen-shell:fullscreen { border:0; border-radius:0; display:grid; place-items:center; background:#000; padding:0; }
+.screen-shell:fullscreen #panel-image { width:auto; height:auto; max-height:100vh; max-width:100vw; object-fit:contain; }
+.screen-shell:fullscreen #panel-image.wide { width:100vw; height:auto; }
+.screen-shell:fullscreen #panel-image.tall { width:auto; height:100vh; }
+.hint { margin:11px 0 0; font-size:13px; color:#c5d4d6; line-height:1.5; }
+dialog { color:inherit; padding:24px; width:min(760px,calc(100% - 28px)); max-height:90vh; border-radius:20px; background:#1d3033; }
+dialog::backdrop { background:#000a; backdrop-filter:blur(4px); }
+.dialog-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; margin-bottom:16px; }
+.actions { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+.action { display:flex; flex-direction:column; gap:10px; }
+.action p { flex:1; margin:0; }
+input[type=file] { padding:10px; max-width:100%; border:1px dashed #90b7ae77; border-radius:10px; background:#122023; color:#dce9e8; }
+.status { min-height:24px; margin:12px 0; color:#c5d4d6; line-height:1.45; overflow-wrap:anywhere; }
+.status.bad { color:#ffb5b5; }
+.status.good { color:#9ee5bb; }
+.legacy { display:inline-block; color:#a9ebd9; font-size:13px; margin-top:6px; }
+.closed { max-width:700px; margin:18vh auto 0; }
+body.original { background:radial-gradient(circle at 15% 0%,rgba(70,232,255,.24),transparent 28%),linear-gradient(135deg,#071222,#101d35 52%,#050913); }
+body.original .eyebrow, body.original .legacy { color:#46e8ff; }
+body.original .card,body.original .pill,body.original dialog { background:linear-gradient(145deg,#263b55,#111c31); border-color:#ffffff25; }
+body.original .label,body.original .muted,body.original .hint { color:#a8b6cf; }
+body.original button:not(.danger) { background:#233b5a; border-color:#667fa566; }
+body.original button:not(.danger):hover { background:#294e75; }
+@media(max-width:900px) { .summary-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+@media(max-width:520px) { .wrap { width:calc(100% - 20px); padding-top:14px; } .hero { flex-direction:column; gap:8px; } .summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .actions { grid-template-columns:1fr; } .portal-controls { justify-content:stretch; } .portal-controls button { flex:1; } .mirror-bar { flex-wrap:wrap; } }
+</style>
+</head>
+<body>
+<main class="wrap" id="portal">
+  <header class="hero">
+    <div><div class="eyebrow">Smart Thermostat Web UI</div><h1 id="name">Smart Thermostat</h1>
+      <div class="muted">The browser and wall panel share the same live screen.</div>
+    </div>
+    <div class="pill" id="address">—</div>
+  </header>
+  <section class="summary-grid" aria-label="System information">
+    <div class="card"><div class="label">Version</div><div class="value" id="version">—</div></div>
+    <div class="card"><div class="label">Host</div><div class="value" id="host">—</div></div>
+    <div class="card"><div class="label">Thermal</div><div class="value" id="thermal">—</div></div>
+    <div class="card"><div class="label">Uptime</div><div class="value" id="uptime">—</div></div>
+    <div class="card"><div class="label">Config Version</div><div class="value" id="configVersion">—</div></div>
+    <div class="card"><div class="label">Updated</div><div class="value" id="updatedAt">—</div></div>
+  </section>
+  <div class="portal-controls">
+    <button id="backup-restore" type="button" class="secondary">Backup &amp; Restore</button>
+    <button id="shutdown-web-ui" type="button" class="danger">Shut Down Web UI</button>
+  </div>
+  <section class="mirror" aria-label="Interactive live thermostat touchscreen">
+    <div class="mirror-bar">
+      <div class="live-state" role="status"><span class="dot" id="connection-dot"></span><span id="connection-status">Connecting to touchscreen…</span></div>
+      <button id="fullscreen" class="secondary" type="button">Full Screen</button>
+    </div>
+    <div class="screen-shell" id="screen-shell">
+      <img id="panel-image" alt="Live thermostat touchscreen. Click or drag to operate the same controls as the wall panel." draggable="false" hidden>
+      <div id="screen-placeholder"><h2 id="screen-title">Connecting to touchscreen</h2><p class="muted" id="screen-message">Waiting for the native panel display…</p></div>
+    </div>
+    <p class="hint">Click, hold, drag, or scroll just as you would on the touchscreen. Use the panel's on-screen keyboard and keypads. Viewing alone does not extend the Web UI inactivity timeout.</p>
+  </section>
+</main>
+
+<dialog id="backup-dialog">
+  <div class="dialog-head"><div><h2>Backup &amp; Restore</h2><div class="muted">Save or restore the existing full configuration.</div></div><button class="secondary" id="close-backup" type="button">Close</button></div>
+  <div class="actions">
+    <div class="card action"><div class="label">Download</div><strong>Download configuration</strong><p class="muted">Save a complete JSON backup. It may contain private configuration and access credentials.</p><button type="button" id="download">Download Config</button></div>
+    <div class="card action"><div class="label">Upload</div><strong>Restore configuration</strong><p class="muted">Return to an unlocked, awake main touchscreen page before restoring.</p><input type="file" id="backup-file" accept=".json,application/json"><button type="button" id="upload" class="danger">Upload Config</button></div>
+  </div>
+  <div role="status" class="status" id="backup-status"></div>
+  <a class="legacy" id="legacy-settings" href="/config/web-settings">Advanced legacy web settings (including JARVIS configuration)</a>
+</dialog>
+<section id="closed" class="wrap" hidden><div class="card closed"><div class="eyebrow">Smart Thermostat</div><h1>Web UI is closed</h1><p class="muted" id="closed-reason">Enable Web UI from the wall panel or Home Assistant to start a new session.</p></div></section>
+<script type="application/json" id="portal-bootstrap">__PANEL_BOOTSTRAP__</script>
+<script>
+"use strict";
+const boot = JSON.parse(document.getElementById("portal-bootstrap").textContent);
+const $ = id => document.getElementById(id);
+const image = $("panel-image"), shell = $("screen-shell"), backup = $("backup-dialog");
+let closed = false, lastFrame = -Infinity, interactive = false, currentUrl = "";
+let frameWidth = 0, frameHeight = 0, frameInFlight = false, frameTimer = null;
+let gesture = null, gestureCounter = 0, wheelBusy = false, restoreBusy = false;
+let connectionProblem = "";
+const tokenHeaders = {"X-Thermostat-Portal":boot.token, "X-Panel-Client":boot.clientId};
+const summaryFields = ["name","address","version","host","thermal","uptime","configVersion","updatedAt"];
+function showSummary(summary) {
+  for (const key of summaryFields) {
+    let value = summary[key];
+    if (key === "updatedAt" && Number.isFinite(Number(value)) && Number(value) > 0) {
+      const number = Number(value);
+      value = new Date(number < 1e12 ? number * 1000 : number).toLocaleString();
+    }
+    $(key).textContent = value === null || value === undefined || value === "" || value === 0 ? "—" : String(value);
+  }
+  document.body.classList.toggle("original",summary.theme==="original");
+  document.title = (summary.name || "Smart Thermostat") + " · Web UI";
+}
+showSummary(boot.summary || {});
+function setConnection(message, live) {
+  $("connection-status").textContent = message;
+  $("connection-dot").classList.toggle("live", !!live);
+}
+function clearFrame() {
+  interactive = false;
+  image.classList.remove("ready");
+  image.hidden = true;
+  image.removeAttribute("src");
+  if (currentUrl) URL.revokeObjectURL(currentUrl);
+  currentUrl = "";
+  lastFrame = -Infinity;
+}
+function finishSession(message) {
+  if (closed) return;
+  cancelGesture();
+  closed = true;
+  clearTimeout(frameTimer);
+  clearFrame();
+  if (backup.open) backup.close();
+  if (document.fullscreenElement) document.exitFullscreen().catch(()=>{});
+  $("portal").hidden = true;
+  $("closed").hidden = false;
+  if (message) $("closed-reason").textContent = message;
+}
+async function api(path, options={}, timeout=4500) {
+  const controller = new AbortController();
+  const timer = setTimeout(()=>controller.abort(),timeout);
+  try {
+    const response = await fetch("/api/web-mirror/" + path, {
+      ...options, cache:"no-store", signal:controller.signal,
+      headers:{...tokenHeaders,...(options.headers||{})}
+    });
+    // Keep the timeout active until the entire frame/file/JSON body has arrived.
+    return new Response(await response.arrayBuffer(),{status:response.status,headers:response.headers});
+  } finally { clearTimeout(timer); }
+}
+async function result(response) {
+  if (response.status === 403) {
+    finishSession("The temporary session ended. Enable Web UI on the panel or in Home Assistant, then reload this page.");
+    throw Error("Web UI session ended.");
+  }
+  const payload = await response.json().catch(()=>({}));
+  if (!response.ok || !payload.ok) throw Error(payload.error||"Request failed ("+response.status+").");
+  return payload;
+}
+function post(path, payload, timeout=4500) {
+  return api(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)},timeout).then(result);
+}
+function scheduleFrame(delay) {
+  clearTimeout(frameTimer);
+  if (!closed && !document.hidden && !backup.open) frameTimer = setTimeout(pollFrame,delay);
+}
+function unavailable(message) {
+  connectionProblem = message;
+  interactive = false;
+  cancelGesture();
+  clearFrame();
+  $("screen-placeholder").hidden = false;
+  $("screen-title").textContent = "Live touchscreen unavailable";
+  $("screen-message").textContent = message;
+  setConnection("Reconnecting…",false);
+}
+function resizeFullscreen() {
+  if (!frameWidth || !frameHeight) return;
+  const wide = frameWidth/frameHeight >= window.innerWidth/window.innerHeight;
+  image.classList.toggle("wide",wide);
+  image.classList.toggle("tall",!wide);
+}
+async function pollFrame() {
+  if (closed || document.hidden || backup.open || frameInFlight) return;
+  frameInFlight = true;
+  const started = performance.now();
+  let delay = 300;
+  try {
+    const response = await api("frame",{},3500);
+    if (response.status === 403) { finishSession("The Web UI was shut down or timed out. Re-enable it to reconnect."); return; }
+    if (response.status === 429) { delay=400; return; }
+    if (!response.ok) {
+      const detail = await response.json().catch(()=>({}));
+      throw Error(detail.error||"The native touchscreen is not responding.");
+    }
+    const width = Number(response.headers.get("X-Panel-Width"));
+    const height = Number(response.headers.get("X-Panel-Height"));
+    const canInteract = response.headers.get("X-Panel-Interactive")==="1";
+    const url = URL.createObjectURL(await response.blob());
+    try {
+      const candidate = new Image();
+      candidate.src = url;
+      await candidate.decode();
+      if (!width || !height || candidate.naturalWidth !== width || candidate.naturalHeight !== height) throw Error("Received an invalid touchscreen image.");
+      if (closed || document.hidden || backup.open) return;
+      if (gesture && (width!==frameWidth || height!==frameHeight || !canInteract)) cancelGesture();
+      const old = currentUrl;
+      currentUrl = url;
+      image.src = url;
+      if (old) URL.revokeObjectURL(old);
+      frameWidth=width; frameHeight=height;
+      lastFrame=performance.now();
+      interactive=canInteract;
+      connectionProblem="";
+      image.hidden=false;
+      $("screen-placeholder").hidden=true;
+      image.classList.toggle("ready",interactive);
+      resizeFullscreen();
+      setConnection(canInteract?"Live · interactive touchscreen":"Live · panel input temporarily unavailable",true);
+      delay = canInteract ? Math.max(40,300-(performance.now()-started)) : 1000;
+    } finally { if (currentUrl!==url) URL.revokeObjectURL(url); }
+  } catch (error) {
+    if (!closed) unavailable(error.name==="AbortError"?"The touchscreen did not respond in time.":error.message||String(error));
+    delay=1500;
+  } finally { frameInFlight=false; scheduleFrame(delay); }
+}
+function canInput() { return !closed && !document.hidden && !backup.open && !restoreBusy && interactive && !image.hidden && performance.now()-lastFrame<1600; }
+function position(event) {
+  const r=image.getBoundingClientRect();
+  return {x:Math.max(0,Math.min(frameWidth-1,Math.floor((event.clientX-r.left)*frameWidth/r.width))),
+    y:Math.max(0,Math.min(frameHeight-1,Math.floor((event.clientY-r.top)*frameHeight/r.height))),width:frameWidth,height:frameHeight};
+}
+function cancelNative(g) {
+  // Best effort during navigation/disconnect. The native lease releases any
+  // outstanding button even if this request cannot get through.
+  fetch("/api/web-mirror/pointer",{method:"POST",cache:"no-store",keepalive:true,
+    headers:{...tokenHeaders,"Content-Type":"application/json"},
+    body:JSON.stringify({action:"cancel",gesture:g.id})}).catch(()=>{});
+}
+function cancelGesture() {
+  if (!gesture) return;
+  const g=gesture;
+  gesture=null; g.cancelled=true;
+  cancelNative(g);
+}
+async function pump(g) {
+  if (g.busy || g.cancelled || gesture!==g) return;
+  g.busy=true;
+  try {
+    for (;;) {
+      if (g.cancelled || gesture!==g) { cancelNative(g); return; }
+      let action, coords;
+      if (!g.sentDown) { action="down"; coords=g.start; g.sentDown=true; }
+      else if (g.end) { action="up"; coords=g.end; }
+      else if (g.move) { action="move"; coords=g.move; g.move=null; }
+      else if (performance.now()-g.lastSent>450) { action="keep"; coords={}; }
+      else return;
+      await post("pointer",{action,gesture:g.id,...coords},2500);
+      g.lastSent=performance.now();
+      if (action==="up") { if (gesture===g) gesture=null; return; }
+    }
+  } catch(error) {
+    if (gesture===g) { cancelGesture(); if (!closed) setConnection(error.message||"Touchscreen input failed",false); }
+    else cancelNative(g);
+  } finally { g.busy=false; }
+}
+image.addEventListener("pointerdown",event=>{
+  if (event.button!==0 || !event.isPrimary || gesture || wheelBusy || !canInput()) return;
+  event.preventDefault();
+  image.setPointerCapture(event.pointerId);
+  const g={id:++gestureCounter,pointerId:event.pointerId,start:position(event),sentDown:false,busy:false,lastSent:performance.now()};
+  gesture=g; pump(g);
+});
+image.addEventListener("pointermove",event=>{
+  const g=gesture;
+  if (!g || g.pointerId!==event.pointerId || g.end) return;
+  event.preventDefault();
+  g.move=position(event); pump(g);
+});
+image.addEventListener("pointerup",event=>{
+  const g=gesture;
+  if (!g || g.pointerId!==event.pointerId) return;
+  event.preventDefault();
+  g.end=position(event); g.move=null; pump(g);
+});
+image.addEventListener("pointercancel",cancelGesture);
+image.addEventListener("lostpointercapture",()=>{ if (gesture && !gesture.end) cancelGesture(); });
+image.addEventListener("contextmenu",event=>event.preventDefault());
+image.addEventListener("wheel",async event=>{
+  if (!canInput() || gesture) return;
+  event.preventDefault();
+  if (wheelBusy || !event.deltaY) return;
+  wheelBusy=true;
+  try { await post("pointer",{action:"wheel",gesture:++gestureCounter,...position(event),steps:Math.sign(event.deltaY)*Math.min(3,Math.max(1,Math.round(Math.abs(event.deltaY)/80)))},2500); }
+  catch(e){ if(!closed)setConnection(e.message||String(e),false); }
+  finally { wheelBusy=false; }
+},{passive:false});
+setInterval(()=>{
+  if (gesture && (!canInput() || connectionProblem)) cancelGesture();
+  else if (gesture) pump(gesture);
+  if (!closed && !document.hidden && !backup.open && !image.hidden && performance.now()-lastFrame>=1600) {
+    unavailable("Waiting for a fresh touchscreen image.");
+  }
+},180);
+window.addEventListener("blur",cancelGesture);
+window.addEventListener("pagehide",()=>{cancelGesture();clearTimeout(frameTimer);});
+window.addEventListener("pageshow",()=>{if(!closed){refreshSummary();scheduleFrame(0);}});
+document.addEventListener("visibilitychange",()=>{
+  if(document.hidden){cancelGesture();clearTimeout(frameTimer);clearFrame();}
+  else if(!closed){refreshSummary();scheduleFrame(0);}
+});
+window.addEventListener("resize",resizeFullscreen);
+document.addEventListener("fullscreenchange",resizeFullscreen);
+$("fullscreen").addEventListener("click",()=>{
+  if (document.fullscreenElement) document.exitFullscreen().catch(()=>{});
+  else if(shell.requestFullscreen) shell.requestFullscreen().catch(e=>setConnection(e.message||"Fullscreen not available",false));
+});
+if(!shell.requestFullscreen)$("fullscreen").hidden=true;
+async function refreshSummary() {
+  if (closed || document.hidden) return;
+  try { const data=await result(await api("status")); showSummary(data); }
+  catch(e){ if(!closed) $("address").title="System information refresh failed"; }
+}
+setInterval(refreshSummary,12000);
+$("backup-restore").addEventListener("click",()=>{
+  cancelGesture(); clearTimeout(frameTimer); backup.showModal();
+});
+$("close-backup").addEventListener("click",()=>{if(!restoreBusy)backup.close();});
+$("legacy-settings").addEventListener("click",event=>{if(restoreBusy)event.preventDefault();});
+backup.addEventListener("cancel",event=>{if(restoreBusy)event.preventDefault();});
+backup.addEventListener("close",()=>{if(!closed){refreshSummary();scheduleFrame(0);}});
+function backupMessage(text, type="") { const el=$("backup-status");el.textContent=text;el.className="status "+type; }
+$("download").addEventListener("click",async()=>{
+  const button=$("download");button.disabled=true;backupMessage("Creating configuration backup…");
+  try {
+    const response=await api("backup",{},30000);
+    if(!response.ok){await result(response);return;}
+    const blob=await response.blob();
+    const match=(response.headers.get("Content-Disposition")||"").match(/filename="([^"]+)"/);
+    const url=URL.createObjectURL(blob);const link=document.createElement("a");
+    link.href=url;link.download=match?match[1]:"smart-thermostat-config.json";
+    document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+    backupMessage("Configuration backup prepared for download.","good");
+  } catch(e){backupMessage(e.message||String(e),"bad");}
+  finally{button.disabled=false;}
+});
+$("upload").addEventListener("click",async()=>{
+  const file=$("backup-file").files[0];
+  if(!file){backupMessage("Choose a configuration JSON file first.","bad");return;}
+  if(file.size>16*1024*1024){backupMessage("Configuration file is too large (16 MB maximum).","bad");return;}
+  if(!confirm("Restore this configuration to the thermostat? This replaces existing settings. Make a backup first if needed."))return;
+  restoreBusy=true;$("upload").disabled=true;$("close-backup").disabled=true;$("download").disabled=true;
+  backupMessage("Validating and restoring configuration…");
+  try {
+    const payload=JSON.parse(await file.text());
+    const data=await post("restore",payload,120000);
+    backupMessage(data.message||"Configuration restored.",data.panelReloadRequested===false?"bad":"good");
+    await refreshSummary();
+  } catch(e){backupMessage(e.name==="AbortError"?"Restore response timed out. Check the thermostat before retrying.":e.message||String(e),"bad");}
+  finally{restoreBusy=false;$("upload").disabled=false;$("close-backup").disabled=false;$("download").disabled=false;}
+});
+$("shutdown-web-ui").addEventListener("click",async()=>{
+  if(!confirm("Shut down Web UI for all browser sessions? The thermostat itself will continue running."))return;
+  cancelGesture(); const button=$("shutdown-web-ui"); button.disabled=true;
+  try{await post("close",{});finishSession("Web UI shut down. Enable it again from the thermostat or Home Assistant when needed.");}
+  catch(e){if(!closed){button.disabled=false;setConnection(e.message||String(e),false);}}
+});
+scheduleFrame(0);
+</script>
+</body>
+</html>

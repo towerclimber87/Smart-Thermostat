@@ -1,0 +1,358 @@
+"""On-demand live display bridge for the dedicated X11 thermostat kiosk.
+
+Only a same-user Unix socket is exposed. No network listener, no disk frames,
+and no alternate HVAC or settings implementation. All pointer events go
+through X11/Qt just like the wall panel's mouse/touch controls.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import stat
+import time
+from pathlib import Path
+
+from PyQt5.QtCore import QByteArray, QBuffer, QIODevice, QObject, QTimer
+from PyQt5.QtNetwork import QLocalServer, QLocalSocket
+from PyQt5.QtWidgets import QApplication
+
+
+MAX_REQUEST = 4096
+PRESS_LEASE = 1.4
+
+
+class X11Pointer:
+    """Limited XTEST pointer injection; deliberately no arbitrary keys/commands."""
+
+    def __init__(self):
+        self.x11 = ctypes.CDLL("libX11.so.6")
+        self.xtst = ctypes.CDLL("libXtst.so.6")
+        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x11.XOpenDisplay.restype = ctypes.c_void_p
+        self.x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self.x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        self.x11.XDefaultScreen.restype = ctypes.c_int
+        self.x11.XFlush.argtypes = [ctypes.c_void_p]
+        self.xtst.XTestQueryExtension.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_int)] * 4
+        self.xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+        self.xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        self.display = self.x11.XOpenDisplay(None)
+        if not self.display:
+            raise RuntimeError("X11 display unavailable")
+        data = [ctypes.c_int() for _ in range(4)]
+        if not self.xtst.XTestQueryExtension(self.display, *[ctypes.byref(v) for v in data]):
+            self.close()
+            raise RuntimeError("X11 XTEST extension unavailable")
+        self.screen = self.x11.XDefaultScreen(self.display)
+
+    def move(self, x, y):
+        if not self.xtst.XTestFakeMotionEvent(self.display, self.screen, x, y, 0):
+            raise RuntimeError("X11 pointer motion failed")
+        self.x11.XFlush(self.display)
+
+    def button(self, button, pressed):
+        if not self.xtst.XTestFakeButtonEvent(self.display, button, int(pressed), 0):
+            raise RuntimeError("X11 pointer button failed")
+        self.x11.XFlush(self.display)
+
+    def close(self):
+        if self.display:
+            self.x11.XCloseDisplay(self.display)
+            self.display = None
+
+
+def socket_path():
+    runtime = Path(os.environ.get("SMART_THERMOSTAT_RUNTIME_DIR", "/dev/shm/smart-thermostat-native"))
+    return Path(os.environ.get("SMART_THERMOSTAT_MIRROR_SOCKET", str(runtime / "web-mirror.sock")))
+
+
+class NativePanelMirror(QObject):
+    def __init__(self, window, *, pointer=None, clock=time.monotonic):
+        super().__init__(window)
+        self.window = window
+        self.clock = clock
+        self.pointer = pointer
+        self.owner = None
+        self.gesture = None
+        self.press_deadline = 0.0
+        self.wake_only = False
+        self.frame = None
+        self.frame_at = -100.0
+        self.restore_id = None
+        self.restore_deadline = 0.0
+        self.awaiting_reload = False
+        self.server = QLocalServer(self)
+        self.server.setSocketOptions(QLocalServer.UserAccessOption)
+        self.server.newConnection.connect(self._accept)
+        self.watchdog = QTimer(self)
+        self.watchdog.setInterval(250)
+        self.watchdog.timeout.connect(self._watchdog)
+        self.window.reloadAllCompleted.connect(self._reload_completed)
+        self.path = None
+
+    def start(self):
+        if QApplication.platformName() != "xcb":
+            raise RuntimeError("Live mirror requires the dedicated X11 kiosk")
+        if self.pointer is None:
+            self.pointer = X11Pointer()
+        path = socket_path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = path.parent.stat()
+        if directory.st_uid != os.getuid() or directory.st_mode & 0o077:
+            raise RuntimeError("Mirror runtime directory must be private to the panel user")
+        if path.exists():
+            probe = QLocalSocket()
+            probe.connectToServer(str(path))
+            if probe.waitForConnected(150):
+                probe.abort()
+                raise RuntimeError("Another live mirror is already running")
+            info = path.lstat()
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                raise RuntimeError("Unsafe mirror socket path")
+            QLocalServer.removeServer(str(path))
+        if not self.server.listen(str(path)):
+            raise RuntimeError(self.server.errorString())
+        self.path = path
+        self.watchdog.start()
+
+    def close(self):
+        self._release()
+        self.watchdog.stop()
+        self.server.close()
+        if self.pointer is not None:
+            self.pointer.close()
+
+    def _accept(self):
+        while self.server.hasPendingConnections():
+            connection = self.server.nextPendingConnection()
+            connection.setReadBufferSize(MAX_REQUEST + 1)
+            connection.readyRead.connect(lambda c=connection: self._read(c))
+            connection.disconnected.connect(connection.deleteLater)
+            # Bound incomplete or abandoned local requests.
+            timer = QTimer(connection)
+            timer.setSingleShot(True)
+            timer.timeout.connect(connection.abort)
+            timer.start(5000)
+            if connection.bytesAvailable():
+                self._read(connection)
+
+    def _read(self, connection):
+        if connection.property("handled"):
+            return
+        if not connection.canReadLine() and connection.bytesAvailable() <= MAX_REQUEST:
+            return
+        connection.setProperty("handled", True)
+        try:
+            raw = bytes(connection.readLine(MAX_REQUEST + 1))
+            if len(raw) > MAX_REQUEST or not raw.endswith(b"\n"):
+                raise ValueError("Invalid mirror request")
+            message = json.loads(raw)
+            if not isinstance(message, dict):
+                raise ValueError("Invalid mirror request")
+            if connection.bytesAvailable():
+                raise ValueError("Only one request per connection")
+            result, body = self.handle(message)
+        except (ValueError, TypeError, RuntimeError, OSError) as exc:
+            result, body = {"ok": False, "error": str(exc)}, b""
+        except Exception:
+            result, body = {"ok": False, "error": "Native display is unavailable"}, b""
+        result["length"] = len(body)
+        connection.write(json.dumps(result, separators=(",", ":")).encode("utf-8") + b"\n")
+        if body:
+            connection.write(body)
+        connection.disconnectFromServer()
+
+    def _geometry(self):
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            raise RuntimeError("No panel display is available")
+        geo = screen.geometry()
+        # Never capture a desktop / other apps in development windowed mode.
+        if self.window.geometry() != geo or not self.window.isFullScreen():
+            raise RuntimeError("The touchscreen is not in kiosk fullscreen mode")
+        return screen, geo
+
+    def _capture(self):
+        screen, geo = self._geometry()
+        now = self.clock()
+        thermal = bool(getattr(self.window, "_thermal_protection_active", False))
+        interval = 2.0 if thermal else 0.25
+        if self.frame and self.frame[0:2] == (geo.width(), geo.height()) and now - self.frame_at < interval:
+            width, height, body = self.frame
+        else:
+            # Window ID 0 is the X11 root: includes native dialogs, popups,
+            # settings, overlays and the actual theme without recreating any UI.
+            shot = screen.grabWindow(0)
+            if shot.isNull():
+                raise RuntimeError("The touchscreen image is unavailable")
+            image = shot.toImage()
+            width, height = image.width(), image.height()
+            if (width, height) != (geo.width(), geo.height()):
+                raise RuntimeError("Display scale changed; waiting for panel geometry")
+            data = QByteArray()
+            buffer = QBuffer(data)
+            buffer.open(QIODevice.WriteOnly)
+            if not image.save(buffer, "JPEG", 92):
+                raise RuntimeError("Could not encode the touchscreen image")
+            body = bytes(data)
+            self.frame = (width, height, body)
+            self.frame_at = now
+        return {
+            "ok": True, "width": width, "height": height,
+            "interactive": self.pointer is not None and not thermal and not self.restore_id,
+        }, body
+
+    def _release(self):
+        had_press = self.owner is not None and not self.wake_only
+        self.owner = self.gesture = None
+        self.press_deadline = 0.0
+        self.wake_only = False
+        if had_press and self.pointer is not None:
+            try:
+                self.pointer.button(1, False)
+            except Exception:
+                pass
+
+    def _watchdog(self):
+        now = self.clock()
+        if self.owner is not None and (now >= self.press_deadline
+                or getattr(self.window, "_thermal_protection_active", False)
+                or getattr(self.window, "_touch_input_active", False)):
+            self._release()
+        if self.restore_id and now >= self.restore_deadline:
+            # An interrupted backend request must not leave the wall panel locked.
+            if not self.awaiting_reload:
+                self._finish_restore(self.restore_id)
+            else:
+                self._clear_restore()
+                self.window.toast.show_message("Configuration reload timed out; reopen settings or restart the UI.", 6500)
+
+    def _clear_restore(self):
+        self.restore_id = None
+        self.awaiting_reload = False
+        self.restore_deadline = 0.0
+        self.window._web_restore_in_progress = False
+        self.frame_at = -100.0
+
+    def _reload_completed(self, result):
+        if self.awaiting_reload:
+            self._clear_restore()
+            if not isinstance(result, dict) or not isinstance(result.get("config"), dict) or not isinstance(result.get("thermostat"), dict):
+                self.window.toast.show_message("Configuration reload was incomplete; restart the UI before editing settings.", 6500)
+
+    def _begin_restore(self, restore_id):
+        if not isinstance(restore_id, str) or not 1 <= len(restore_id) <= 100:
+            raise ValueError("Invalid restore request")
+        w = self.window
+        # Avoid racing an already-dispatched native save or device action.
+        pending_page = any(getattr(page, "_async_jobs", {}) for page in getattr(w, "pages", {}).values())
+        pending_main = any(not key.startswith(("screen-lock-command-", "screen-lock-state-"))
+                           for key in getattr(w, "_main_async_jobs", {}))
+        if (self.restore_id or self.owner or w.background_interaction_busy()
+                or pending_page or pending_main
+                or getattr(w, "_reload_all_running", False)
+                or getattr(w, "_settings_dialog_open", False)
+                or getattr(w, "_info_dialog_open", False)
+                or getattr(w, "_thermal_protection_active", False)
+                or getattr(w, "_display_sleeping", False)
+                or getattr(w, "navigation_locked", False)):
+            raise ValueError("Return the unlocked, awake touchscreen to its normal page before restoring.")
+        self.restore_id = restore_id
+        self.restore_deadline = self.clock() + 120.0
+        w._web_restore_in_progress = True
+        w.toast.show_message("Restoring configuration…", 8000)
+        self.frame_at = -100.0
+
+    def _finish_restore(self, restore_id):
+        if not self.restore_id or restore_id != self.restore_id:
+            raise ValueError("Restore session no longer matches")
+        self.awaiting_reload = True
+        self.restore_deadline = self.clock() + 30.0
+        self.window.reload_all()
+
+    def _position(self, message):
+        screen, geo = self._geometry()
+        width, height = message.get("width"), message.get("height")
+        x, y = message.get("x"), message.get("y")
+        if any(type(v) is not int for v in (width, height, x, y)):
+            raise ValueError("Invalid pointer coordinates")
+        if (width, height) != (geo.width(), geo.height()) or not (0 <= x < width and 0 <= y < height):
+            raise ValueError("Display geometry changed; wait for the live image")
+        return x + geo.x(), y + geo.y()
+
+    def handle(self, message):
+        op = message.get("op")
+        self._watchdog()
+        if op == "frame":
+            return self._capture()
+        if op == "cancel-all":
+            self._release()
+            return {"ok": True}, b""
+        if op == "restore-begin":
+            self._begin_restore(message.get("restoreId"))
+            return {"ok": True}, b""
+        if op == "restore-finish":
+            self._finish_restore(message.get("restoreId"))
+            return {"ok": True}, b""
+        if op != "pointer":
+            raise ValueError("Unsupported mirror operation")
+
+        action, owner, gesture = (message.get(k) for k in ("action", "owner", "gesture"))
+        if not isinstance(owner, str) or not 1 <= len(owner) <= 100 or type(gesture) is not int:
+            raise ValueError("Invalid pointer session")
+        if action not in {"down", "move", "up", "cancel", "keep", "wheel"}:
+            raise ValueError("Unsupported pointer action")
+        matches = (owner, gesture) == (self.owner, self.gesture)
+        if action == "cancel":
+            if matches:
+                self._release()
+            return {"ok": True}, b""
+        # Release an outstanding pointer even if a modal, rotation or thermal
+        # overlay appeared during a held gesture.
+        if action == "up" and matches:
+            try:
+                if not self.wake_only and not getattr(self.window, "_thermal_protection_active", False):
+                    self.pointer.move(*self._position(message))
+            finally:
+                self._release()
+            return {"ok": True}, b""
+        if self.pointer is None or self.restore_id or getattr(self.window, "_thermal_protection_active", False):
+            raise ValueError("The touchscreen is temporarily not accepting input")
+        if action == "down":
+            if self.owner is not None or getattr(self.window, "_touch_input_active", False):
+                raise ValueError("Another pointer gesture is active")
+            position = self._position(message)
+            self.owner, self.gesture = owner, gesture
+            self.press_deadline = self.clock() + PRESS_LEASE
+            try:
+                if getattr(self.window, "_display_sleeping", False):
+                    # One wake touch, never an accidental action under the sleep shield.
+                    self.wake_only = True
+                    self.window.wake_display_screen(source="touch")
+                else:
+                    self.pointer.move(*position)
+                    self.pointer.button(1, True)
+            except Exception:
+                self._release()
+                raise
+        elif action == "wheel":
+            if self.owner is not None or getattr(self.window, "_display_sleeping", False) or getattr(self.window, "_touch_input_active", False):
+                raise ValueError("Finish the current gesture or wake the touchscreen first")
+            steps = message.get("steps")
+            if type(steps) is not int or not 1 <= abs(steps) <= 3:
+                raise ValueError("Invalid scroll request")
+            self.pointer.move(*self._position(message))
+            for _ in range(abs(steps)):
+                button = 5 if steps > 0 else 4
+                self.pointer.button(button, True)
+                self.pointer.button(button, False)
+        elif action in {"move", "keep"}:
+            if not matches:
+                raise ValueError("Pointer gesture expired")
+            self.press_deadline = self.clock() + PRESS_LEASE
+            if action == "move" and not self.wake_only:
+                self.pointer.move(*self._position(message))
+        else:
+            raise ValueError("Pointer gesture expired")
+        return {"ok": True}, b""

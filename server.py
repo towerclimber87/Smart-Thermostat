@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import request, error
 from urllib.parse import parse_qs, urlparse, urlunparse
+import web_mirror
 
 ROOT = Path(__file__).resolve().parent
 PUBLIC = ROOT / "public"
@@ -138,6 +139,9 @@ _CONFIG_WEB_PORTAL_LOCK = threading.RLock()
 _CONFIG_WEB_PORTAL_ENABLED_UNTIL = 0.0
 _CONFIG_WEB_PORTAL_STARTED_AT = 0.0
 _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT = 0.0
+_CONFIG_WEB_PORTAL_TOKEN = ""
+_WEB_MIRROR_FRAME_LOCK = threading.Lock()
+_WEB_MIRROR_RESTORE_LOCK = threading.Lock()
 _FAMILY_CENTER_CACHE_LOCK = threading.RLock()
 _FAMILY_CENTER_CACHE: tuple[float, tuple[str, str], dict] | None = None
 _FAMILY_CENTER_FETCH_LOCK = threading.Lock()
@@ -3666,6 +3670,10 @@ def _send_html(handler: BaseHTTPRequestHandler, body: str) -> None:
     raw = body.encode("utf-8")
     handler.send_response(200)
     handler.send_header("Content-Type", "text/html; charset=utf-8")
+    handler.send_header("X-Frame-Options", "DENY")
+    handler.send_header("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'")
+    handler.send_header("Referrer-Policy", "no-referrer")
+    handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Content-Length", str(len(raw)))
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("Connection", "close")
@@ -3687,7 +3695,9 @@ def _config_portal_url(server_port: int | str | None = None) -> str:
 def _config_web_portal_activate() -> dict:
     now = time.monotonic()
     with _CONFIG_WEB_PORTAL_LOCK:
-        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_STARTED_AT, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT
+        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_STARTED_AT, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT, _CONFIG_WEB_PORTAL_TOKEN
+        if _CONFIG_WEB_PORTAL_ENABLED_UNTIL <= now or not _CONFIG_WEB_PORTAL_TOKEN:
+            _CONFIG_WEB_PORTAL_TOKEN = secrets.token_urlsafe(32)
         _CONFIG_WEB_PORTAL_STARTED_AT = now
         _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT = now
         _CONFIG_WEB_PORTAL_ENABLED_UNTIL = now + CONFIG_WEB_PORTAL_TIMEOUT_SECONDS
@@ -3700,9 +3710,10 @@ def _config_web_portal_activate() -> dict:
 def _config_web_portal_active(touch: bool = False) -> bool:
     now = time.monotonic()
     with _CONFIG_WEB_PORTAL_LOCK:
-        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT
+        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT, _CONFIG_WEB_PORTAL_TOKEN
         if _CONFIG_WEB_PORTAL_ENABLED_UNTIL <= now:
             _CONFIG_WEB_PORTAL_ENABLED_UNTIL = 0.0
+            _CONFIG_WEB_PORTAL_TOKEN = ""
             return False
         if touch:
             _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT = now
@@ -3712,11 +3723,17 @@ def _config_web_portal_active(touch: bool = False) -> bool:
 
 def _config_web_portal_stop_payload() -> dict:
     with _CONFIG_WEB_PORTAL_LOCK:
-        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_STARTED_AT, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT
+        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_STARTED_AT, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT, _CONFIG_WEB_PORTAL_TOKEN
         was_active = _CONFIG_WEB_PORTAL_ENABLED_UNTIL > time.monotonic()
         _CONFIG_WEB_PORTAL_ENABLED_UNTIL = 0.0
         _CONFIG_WEB_PORTAL_STARTED_AT = 0.0
         _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT = 0.0
+        _CONFIG_WEB_PORTAL_TOKEN = ""
+        if was_active:
+            try:
+                web_mirror.native_request({"op": "cancel-all"}, timeout=0.35)
+            except RuntimeError:
+                pass  # Native pointer watchdog also releases on disconnect.
     return {
         "ok": True,
         "active": False,
@@ -3786,8 +3803,8 @@ def _config_web_portal_payload(server_port: int | str | None = None) -> dict:
         "port": info.get("port"),
         "address": info.get("address"),
         "thermostatName": info.get("thermostatName") or info.get("name"),
-        "note": "Open this address from a computer on the same network. The portal automatically closes after its inactivity timeout, or immediately when the panel Web UI popup is closed.",
-        "resourceMode": "temporary-root-backup-route",
+        "note": "Open this address from a computer on the same network. The portal closes after its inactivity timeout, or when Shut Down Web UI is selected on the panel, in the browser, or through Home Assistant.",
+        "resourceMode": "temporary-live-panel-mirror",
         "active": portal.get("active"),
         "timeoutSeconds": portal.get("timeoutSeconds"),
     }
@@ -4877,7 +4894,8 @@ def _web_room_settings_update(payload: dict) -> dict:
     _write_panel_config_record(config)
     return _web_room_settings_payload()
 
-def _config_transfer_html(server_port: int | str | None = None) -> str:
+def _legacy_config_transfer_html(server_port: int | str | None = None) -> str:
+    portal_token = html.escape(_CONFIG_WEB_PORTAL_TOKEN, quote=True)
     info = _system_info_payload(server_port)
     config_record = _panel_config_payload()
     config = config_record.get("config") or {}
@@ -5097,10 +5115,10 @@ def _config_transfer_html(server_port: int | str | None = None) -> str:
 <body>
 <main class="wrap">
   <section class="hero">
-    <div><div class="eyebrow">Smart Thermostat Web UI</div><h1>{name}</h1><div class="muted">The portal is temporary. It closes when the panel Web UI popup is closed or after its inactivity timeout.</div></div>
+    <div><div class="eyebrow">Smart Thermostat Web UI</div><h1>{name}</h1><div class="muted">Legacy configuration forms. Return to the live touchscreen for normal panel controls. The portal closes on shutdown or inactivity.</div></div>
     <div class="pill">{address}</div>
   </section>
-  <div class="portal-controls"><button id="shutdown-web-ui" class="portal-close" type="button">Shut Down Web UI</button></div>
+  <div class="portal-controls"><a class="button" href="/">Return to Live Screen</a><button id="shutdown-web-ui" class="portal-close" type="button">Shut Down Web UI</button></div>
   <section class="summary-grid">
     <div class="card"><div class="label">Version</div><div class="value">{version}</div></div>
     <div class="card"><div class="label">Host</div><div class="value">{host}</div></div>
@@ -5361,7 +5379,7 @@ qs('shutdown-web-ui').addEventListener('click',async()=>{{
   }}catch(error){{alert(error.message||String(error));button.disabled=false;button.textContent='Shut Down Web UI';}}
 }});
 
-qs('upload').addEventListener('click',async()=>{{ const file=qs('file').files&&qs('file').files[0]; if(!file){{setBox(qs('status'),'Select a config JSON file first.','bad');return;}} try{{setBox(qs('status'),'Uploading config...','muted'); const payload=JSON.parse(await file.text()); const response=await fetch('/api/system/config-import',{{method:'POST',headers:{{'Accept':'application/json','Content-Type':'application/json'}},body:JSON.stringify(payload)}}); const data=await response.json().catch(()=>({{}})); if(!response.ok||!data.ok)throw new Error(data.error||data.message||'Upload failed.'); setBox(qs('status'),data.message||'Config uploaded.','ok');}}catch(err){{setBox(qs('status'),err.message||String(err),'bad');}} }});
+qs('upload').addEventListener('click',async()=>{{ const file=qs('file').files&&qs('file').files[0]; if(!file){{setBox(qs('status'),'Select a config JSON file first.','bad');return;}} try{{setBox(qs('status'),'Uploading config...','muted'); const payload=JSON.parse(await file.text()); const response=await fetch('/api/web-mirror/restore',{{method:'POST',headers:{{'Accept':'application/json','Content-Type':'application/json','X-Thermostat-Portal':'{portal_token}'}},body:JSON.stringify(payload)}}); const data=await response.json().catch(()=>({{}})); if(!response.ok||!data.ok)throw new Error(data.error||data.message||'Upload failed.'); setBox(qs('status'),data.message||'Config uploaded.','ok');}}catch(err){{setBox(qs('status'),err.message||String(err),'bad');}} }});
 
 function value(id) {{ return qs(id).value; }} function numberValue(id) {{ return Number(qs(id).value); }}
 function selectedValues(id) {{ return Array.from(qs(id).selectedOptions).map(x=>x.value); }}
@@ -5472,6 +5490,206 @@ qs('va-save').addEventListener('click',async()=>{{try{{qs('va-save').disabled=tr
 qs('va-test').addEventListener('click',async()=>{{const text=value('va-test-text').trim();if(!text){{setBox(qs('va-status'),'Enter a test command first.','bad');return;}}try{{qs('va-test').disabled=true;setBox(qs('va-status'),'Running display-only command test...','muted');const response=await fetch('/api/assistant/process',{{method:'POST',headers:{{'Accept':'application/json','Content-Type':'application/json'}},body:JSON.stringify({{text,speak:false}})}});const data=await response.json().catch(()=>({{}}));if(!response.ok||!data.ok)throw new Error(data.error||'Assistant test failed.');const route='\\nRoute: '+(data.route||'unknown')+'.';const suffix='\\nDisplay-only test complete. Use iha.ask_jarvis or iha.jarvis_announcement to test Home Assistant audio.';setBox(qs('va-status'),'JARVIS: '+data.response+route+suffix,'ok');}}catch(err){{setBox(qs('va-status'),err.message||String(err),'bad');}}finally{{qs('va-test').disabled=false;}}}});
 </script>
 </body></html>"""
+
+
+
+def _web_portal_local_request(handler) -> bool:
+    """Limit the browser surface to the panel's local network and actual host.
+
+    Host validation also prevents arbitrary attacker-controlled domains from
+    being rebound to the panel. The existing HA switch sends direct LAN API
+    calls without a browser Origin and remains supported.
+    """
+    if not _request_client_is_private_network(handler):
+        return False
+    host = str(handler.headers.get("Host") or "").strip()
+    try:
+        parsed = urlparse("http://" + host)
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if not hostname or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+            return False
+        port = parsed.port
+        try:
+            address = ipaddress.ip_address(hostname)
+            if not (address.is_private or address.is_link_local or address.is_loopback):
+                return False
+        except ValueError:
+            local = _local_host_name().lower().rstrip(".")
+            if hostname not in {local, local.split(".")[0], local.split(".")[0] + ".local", "localhost"}:
+                return False
+        origin = handler.headers.get("Origin")
+        if origin:
+            source = urlparse(origin)
+            if (source.scheme != "http" or (source.hostname or "").lower().rstrip(".") != hostname
+                    or (source.port or 80) != (port or 80)):
+                return False
+    except (ValueError, TypeError):
+        return False
+    if handler.headers.get("Sec-Fetch-Site", "").lower() in {"cross-site", "same-site"}:
+        return (getattr(handler, "command", "") == "GET" and handler.headers.get("Sec-Fetch-Mode") == "navigate"
+                and handler.headers.get("Sec-Fetch-Dest") == "document" and not origin
+                and urlparse(getattr(handler, "path", "/")).path in {"/", "/config", "/config-transfer", "/config-backup", "/config/web-settings"})
+    return True
+
+
+def _mirror_authorized(handler, *, touch=False) -> bool:
+    if not _web_portal_local_request(handler):
+        return False
+    supplied = str(handler.headers.get("X-Thermostat-Portal") or "")
+    with _CONFIG_WEB_PORTAL_LOCK:
+        if not _config_web_portal_active(touch=False) or not _CONFIG_WEB_PORTAL_TOKEN:
+            return False
+        if not supplied.isascii() or not secrets.compare_digest(supplied, _CONFIG_WEB_PORTAL_TOKEN):
+            return False
+        return _config_web_portal_active(touch=touch)
+
+
+def _mirror_summary(server_port=None) -> dict:
+    system = _system_info_payload(server_port)
+    record = _panel_config_payload()
+    updated = record.get("updatedAt")
+    return {
+        "name": system.get("thermostatName") or system.get("name"),
+        "address": system.get("address"), "version": system.get("version"),
+        "host": system.get("host"), "uptime": system.get("uptime"),
+        "thermal": system.get("thermal"), "configVersion": record.get("version"),
+        "theme": _settings_display_current(record.get("config") or {})["theme"],
+        "updatedAt": updated, "portal": _config_web_portal_status_payload(server_port),
+    }
+
+
+def _config_transfer_html(server_port=None) -> str:
+    with _CONFIG_WEB_PORTAL_LOCK:
+        token = _CONFIG_WEB_PORTAL_TOKEN
+    initial = {"summary": _mirror_summary(server_port), "token": token,
+               "clientId": secrets.token_urlsafe(18)}
+    return web_mirror.render(initial, ROOT / "web_ui" / "panel.html")
+
+
+def _web_mirror_get(handler, path):
+    if not _mirror_authorized(handler):
+        return _json(handler, 403, {"ok": False, "error": "Web UI is closed or this session has expired."})
+    port = getattr(handler.server, "server_address", (None, None))[1]
+    if path == "/api/web-mirror/status":
+        return _json(handler, 200, {"ok": True, **_mirror_summary(port)})
+    if path == "/api/web-mirror/backup":
+        if not _mirror_authorized(handler, touch=True):
+            return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
+        try:
+            return _send_json_download(handler, _config_backup_filename(), _config_export_payload(port))
+        except Exception:
+            return _json(handler, 500, {"ok": False, "error": "Unable to create a verified configuration backup."})
+    if path != "/api/web-mirror/frame":
+        return _json(handler, 404, {"ok": False})
+    # A slow browser or extra open tab cannot pile up screenshot work on the Pi.
+    if not _WEB_MIRROR_FRAME_LOCK.acquire(blocking=False):
+        return _json(handler, 429, {"ok": False, "error": "Waiting for live display"})
+    try:
+        meta, frame = web_mirror.native_request({"op": "frame"})
+    except RuntimeError as exc:
+        return _json(handler, 503, {"ok": False, "error": str(exc)})
+    finally:
+        _WEB_MIRROR_FRAME_LOCK.release()
+    if not _mirror_authorized(handler):
+        return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
+    if (not meta.get("ok") or not frame or
+            any(type(meta.get(key)) is not int or not 1 <= meta[key] <= 8192 for key in ("width", "height"))):
+        return _json(handler, 503, {"ok": False, "error": meta.get("error", "Live display unavailable")})
+    handler.send_response(200)
+    handler.send_header("Content-Type", "image/jpeg")
+    handler.send_header("Content-Length", str(len(frame)))
+    handler.send_header("Cache-Control", "no-store, no-cache, max-age=0")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("X-Panel-Width", str(meta["width"]))
+    handler.send_header("X-Panel-Height", str(meta["height"]))
+    handler.send_header("X-Panel-Interactive", "1" if meta.get("interactive") else "0")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.close_connection = True
+    try:
+        handler.wfile.write(frame)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
+def _web_mirror_restore(handler, payload):
+    if not _WEB_MIRROR_RESTORE_LOCK.acquire(blocking=False):
+        return _json(handler, 409, {"ok": False, "error": "A configuration restore is already in progress."})
+    restore_id = secrets.token_urlsafe(18)
+    started = False
+    result = None
+    try:
+        # The native panel refuses restore while a settings dialog, gesture,
+        # security lock or thermal/sleep protection is active. It blocks input
+        # while the existing transactional restore/reload is running.
+        with _CONFIG_WEB_PORTAL_LOCK:
+            if not _mirror_authorized(handler, touch=True):
+                return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
+            begin, _ = web_mirror.native_request({"op": "restore-begin", "restoreId": restore_id})
+            if not begin.get("ok"):
+                return _json(handler, 409, {"ok": False, "error": begin.get("error", "Touchscreen is busy.")})
+            started = True
+        result = _config_import_payload(payload)
+    except RuntimeError as exc:
+        result = {"ok": False, "error": str(exc)}
+    except Exception:
+        result = {"ok": False, "error": "Configuration restore could not be completed."}
+    finally:
+        if started:
+            try:
+                done, _ = web_mirror.native_request({"op": "restore-finish", "restoreId": restore_id})
+                requested = bool(done.get("ok"))
+            except RuntimeError:
+                requested = False
+            if result and result.get("ok"):
+                result["panelReloadRequested"] = requested
+                result["message"] = ("Config verified and restored. The touchscreen is reloading its settings."
+                                     if requested else "Config verified and restored, but the touchscreen could not be notified. Restart the native service before editing settings.")
+        _WEB_MIRROR_RESTORE_LOCK.release()
+    # Never return restored configuration, HA tokens, etc. in a browser response.
+    return _json(handler, 200 if result.get("ok") else 400,
+                 {k: result[k] for k in ("ok", "message", "error", "panelReloadRequested", "fullRestore", "version", "updatedAt") if k in result})
+
+
+def _web_mirror_post(handler, path):
+    if not _mirror_authorized(handler):
+        return _json(handler, 403, {"ok": False, "error": "Web UI is closed or this session has expired."})
+    if path not in {"/api/web-mirror/pointer", "/api/web-mirror/restore", "/api/web-mirror/close"}:
+        return _json(handler, 404, {"ok": False})
+    try:
+        limit = 16 * 1024 * 1024 if path.endswith("/restore") else 2048
+        length = int(handler.headers.get("Content-Length", "0"))
+        if handler.headers.get_content_type() != "application/json" or not 0 < length <= limit:
+            raise ValueError("Invalid request or file is too large")
+        handler.connection.settimeout(30 if path.endswith("/restore") else 5)
+        payload = json.loads(handler.rfile.read(length))
+        if not isinstance(payload, dict):
+            raise ValueError("Request must be a JSON object")
+    except (OSError, ValueError, TypeError) as exc:
+        return _json(handler, 400, {"ok": False, "error": str(exc)})
+    if path.endswith("/restore"):
+        return _web_mirror_restore(handler, payload)
+    with _CONFIG_WEB_PORTAL_LOCK:
+        if not _mirror_authorized(handler):
+            return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
+        if path.endswith("/close"):
+            return _json(handler, 200, _config_web_portal_stop_payload())
+        owner = str(handler.headers.get("X-Panel-Client") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{12,80}", owner):
+            return _json(handler, 400, {"ok": False, "error": "Invalid browser session"})
+        action = payload.get("action")
+        if action not in {"down", "move", "up", "keep", "cancel", "wheel"}:
+            return _json(handler, 400, {"ok": False, "error": "Invalid pointer action"})
+        # No arbitrary native operations are forwarded from an HTTP body.
+        command = {k: payload.get(k) for k in ("action", "gesture", "x", "y", "width", "height", "steps")}
+        command.update(op="pointer", owner=owner)
+        try:
+            result, _ = web_mirror.native_request(command, timeout=1.5)
+        except RuntimeError as exc:
+            return _json(handler, 503, {"ok": False, "error": str(exc)})
+        if result.get("ok") and action != "cancel":
+            _config_web_portal_active(touch=True)
+        return _json(handler, 200 if result.get("ok") else 409, result)
 
 
 def _decode_proc_mount_field(value: str) -> str:
@@ -6084,7 +6302,7 @@ def _config_import_payload(payload: object) -> dict:
     _LOCAL_TEMP_SENSOR_CONFIG_CACHE["config"] = None
     return {
         "ok": True,
-        "message": "Config verified and restored. Close the Web UI popup to reload the touchscreen settings.",
+        "message": "Config verified and restored.",
         "version": panel_record["version"],
         "updatedAt": panel_record["updatedAt"],
         "config": panel_record["config"],
@@ -17104,20 +17322,17 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
         if path == "/api/system/update-status":
             refresh = str((query.get("refresh") or [""])[0]).strip().lower() in {"1", "true", "yes", "on"}
             return _json(self, 200, _update_status_payload(refresh_remote=refresh))
-        if path == "/":
-            if not _config_web_portal_active(touch=True):
-                self.send_error(404, "Not found")
-                return
+        if path.startswith("/api/web-mirror/"):
+            return _web_mirror_get(self, path)
+        if path in {"/", "/config-transfer", "/config", "/config-backup", "/config/web-settings"}:
+            if not _web_portal_local_request(self) or not _config_web_portal_active(touch=True):
+                return _send_html(self, _config_transfer_closed_html())
             server_port = getattr(self.server, "server_address", (None, None))[1]
-            return _send_html(self, _config_transfer_html(server_port))
-        if path in {"/config-transfer", "/config", "/config-backup"}:
-            if not _config_web_portal_active(touch=True):
-                self.send_error(404, "Not found")
-                return
-            server_port = getattr(self.server, "server_address", (None, None))[1]
+            if path == "/config/web-settings":
+                return _send_html(self, _legacy_config_transfer_html(server_port))
             return _send_html(self, _config_transfer_html(server_port))
         if path == "/api/system/config-export":
-            if not _config_web_portal_active(touch=True):
+            if not _web_portal_local_request(self) or not _config_web_portal_active(touch=True):
                 self.send_error(403, "Web UI is closed")
                 return
             server_port = getattr(self.server, "server_address", (None, None))[1]
@@ -17218,6 +17433,10 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path.startswith("/api/web-mirror/"):
+            return _web_mirror_post(self, path)
+        if path in {"/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-import"} and not _web_portal_local_request(self):
+            return _json(self, 403, {"ok": False, "error": "Web UI is available only on the local network."})
         if path not in {"/api/house/panel", "/api/security/settings/verify", "/api/config/alarm", "/api/config", "/api/thermostat/status", "/api/thermostat/control", "/api/thermostat/run-schedule", "/api/system/fetch-update", "/api/system/reboot", "/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-export-usb", "/api/system/config-import", "/api/system/config-import-usb", "/api/hardware/relay", "/api/hardware/rgb", "/api/hardware/release", "/api/hardware/motion", "/api/hardware/temperature-sensors", "/api/screen/lock-status", "/api/screen/lock-control", "/api/ha/covers", "/api/ha/cover/action", "/api/ha/cover/states", "/api/ha/entities", "/api/ha/entity/state", "/api/ha/device-lockout/action", "/api/ha/alexa-lockout/devices", "/api/ha/weather/state", "/api/ha/media_players", "/api/ha/media/action", "/api/ha/media/group", "/api/ha/media/states", "/api/ha/audio/controls", "/api/ha/audio/control_states", "/api/ha/audio/control/action", "/api/ha/audio/switch_states", "/api/ha/audio/switch/action", "/api/ha/alarm/states", "/api/ha/alarm/action", "/api/ha/binary_sensor/states", "/api/ha/light/states", "/api/ha/light/action", "/api/ha/room/states", "/api/ha/room/action", "/api/device-internet/config", "/api/device-internet/config/sync", "/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync", "/api/sync/thermostats", "/api/sync/apply", "/api/house-sync/apply", "/api/sync/dispatch", "/api/sync/arm", "/api/assistant/process", "/api/assistant/playback", "/api/assistant/config", "/api/assistant/knowledge", "/api/settings/web", "/api/settings/feature-config", "/api/settings/web/room", "/api/settings/house-sync", "/api/ha/connection"}:
             self.send_error(404, "Not found")
             return

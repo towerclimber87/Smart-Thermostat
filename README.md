@@ -37,6 +37,51 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
+## Live Web UI (17.29)
+
+The temporary Web UI now mirrors the actual native touchscreen, rather than
+recreating its controls in HTML. Enable **Web UI** in Home Assistant or through
+the touchscreen's Info dialog, then open the displayed LAN address on a
+computer. Use **Continue to Screen** to dismiss the instructions without
+shutting down the portal. If the instructions are still visible in the mirror,
+you can dismiss them from the browser.
+
+- The browser shows the six system summary values followed by the live screen.
+  Every visible native page, settings dialog, modal, theme and lock state comes
+  from the same running Qt application. Click, hold, drag and scroll with the
+  mouse; use the panel's on-screen keyboards for text and PINs.
+- The physical touchscreen and browser are one shared session, not independent
+  screens. Actions on either are immediately reflected on the other, subject
+  to the live frame refresh interval. Full Screen enlarges the mirror without
+  changing the panel's display settings.
+- **Backup & Restore** is beside **Shut Down Web UI**. The original verified
+  JSON backup and transactional restore are retained. Restore requires an
+  awake, unlocked panel with no open settings dialog or in-flight action;
+  the native app temporarily blocks input until the settings reload.
+- The advanced legacy web configuration forms (including web-only JARVIS
+  setup) remain accessible from Backup & Restore. Use the live screen for
+  ordinary settings. Close the Web UI when finished with legacy forms so
+  native configuration-backed selections are reloaded.
+- Shut Down Web UI (browser/panel) or Home Assistant's Web UI switch closes
+  access for all browsers without stopping the thermostat. The existing
+  inactivity timeout also applies; passive frame/status polling does not
+  extend it. A fresh portal activation is needed after expiry.
+- The mirror is intended only for a trusted LAN, not public internet
+  exposure. The enabled portal allows local network users to view and control
+  the actual wall display; it retains the panel's native PIN/lock prompts.
+  Frames are encoded on demand in memory and the session/pointer state is
+  volatile. No screenshots, frame history, or pointer records are written to
+  the SD card. The services communicate through the private same-user socket
+  in /run/smart-thermostat-native.
+
+**Updating from 17.28:** deploy the changed files at their existing relative
+paths, including the new web_ui/ directory and web_mirror.py. Both backend and
+native services need to restart. The installer now explicitly checks the
+libxtst6 X11 input dependency; normal Fetch Update installs it if missing.
+No Home Assistant integration update or device configuration migration is
+needed. If manually overlaying the update on a Pi, ensure libxtst6 is installed
+first (dpkg-query -W libxtst6), then restart the two services.
+
 ## Home Assistant discovery/control
 
 The native app still uses the local backend API, but the backend now listens on the LAN at port `8080`. The installer also writes `/etc/avahi/services/iha-thermostat.service`, so Home Assistant can auto-discover the panel as `_iha-thermostat._tcp.local`.

@@ -21443,6 +21443,9 @@ class MainWindow(Background):
         self._main_async_jobs: dict[str, tuple[Callable | None, Callable | None]] = {}
         self._reload_all_running = False
         self._reload_all_pending = False
+        self._web_portal_was_active = False
+        self._web_portal_reload_pending = False
+        self._web_restore_in_progress = False
         self._interaction_runtime_sync_pending = False
         self._ui_heartbeat_at = time.monotonic()
         self._ui_stall_last_dump_at = 0.0
@@ -22487,6 +22490,8 @@ class MainWindow(Background):
                 # touch sequence to the application filter instead of relying
                 # only on delayed X11 mouse synthesis.
                 obj.setAttribute(Qt.WA_AcceptTouchEvents, True)
+            if getattr(self, "_web_restore_in_progress", False) and event_type in (self.display_input_event_types() | self.edge_brightness_event_types()):
+                return True
             if getattr(self, "_thermal_protection_active", False) and event_type in self.display_input_event_types():
                 return True
             if event_type in self.display_input_event_types():
@@ -23047,6 +23052,8 @@ class MainWindow(Background):
 
     def check_display_sleep_idle(self):
         try:
+            if getattr(self, "_web_restore_in_progress", False):
+                return
             if getattr(self, "_display_sleeping", False):
                 return
             if hasattr(self, "assistant_overlay") and self.assistant_overlay.is_active():
@@ -23688,7 +23695,8 @@ class MainWindow(Background):
     def suspend_nonessential_thermal_activity(self):
         saved: dict[str, tuple[QTimer, int, bool, bool]] = {}
         for key, timer in self.thermal_timer_candidates():
-            if timer is self.thermal_watch_timer:
+            mirror = getattr(self, "_panel_mirror", None)
+            if timer is self.thermal_watch_timer or timer is getattr(mirror, "watchdog", None):
                 continue
             try:
                 saved[key] = (timer, max(1, int(timer.interval() or 1)), bool(timer.isActive()), bool(timer.isSingleShot()))
@@ -23721,6 +23729,9 @@ class MainWindow(Background):
         if getattr(self, "_thermal_protection_active", False):
             return
         self._thermal_protection_active = True
+        mirror = getattr(self, "_panel_mirror", None)
+        if mirror is not None:
+            mirror._release()  # Do not leave a synthetic button held during protection.
         trace_runtime("Thermal protection screen entered; nonessential UI activity suspended")
 
         modal = QApplication.activeModalWidget()
@@ -23836,8 +23847,19 @@ class MainWindow(Background):
             return
         status = data.get("data")
         if isinstance(status, dict):
+            portal = status.get("configWebPortal") or status.get("config_web_portal")
+            if isinstance(portal, dict):
+                active = bool(portal.get("active"))
+                if self._web_portal_was_active and not active:
+                    self._web_portal_reload_pending = True
+                self._web_portal_was_active = active
             self.s.ingest_thermostat(status)
             self.apply_thermal_protection_state(status)
+            if (self._web_portal_reload_pending and not self.background_interaction_busy()
+                    and not self._thermal_protection_active
+                    and not getattr(self, "_web_restore_in_progress", False)):
+                self._web_portal_reload_pending = False
+                self.reload_all()
             if not getattr(self, "_thermal_protection_active", False):
                 if self.background_interaction_busy():
                     self._interaction_runtime_sync_pending = True
@@ -24636,14 +24658,15 @@ class MainWindow(Background):
         )
 
     def show_config_portal(self, mode: str = "backup"):
-        self.toast.show_message("Opening backup portal...", 3000)
+        self.toast.show_message("Opening Web UI...", 3000)
 
         def done(data):
             data = data if isinstance(data, dict) else {}
             url = str(data.get("url") or "").strip()
             if not url:
-                self.toast.show_message(f"Web UI failed: {data.get('error') or 'The backup portal address was not returned.'}", 8000)
+                self.toast.show_message(f"Web UI failed: {data.get('error') or 'The Web UI address was not returned.'}", 8000)
                 return
+            self._web_portal_was_active = True
             self.show_config_portal_dialog(data, mode=mode)
 
         self.run_async(
@@ -24657,7 +24680,7 @@ class MainWindow(Background):
         url = str(data.get("url") or "").strip()
         address = str(data.get("address") or "").strip()
         name = str(data.get("thermostatName") or "Smart Thermostat").strip() or "Smart Thermostat"
-        action_text = "manage the panel settings, rooms, audio, and configuration backups"
+        action_text = "view and control the actual touchscreen, including all settings, and manage configuration backups"
 
         dlg = QDialog(self)
         dlg.setModal(True)
@@ -24688,7 +24711,7 @@ class MainWindow(Background):
 
         help_text = QLabel(
             f"Open this address from a computer on the same network to {action_text}. "
-            "Keep this popup open while transferring; closing it shuts off the Web UI."
+            "Select Continue to Screen to dismiss this popup without stopping the Web UI."
         )
         help_text.setWordWrap(True)
         help_text.setFont(font(12, QFont.Bold))
@@ -24712,7 +24735,7 @@ class MainWindow(Background):
         url_label.setStyleSheet("color:#ffffff; padding:10px 0;")
         panel_layout.addWidget(url_label)
 
-        note = QLabel("The backup page is only enabled while this popup is open. Closing this popup stops the backup portal so it is not left available on the network.")
+        note = QLabel("Web UI remains available until Shut Down Web UI is selected here or in the browser, Home Assistant turns it off, or the inactivity timeout is reached. Both devices control the same screen.")
         note.setWordWrap(True)
         note.setFont(font(10, QFont.Bold))
         note.setStyleSheet("color:#9fb0c8;")
@@ -24722,30 +24745,30 @@ class MainWindow(Background):
         buttons = QHBoxLayout()
         buttons.setSpacing(10)
         copy_btn = RoundButton("Copy Address", active=True, min_h=48)
-        close_btn = RoundButton("Close & Stop Backup", active=False, min_h=48)
+        continue_btn = RoundButton("Continue to Screen", active=True, min_h=48)
+        close_btn = RoundButton("Shut Down Web UI", active=False, min_h=48)
         buttons.addStretch(1)
         buttons.addWidget(copy_btn)
+        buttons.addWidget(continue_btn)
         buttons.addWidget(close_btn)
         root.addLayout(buttons)
 
         def copy_url():
             try:
                 QApplication.clipboard().setText(url)
-                self.toast.show_message("Backup portal address copied", 3000)
+                self.toast.show_message("Web UI address copied", 3000)
             except Exception:
                 pass
 
         copy_btn.clicked.connect(copy_url)
-        close_btn.clicked.connect(dlg.accept)
-        try:
-            dlg.exec_()
-        finally:
+        continue_btn.clicked.connect(dlg.accept)
+        # Closing the instructions must not end the session: the browser
+        # displays this same dialog and needs to dismiss it to reach the panel.
+        def shut_down():
+            dlg.accept()
             self.stop_config_portal()
-            # A config uploaded through the browser is written by the backend,
-            # while the native touchscreen keeps its current config in memory.
-            # Reload after the portal closes so restored rooms/settings appear
-            # immediately without rebooting the unit or restarting the UI.
-            QTimer.singleShot(0, self.reload_all)
+        close_btn.clicked.connect(shut_down)
+        dlg.exec_()
 
     def stop_config_portal(self):
         self.run_async(
@@ -24847,6 +24870,20 @@ def main():
         QTimer.singleShot(50, w.force_panel_geometry)
         QTimer.singleShot(350, w.force_panel_geometry)
         QTimer.singleShot(1000, w.force_panel_geometry)
+        try:
+            from panel_mirror import NativePanelMirror
+            w._panel_mirror = NativePanelMirror(w)
+            w._panel_mirror.start()
+            app.aboutToQuit.connect(w._panel_mirror.close)
+        except Exception as exc:
+            # A mirror failure must never prevent the thermostat from running.
+            mirror = getattr(w, "_panel_mirror", None)
+            if mirror is not None:
+                try:
+                    mirror.close()
+                except Exception:
+                    pass
+            trace_runtime(f"Live Web UI mirror unavailable: {exc}")
     sys.exit(app.exec_())
 
 

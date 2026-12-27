@@ -143,6 +143,7 @@ REQUIRED_PACKAGES=(
   xserver-xorg
   xinit
   x11-xserver-utils
+  libxtst6
   xserver-xorg-legacy
   unclutter
   dbus-x11
