@@ -1981,282 +1981,14 @@ def _atomic_write_json(path: Path, record: dict) -> None:
 
 
 _DEVICE_INTERNET_CONFIG_LOCK = threading.RLock()
-_DEVICE_INTERNET_TRIGGER_LOCK = threading.RLock()
-_DEVICE_INTERNET_TRIGGERED_KEYS: dict[str, float] = {}
-_DEVICE_INTERNET_PEER_SYNC_LOCK = threading.Lock()
-_DEVICE_INTERNET_PEER_SYNC_RUNNING = False
-_DEVICE_INTERNET_LAST_PEER_SYNC_AT = 0.0
-DEVICE_INTERNET_PEER_SYNC_INTERVAL_SECONDS = max(
-    30.0,
-    float(os.environ.get("SMART_THERMOSTAT_DEVICE_INTERNET_SYNC_SECONDS", "60") or "60"),
-)
-
-
-def _normalize_device_internet_devices(value: object) -> list[dict]:
-    devices: list[dict] = []
-    seen: set[str] = set()
-    for raw in value if isinstance(value, list) else []:
-        if not isinstance(raw, dict):
-            continue
-        entity_id = str(raw.get("entityId") or raw.get("entity_id") or "").strip()
-        if not entity_id.startswith("switch.") or entity_id in seen:
-            continue
-        seen.add(entity_id)
-        name = str(raw.get("name") or raw.get("friendly_name") or raw.get("controlName") or entity_id).strip() or entity_id
-        devices.append({
-            "entityId": entity_id,
-            "name": name[:160],
-            "controlName": str(raw.get("controlName") or raw.get("control_name") or name).strip()[:160] or name[:160],
-        })
-    return devices
-
-
-def _normalize_device_internet_schedules(value: object) -> list[dict]:
-    schedules: list[dict] = []
-    seen: set[str] = set()
-    for index, raw in enumerate(value if isinstance(value, list) else []):
-        if not isinstance(raw, dict):
-            continue
-        schedule_id = str(raw.get("id") or f"internet-schedule-{index + 1}").strip()[:100]
-        if not schedule_id or schedule_id in seen:
-            continue
-        seen.add(schedule_id)
-        disable_time = _normalize_schedule_time(
-            raw.get("disableTime", raw.get("blockTime", raw.get("startTime"))),
-            "20:00",
-        )
-        enable_time = _normalize_schedule_time(
-            raw.get("enableTime", raw.get("restoreTime", raw.get("endTime"))),
-            "07:00",
-        )
-        # Equal start/end times would create an ambiguous 24-hour blackout. Keep
-        # a safe one-hour window when old or malformed data contains that value.
-        if enable_time == disable_time:
-            hour, minute = [int(x) for x in disable_time.split(":", 1)]
-            enable_time = f"{(hour + 1) % 24:02d}:{minute:02d}"
-        devices = _normalize_device_internet_devices(raw.get("devices", raw.get("entities", raw.get("deviceEntities", []))))
-        schedules.append({
-            "id": schedule_id,
-            "name": str(raw.get("name") or "Internet Schedule").strip()[:80] or "Internet Schedule",
-            "enabled": bool(raw.get("enabled", True)),
-            "days": _normalize_schedule_days(raw.get("days", raw.get("weekdays", raw.get("daysOfWeek")))),
-            "disableTime": disable_time,
-            "enableTime": enable_time,
-            "devices": devices,
-        })
-    return schedules
-
-
-def _device_internet_origin() -> str:
+def _shared_panel_origin() -> str:
     try:
         return str(_stable_panel_serial() or "").strip()[:120]
     except Exception:
         return ""
 
 
-def _legacy_device_internet_popup_devices() -> list[dict]:
-    try:
-        record = _read_panel_config_record()
-        config = record.get("config") if isinstance(record, dict) else {}
-        integrations = config.get("integrations") if isinstance(config, dict) and isinstance(config.get("integrations"), dict) else {}
-        ha = integrations.get("homeAssistant") if isinstance(integrations.get("homeAssistant"), dict) else {}
-        return _normalize_device_internet_devices(ha.get("deviceInternetSwitchEntitiesV1") or [])
-    except Exception:
-        return []
-
-
-def _normalize_device_internet_config(value: object) -> dict:
-    source = value if isinstance(value, dict) else {}
-    popup = source.get("popupDevices")
-    if popup is None:
-        popup = source.get("devices")
-    if popup is None:
-        popup = _legacy_device_internet_popup_devices()
-    try:
-        updated_at = int(float(source.get("updatedAt") or source.get("updated_at") or 0))
-    except (TypeError, ValueError):
-        updated_at = 0
-    return {
-        "schemaVersion": 2,
-        "updatedAt": max(0, updated_at),
-        "origin": str(source.get("origin") or "").strip()[:120],
-        "popupDevices": _normalize_device_internet_devices(popup),
-        "schedules": _normalize_device_internet_schedules(source.get("schedules") or []),
-    }
-
-
-def _read_device_internet_config_record() -> dict:
-    with _DEVICE_INTERNET_CONFIG_LOCK:
-        try:
-            raw = json.loads(DEVICE_INTERNET_CONFIG_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = {}
-        return _normalize_device_internet_config(raw)
-
-
-def _apply_shared_device_internet_popup_to_panel_config(devices: list[dict]) -> None:
-    """Mirror the shared popup selection into the panel's normal config cache."""
-    try:
-        record = _read_panel_config_record()
-        config = _deepcopy_json(record.get("config") or {}) if isinstance(record, dict) else {}
-        if not isinstance(config, dict):
-            config = {}
-        integrations = config.setdefault("integrations", {})
-        if not isinstance(integrations, dict):
-            integrations = {}
-            config["integrations"] = integrations
-        ha = integrations.setdefault("homeAssistant", {})
-        if not isinstance(ha, dict):
-            ha = {}
-            integrations["homeAssistant"] = ha
-        normalized = _normalize_device_internet_devices(devices)
-        if _normalize_device_internet_devices(ha.get("deviceInternetSwitchEntitiesV1") or []) == normalized:
-            return
-        ha["deviceInternetSwitchEntitiesV1"] = normalized
-        ha["deviceInternetSchemaVersion"] = 2
-        _write_panel_config_record(config)
-    except Exception as exc:
-        print(f"Device Internet shared popup mirror error: {exc}", flush=True)
-
-
-def _write_device_internet_config_record(value: object, *, incoming_sync: bool = False) -> dict:
-    with _DEVICE_INTERNET_CONFIG_LOCK:
-        current = _read_device_internet_config_record()
-        candidate = _normalize_device_internet_config(value)
-        if incoming_sync:
-            current_key = (int(current.get("updatedAt") or 0), str(current.get("origin") or ""))
-            candidate_key = (int(candidate.get("updatedAt") or 0), str(candidate.get("origin") or ""))
-            if candidate_key <= current_key:
-                return current | {"changed": False}
-        else:
-            candidate["updatedAt"] = max(
-                int(time.time() * 1000),
-                int(current.get("updatedAt") or 0) + 1,
-            )
-            candidate["origin"] = _device_internet_origin()
-        candidate["schemaVersion"] = 2
-        _atomic_write_json(DEVICE_INTERNET_CONFIG_FILE, candidate)
-    _apply_shared_device_internet_popup_to_panel_config(candidate.get("popupDevices") or [])
-    return candidate | {"changed": candidate != current}
-
-
-def _device_internet_config_payload() -> dict:
-    record = _read_device_internet_config_record()
-    return {"ok": True, "config": record, **record}
-
-
-def _device_internet_schedule_minutes(value: object) -> int:
-    hour, minute = [int(x) for x in _normalize_schedule_time(value, "00:00").split(":", 1)]
-    return hour * 60 + minute
-
-
-def _device_internet_schedule_is_active(schedule: dict, entity_id: str, now: datetime) -> bool:
-    if not bool(schedule.get("enabled", True)):
-        return False
-    devices = {item.get("entityId") for item in _normalize_device_internet_devices(schedule.get("devices") or [])}
-    if entity_id not in devices:
-        return False
-    days = set(_normalize_schedule_days(schedule.get("days")))
-    if not days:
-        return False
-    start = _device_internet_schedule_minutes(schedule.get("disableTime"))
-    end = _device_internet_schedule_minutes(schedule.get("enableTime"))
-    minute_now = now.hour * 60 + now.minute
-    today = SCHEDULE_DAY_KEYS[now.weekday()]
-    yesterday = SCHEDULE_DAY_KEYS[(now.weekday() - 1) % 7]
-    if start < end:
-        return today in days and start <= minute_now < end
-    # Overnight rule: the selected day is the day the blackout starts.
-    return (today in days and minute_now >= start) or (yesterday in days and minute_now < end)
-
-
-def _device_internet_transition_keys(schedule: dict, now: datetime) -> list[str]:
-    if not bool(schedule.get("enabled", True)):
-        return []
-    days = set(_normalize_schedule_days(schedule.get("days")))
-    if not days or not _normalize_device_internet_devices(schedule.get("devices") or []):
-        return []
-    time_key = now.strftime("%H:%M")
-    date_key = now.strftime("%Y-%m-%d")
-    today = SCHEDULE_DAY_KEYS[now.weekday()]
-    yesterday = SCHEDULE_DAY_KEYS[(now.weekday() - 1) % 7]
-    start_time = str(schedule.get("disableTime") or "")
-    end_time = str(schedule.get("enableTime") or "")
-    start_min = _device_internet_schedule_minutes(start_time)
-    end_min = _device_internet_schedule_minutes(end_time)
-    schedule_id = str(schedule.get("id") or "schedule")
-    result: list[str] = []
-    if time_key == start_time and today in days:
-        result.append(f"{date_key}:{schedule_id}:disable")
-    if time_key == end_time:
-        end_day_matches = today in days if start_min < end_min else yesterday in days
-        if end_day_matches:
-            result.append(f"{date_key}:{schedule_id}:enable")
-    return result
-
-
-def _apply_device_internet_schedule_transitions(now: datetime | None = None) -> dict:
-    """Apply only start/end transitions so manual overrides persist between them."""
-    current_time = now or datetime.now()
-    record = _read_device_internet_config_record()
-    schedules = _normalize_device_internet_schedules(record.get("schedules") or [])
-    due: list[tuple[dict, str]] = []
-    with _DEVICE_INTERNET_TRIGGER_LOCK:
-        # Keep only recent dedupe entries. They are RAM-only by design; after a
-        # backend restart, an idempotent transition may be sent once more.
-        cutoff = time.monotonic() - (2 * 24 * 60 * 60)
-        for key, stamp in list(_DEVICE_INTERNET_TRIGGERED_KEYS.items()):
-            if stamp < cutoff:
-                _DEVICE_INTERNET_TRIGGERED_KEYS.pop(key, None)
-        for schedule in schedules:
-            for trigger_key in _device_internet_transition_keys(schedule, current_time):
-                if trigger_key not in _DEVICE_INTERNET_TRIGGERED_KEYS:
-                    due.append((schedule, trigger_key))
-    if not due:
-        return {"ok": True, "due": 0, "changed": 0}
-
-    impacted: dict[str, dict] = {}
-    for schedule, _trigger_key in due:
-        for item in _normalize_device_internet_devices(schedule.get("devices") or []):
-            impacted[item["entityId"]] = item
-    if not impacted:
-        with _DEVICE_INTERNET_TRIGGER_LOCK:
-            for _schedule, trigger_key in due:
-                _DEVICE_INTERNET_TRIGGERED_KEYS[trigger_key] = time.monotonic()
-        return {"ok": True, "due": len(due), "changed": 0}
-
-    try:
-        ha_url, token = _ha_credentials_from_panel_config()
-    except Exception as exc:
-        return {"ok": False, "due": len(due), "changed": 0, "error": str(exc)}
-    if not ha_url or not token:
-        return {"ok": False, "due": len(due), "changed": 0, "error": "Home Assistant is not configured"}
-
-    errors: list[str] = []
-    changed = 0
-    for entity_id in sorted(impacted):
-        blocked = any(_device_internet_schedule_is_active(schedule, entity_id, current_time) for schedule in schedules)
-        action = "off" if blocked else "on"
-        try:
-            if _block_external_hvac_off_if_owned(entity_id, action, "device-internet"):
-                print(f"Device Internet schedule transition blocked by thermostat entity={entity_id} action={action}", flush=True)
-                continue
-            service = "turn_off" if blocked else "turn_on"
-            _ha_json_request(ha_url, token, "POST", f"/api/services/switch/{service}", {"entity_id": entity_id})
-            _invalidate_ha_state_cache(ha_url, token)
-            changed += 1
-            print(f"Device Internet schedule transition entity={entity_id} action={action}", flush=True)
-        except Exception as exc:
-            errors.append(f"{entity_id}: {exc}")
-    if not errors:
-        with _DEVICE_INTERNET_TRIGGER_LOCK:
-            stamp = time.monotonic()
-            for _schedule, trigger_key in due:
-                _DEVICE_INTERNET_TRIGGERED_KEYS[trigger_key] = stamp
-    return {"ok": not errors, "due": len(due), "changed": changed, "errors": errors}
-
-
-def _device_internet_peer_urls() -> list[str]:
+def _shared_panel_peer_urls() -> list[str]:
     try:
         record = _read_panel_config_record()
         config = record.get("config") if isinstance(record, dict) else {}
@@ -2269,7 +2001,7 @@ def _device_internet_peer_urls() -> list[str]:
         local_name = str((_read_thermostat_record().get("thermostat") or {}).get("name") or "")
         peers = _fetch_ha_sync_thermostats(ha_url, token, [], local_name)
     except Exception as exc:
-        print(f"Device Internet peer discovery error: {exc}", flush=True)
+        print(f"Panel peer discovery error: {exc}", flush=True)
         return []
     urls: list[str] = []
     seen: set[str] = set()
@@ -2349,7 +2081,7 @@ def _volume_lock_shared_apply(payload: object, *, incoming: bool) -> dict:
                 return {"ok": True, "changed": False, "record": old}
         else:
             candidate["updatedAt"] = max(int(time.time() * 1000), int(old.get("updatedAt") or 0) + 1)
-            candidate["origin"] = _device_internet_origin()
+            candidate["origin"] = _shared_panel_origin()
         records[player] = candidate
         _atomic_write_json(_VOLUME_LOCK_SHARED_FILE, records)
     if not incoming:
@@ -2368,7 +2100,7 @@ def _volume_lock_shared_peer_request(url: str, *, payload: dict | None = None) -
 
 
 def _volume_lock_shared_broadcast(entry: dict) -> None:
-    for url in _device_internet_peer_urls():
+    for url in _shared_panel_peer_urls():
         try:
             _volume_lock_shared_peer_request(url, payload=entry)
         except Exception as exc:
@@ -2378,7 +2110,7 @@ def _volume_lock_shared_broadcast(entry: dict) -> None:
 def _volume_lock_shared_reconcile() -> None:
     records = _volume_lock_shared_record()
     peers = []
-    for url in _device_internet_peer_urls():
+    for url in _shared_panel_peer_urls():
         try:
             remote = _volume_lock_shared_peer_request(url).get("records") or {}
             if isinstance(remote, dict):
@@ -2417,111 +2149,6 @@ def _volume_lock_shared_reconcile_if_due() -> None:
             with _VOLUME_LOCK_RECONCILE_LOCK:
                 _VOLUME_LOCK_RECONCILING = False
     threading.Thread(target=task, daemon=True).start()
-
-
-def _send_device_internet_config_to_peer(panel_url: str, record: dict) -> dict:
-    base_url = _house_sync_safe_panel_url(panel_url)
-    data = json.dumps(_normalize_device_internet_config(record)).encode("utf-8")
-    req = request.Request(
-        f"{base_url}/api/device-internet/config/sync",
-        data=data,
-        headers={"Accept": "application/json", "Content-Type": "application/json", "Connection": "close"},
-        method="POST",
-    )
-    with request.urlopen(req, timeout=max(2.0, HA_REQUEST_TIMEOUT_SECONDS)) as resp:
-        raw = resp.read()
-    return json.loads(raw.decode("utf-8")) if raw else {"ok": True}
-
-
-def _fetch_device_internet_config_from_peer(panel_url: str) -> dict | None:
-    base_url = _house_sync_safe_panel_url(panel_url)
-    req = request.Request(
-        f"{base_url}/api/device-internet/config",
-        headers={"Accept": "application/json", "Connection": "close"},
-        method="GET",
-    )
-    with request.urlopen(req, timeout=max(2.0, HA_REQUEST_TIMEOUT_SECONDS)) as resp:
-        raw = resp.read()
-    data = json.loads(raw.decode("utf-8")) if raw else {}
-    candidate = data.get("config") if isinstance(data, dict) and isinstance(data.get("config"), dict) else data
-    return _normalize_device_internet_config(candidate) if isinstance(candidate, dict) else None
-
-
-def _broadcast_device_internet_config(record: dict) -> None:
-    for panel_url in _device_internet_peer_urls():
-        try:
-            _send_device_internet_config_to_peer(panel_url, record)
-        except Exception as exc:
-            print(f"Device Internet peer push failed {panel_url}: {exc}", flush=True)
-
-
-def _reconcile_device_internet_config_with_peers() -> None:
-    local = _read_device_internet_config_record()
-    records: list[tuple[str, dict]] = [("", local)]
-    for panel_url in _device_internet_peer_urls():
-        try:
-            peer = _fetch_device_internet_config_from_peer(panel_url)
-            if peer:
-                records.append((panel_url, peer))
-        except Exception as exc:
-            print(f"Device Internet peer read failed {panel_url}: {exc}", flush=True)
-    if len(records) <= 1:
-        return
-    _url, newest = max(
-        records,
-        key=lambda pair: (int(pair[1].get("updatedAt") or 0), str(pair[1].get("origin") or "")),
-    )
-    newest_key = (int(newest.get("updatedAt") or 0), str(newest.get("origin") or ""))
-    local_key = (int(local.get("updatedAt") or 0), str(local.get("origin") or ""))
-    if newest_key > local_key:
-        local = _write_device_internet_config_record(newest, incoming_sync=True)
-    for panel_url, peer in records:
-        if not panel_url:
-            continue
-        peer_key = (int(peer.get("updatedAt") or 0), str(peer.get("origin") or ""))
-        if peer_key < newest_key:
-            try:
-                _send_device_internet_config_to_peer(panel_url, local)
-            except Exception as exc:
-                print(f"Device Internet peer reconcile push failed {panel_url}: {exc}", flush=True)
-
-
-def _start_device_internet_peer_reconcile_if_due(force: bool = False) -> None:
-    global _DEVICE_INTERNET_PEER_SYNC_RUNNING, _DEVICE_INTERNET_LAST_PEER_SYNC_AT
-    now = time.monotonic()
-    with _DEVICE_INTERNET_PEER_SYNC_LOCK:
-        if _DEVICE_INTERNET_PEER_SYNC_RUNNING:
-            return
-        if not force and now - float(_DEVICE_INTERNET_LAST_PEER_SYNC_AT or 0.0) < DEVICE_INTERNET_PEER_SYNC_INTERVAL_SECONDS:
-            return
-        _DEVICE_INTERNET_PEER_SYNC_RUNNING = True
-        _DEVICE_INTERNET_LAST_PEER_SYNC_AT = now
-
-    def worker() -> None:
-        global _DEVICE_INTERNET_PEER_SYNC_RUNNING
-        try:
-            _reconcile_device_internet_config_with_peers()
-        except Exception as exc:
-            print(f"Device Internet peer reconcile error: {exc}", flush=True)
-        finally:
-            with _DEVICE_INTERNET_PEER_SYNC_LOCK:
-                _DEVICE_INTERNET_PEER_SYNC_RUNNING = False
-
-    threading.Thread(target=worker, name="device-internet-peer-sync", daemon=True).start()
-
-
-def _save_device_internet_config_payload(payload: object) -> dict:
-    value = payload.get("config") if isinstance(payload, dict) and isinstance(payload.get("config"), dict) else payload
-    candidate = _normalize_device_internet_config(value)
-    record = _write_device_internet_config_record(candidate, incoming_sync=False)
-    threading.Thread(target=_broadcast_device_internet_config, args=(record,), name="device-internet-peer-push", daemon=True).start()
-    return {"ok": True, "config": record, **record}
-
-
-def _sync_device_internet_config_payload(payload: object) -> dict:
-    value = payload.get("config") if isinstance(payload, dict) and isinstance(payload.get("config"), dict) else payload
-    record = _write_device_internet_config_record(value, incoming_sync=True)
-    return {"ok": True, "config": record, **record}
 
 
 def _schedule_entries_from_object(value: object) -> list[dict] | None:
@@ -2913,7 +2540,7 @@ def _preserve_newer_room_code_policies(candidate: dict, existing_config: dict) -
                     incoming_control.pop(field, None)
 
 
-def _preserve_panel_settings(candidate: dict, existing: dict, *, alarm_selection=False, alarm_code=False):
+def _preserve_panel_settings(candidate: dict, existing: dict, *, alarm_selection=False, alarm_code=False, feature_settings=False):
     """Keep omitted sections and explicitly owned alarm fields on ordinary saves."""
     for key, value in existing.items():
         if key not in candidate or (isinstance(value, dict) and not isinstance(candidate.get(key), dict)):
@@ -2945,10 +2572,18 @@ def _preserve_panel_settings(candidate: dict, existing: dict, *, alarm_selection
             for key, value in old_ha.items():
                 if key != "alexaLockoutEntities":  # deliberately removed by the existing migration
                     ha.setdefault(key, _deepcopy_json(value))
+            if not feature_settings:
+                for key in ("alexaLockoutSwitchEntitiesV2", "alexaLockoutSchemaVersion", "deviceLockoutEntitiesV1",
+                            "deviceInternetSwitchEntitiesV1", "deviceInternetSchemaVersion"):
+                    if key in old_ha:
+                        ha[key] = _deepcopy_json(old_ha[key])
             if not alarm_selection:
                 for key in ("alarmEntity", "alarmAvailableEntities"):
                     if key in old_ha:
                         ha[key] = _deepcopy_json(old_ha[key])
+    old_audio = existing.get("audio") or {}
+    if not feature_settings and isinstance(old_audio, dict) and "volumeLockFeatureEnabled" in old_audio:
+        candidate.setdefault("audio", {})["volumeLockFeatureEnabled"] = old_audio["volumeLockFeatureEnabled"]
     old_alarm = existing.get("alarm") or {}
     alarm = candidate.setdefault("alarm", {})
     if not alarm_code and isinstance(old_alarm, dict) and isinstance(alarm, dict) and "disarmCode" in old_alarm:
@@ -2957,7 +2592,7 @@ def _preserve_panel_settings(candidate: dict, existing: dict, *, alarm_selection
 
 def _write_panel_config_record(config: dict, *, allow_external_air_source_change: bool = False,
                                allow_alarm_selection: bool = False, allow_alarm_code: bool = False,
-                               full_restore: bool = False) -> dict:
+                               full_restore: bool = False, allow_feature_settings: bool = False) -> dict:
     with _PANEL_CONFIG_LOCK:
         primary = _panel_config_record_from_path(PANEL_CONFIG_FILE)
         backup = _panel_config_record_from_path(PANEL_CONFIG_BACKUP_FILE)
@@ -2975,7 +2610,7 @@ def _write_panel_config_record(config: dict, *, allow_external_air_source_change
         existing_config = existing.get("config") if isinstance(existing.get("config"), dict) else {}
 
         if not full_restore:
-            _preserve_panel_settings(candidate, existing_config, alarm_selection=allow_alarm_selection, alarm_code=allow_alarm_code)
+            _preserve_panel_settings(candidate, existing_config, alarm_selection=allow_alarm_selection, alarm_code=allow_alarm_code, feature_settings=allow_feature_settings)
 
         # Kid Mode is owned by the live thermostat record. A Settings dialog or
         # browser page can hold an older panel-config snapshot and save it after
@@ -4481,17 +4116,6 @@ def _settings_audio_current(config: dict) -> dict:
     }
 
 
-def _settings_switch_ids(raw: object) -> list[str]:
-    result: list[str] = []
-    seen: set[str] = set()
-    for item in raw if isinstance(raw, list) else []:
-        entity_id = _settings_entity_id(item)
-        if entity_id.startswith("switch.") and entity_id not in seen:
-            seen.add(entity_id)
-            result.append(entity_id)
-    return result
-
-
 def _config_settings_current() -> dict:
     thermostat = _read_thermostat_record().get("thermostat") or {}
     thermostat = thermostat if isinstance(thermostat, dict) else {}
@@ -4554,8 +4178,6 @@ def _config_settings_current() -> dict:
         "doorPauseDurationMinutes": pause.get("durationMinutes", 5),
         "intimacyHoldEnabled": _boolish(thermostat.get("intimacyHoldEnabled", True)),
         "intimacyHoldTargetTemp": thermostat.get("intimacyHoldTargetTemp", INTIMACY_HOLD_TARGET_F),
-        "deviceInternetSwitchIds": _settings_switch_ids(ha.get("deviceInternetSwitchEntitiesV1")),
-        "alexaLockoutSwitchIds": _settings_switch_ids(ha.get("alexaLockoutSwitchEntitiesV2")),
         "familyCenterUrl": str(family_center.get("url") or ""),
         "familyCenterApiKeyConfigured": bool(str(family_center.get("apiKey") or "").strip()),
         "familyCenterDisplayScalePercent": _family_center_display_scale_percent(family_center.get("displayScalePercent", 100)),
@@ -4661,34 +4283,6 @@ def _apply_saved_screen_orientation(orientation: str) -> tuple[bool, str]:
     detail = (result.stdout or "").strip()
     return result.returncode == 0, detail
 
-
-
-def _settings_switch_records(values: dict, key: str, lookup: dict[str, dict], *, alexa_only: bool = False) -> list[dict]:
-    raw = values.get(key, [])
-    if not isinstance(raw, list):
-        raise ValueError(f"{key} must be a list")
-    records: list[dict] = []
-    seen: set[str] = set()
-    for value in raw:
-        entity_id = str(value or "").strip()
-        if not entity_id:
-            continue
-        if not entity_id.startswith("switch."):
-            raise ValueError(f"{key} contains a non-switch entity")
-        source = lookup.get(entity_id) or {"entityId": entity_id, "name": entity_id, "domain": "switch", "state": "unknown"}
-        name = str(source.get("name") or entity_id).strip() or entity_id
-        if alexa_only and "alexa" not in entity_id.lower() and "alexa" not in name.lower():
-            raise ValueError(f"{entity_id} is not an Alexa switch")
-        if entity_id in seen:
-            continue
-        seen.add(entity_id)
-        records.append({
-            "entityId": entity_id,
-            "name": name[:160],
-            "controlName": str(source.get("controlName") or name)[:160],
-            "state": str(source.get("state") or ""),
-        })
-    return records
 
 
 def _settings_display_from_payload(raw: object, current: dict) -> dict:
@@ -4988,8 +4582,6 @@ def _config_settings_save(payload: dict) -> dict:
     auto_away_people = [_settings_entity_for_id(x, {"person"}, lookup) for x in auto_away_ids]
     tracked_people = [_settings_entity_for_id(x, {"person"}, lookup) for x in tracked_ids]
     sync_peers = [_settings_entity_for_id(x, {"climate"}, lookup) for x in sync_ids]
-    device_internet = _settings_switch_records(values, "deviceInternetSwitchIds", lookup)
-    alexa_lockout = _settings_switch_records(values, "alexaLockoutSwitchIds", lookup, alexa_only=True)
     display_settings = _settings_display_from_payload(values.get("displaySettings"), current_settings.get("displaySettings") or {})
     temperature_sensors = _normalize_temperature_sensor_config(values.get("temperatureSensors", current_settings.get("temperatureSensors") or {}))
     audio_settings = _settings_audio_from_payload(values.get("audioSettings"), current_settings.get("audioSettings") or {})
@@ -5100,11 +4692,8 @@ def _config_settings_save(payload: dict) -> dict:
     ha["pauseFunctionAvailableEntities"] = _settings_prepend_entity(ha.get("pauseFunctionAvailableEntities"), door)
     ha["syncThermostatEntities"] = sync_peers
     ha["syncAvailableThermostatEntities"] = sync_peers
-    ha["deviceInternetSwitchEntitiesV1"] = _deepcopy_json(device_internet)
-    ha["deviceInternetSchemaVersion"] = 1
-    ha["alexaLockoutSwitchEntitiesV2"] = _deepcopy_json(alexa_lockout)
-    ha["alexaLockoutSchemaVersion"] = 2
-    ha.pop("alexaLockoutEntities", None)
+    # Lockout device assignment is owned by the native panel; web settings
+    # saves must never replace those records or retired internet settings.
     person_available = ha.get("personAvailableEntities")
     for person in auto_away_people + tracked_people:
         person_available = _settings_prepend_entity(person_available, person)
@@ -5545,7 +5134,7 @@ def _config_transfer_html(server_port: int | str | None = None) -> str:
         <div class="field full"><label for="ha-connection-token">Long-lived access token</label><input id="ha-connection-token" type="password" autocomplete="new-password" placeholder="Paste token to connect or replace saved token"><span id="ha-token-help" class="hint">Home Assistant → Profile → Security → Long-lived access tokens → Create token. Leave this field blank to keep an existing token.</span></div>
       </div>
       <div class="button-row"><button id="ha-test-connection" class="secondary" type="button">Test Connection</button><button id="ha-save-connection" type="button">Save Connection</button></div>
-      <div id="ha-connection-status" class="status muted">Checking existing connection settings...</div>
+      <div id="ha-connection-status" class="status muted">Checking existing connection settings...</div><h3>Device Lockout</h3><p class="muted">On the thermostat touchscreen, open Comfort Setup → Home Assistant → Device Lockout. Choose Alexa access switches, lights, switches and input booleans, and set the ON or OFF state to enforce while the screen is locked.</p>
       <p class="muted">After connecting, open Thermostat → the entity settings you need. Existing thermostat configuration and assignments are preserved.</p>
     </div>
   </section>
@@ -5559,8 +5148,7 @@ def _config_transfer_html(server_port: int | str | None = None) -> str:
       <p class="muted">This page mirrors the wall-panel Settings layout. Changes are staged here and applied together with Save Thermostat Settings.</p>
       <div id="thermostat-sections" class="section-grid">
         <div class="settings-section full"><h3>Kid Mode</h3><p class="muted">Limit the main thermostat screen for kid use. Intimacy and Sync are hidden, schedule shortcut buttons are hidden, Arriving is hidden, Off/Cool/Heat/Away remain visible but cannot be changed, and Alarmo cannot be opened.</p><div class="checks"><label class="check"><input id="ts-kid-mode" type="checkbox"> Enable Kid Mode</label></div></div>
-        <div class="settings-section"><h3>Device Internet</h3><p class="muted">Select the Home Assistant network-access switches controlled by the iPad button. ONLINE = switch ON; OFFLINE = switch OFF.</p><input id="ts-device-search" class="entity-search" type="text" placeholder="Search device name or entity ID"><div id="ts-device-list" class="entity-choice-list"></div></div>
-        <div class="settings-section"><h3>Alexa Lockout</h3><p class="muted">Select Alexa switch entities controlled when the thermostat screen locks or unlocks.</p><input id="ts-alexa-search" class="entity-search" type="text" placeholder="Search Alexa device or entity ID"><div id="ts-alexa-list" class="entity-choice-list"></div></div>
+        <div class="settings-section"><h3>Volume Lock</h3><p class="muted">On the thermostat touchscreen, open Comfort Setup → Features → Volume Lock to enable or disable the feature and set its schedule and limits.</p></div>
         <div class="settings-section"><h3>Family Center Application</h3><p class="muted">Optional connection to the Family Center kids application. When configured, kid names, points, and available privilege icons appear below Alarmo on the thermostat.</p><div class="form-grid"><div class="field full"><label>Family Center URL</label><input id="ts-family-url" type="text" inputmode="url" placeholder="http://family-center.local:8000"><span class="hint">Enter the base URL only; do not add /api/v1.</span></div><div class="field full"><label>API Key</label><input id="ts-family-key" type="password" autocomplete="new-password" placeholder="fcapi_…"><span id="ts-family-key-status" class="hint">Leave blank to keep the saved key.</span></div><div class="field"><label>Text &amp; Icon Size</label><input id="ts-family-display-scale" type="number" min="75" max="150" step="5"><span class="hint">75–150%. 100% is the current size.</span></div><label class="check full"><input id="ts-family-clear-key" type="checkbox"> Clear saved API key</label></div></div>
         <div class="settings-section"><h3>Auto Away / Home</h3><div class="form-grid"><div class="field"><label>Heat Away</label><input id="ts-away-heat" type="number" min="40" max="75" step="1"></div><div class="field"><label>Cool Away</label><input id="ts-away-cool" type="number" min="75" max="100" step="1"></div><div class="field full"><label>Auto Away users</label><select id="ts-auto-away-people" multiple></select><span class="hint">Select one or more people used for automatic Away/Home logic.</span></div></div></div>
         <div class="settings-section"><h3>Range</h3><div class="form-grid"><div class="field"><label>Cool Low</label><input id="ts-cool-min" type="number" min="50" max="90"></div><div class="field"><label>Cool High</label><input id="ts-cool-max" type="number" min="50" max="90"></div><div class="field"><label>Heat Low</label><input id="ts-heat-min" type="number" min="40" max="80"></div><div class="field"><label>Heat High</label><input id="ts-heat-max" type="number" min="40" max="85"></div></div></div>
@@ -5689,7 +5277,7 @@ qs('ha-save-connection').addEventListener('click',()=>submitHaConnection(false))
 function setBox(box,text,kind) {{ box.textContent=text; box.className='status '+(kind||'muted'); }}
 for (const button of document.querySelectorAll('.tab-button')) {{ button.addEventListener('click',()=>{{ document.querySelectorAll('.tab-button').forEach(x=>x.classList.toggle('active',x===button)); document.querySelectorAll('.tab-panel').forEach(x=>x.classList.toggle('active',x.id==='tab-'+button.dataset.tab)); if((button.dataset.tab==='thermostat'||button.dataset.tab==='audio')&&!window.thermostatSettingsLoaded) loadThermostatSettings(); if(button.dataset.tab==='home-assistant')loadHaConnection(); if(button.dataset.tab==='room')loadRoomSettings(); if(button.dataset.tab==='jarvis'&&!window.jarvisKnowledgeLoaded) loadJarvisKnowledge(); }}); }}
 function makeMenuButton(name, callback) {{ const b=document.createElement('button');b.type='button';b.textContent=name+'  ›';b.addEventListener('click',callback);return b; }}
-const featureNames=new Set(['Kid Mode','Device Internet','Alexa Lockout','Family Center Application','Intimacy Hold']);
+const featureNames=new Set(['Kid Mode','Family Center Application','Intimacy Hold','Volume Lock']);
 function initializeSettingsMenus() {{
   const thermostatSections=Array.from(document.querySelectorAll('#tab-thermostat .settings-section'));
   const audioSections=Array.from(document.querySelectorAll('#tab-audio .settings-section'));
@@ -5790,11 +5378,6 @@ function renderMultiChoices(select) {{
 function fillMulti(id,items,selected) {{ const chosen=new Set(selected||[]); const select=qs(id);select.replaceChildren(...items.map(item=>{{const option=document.createElement('option');option.value=item.entityId;option.textContent=(item.name||item.entityId)+' — '+item.entityId;option.selected=chosen.has(item.entityId);return option;}}));renderMultiChoices(select); }}
 function fillHouseSync(items) {{ const select=qs('ts-house-sync-source');const previous=select.value;const options=[document.createElement('option')];options[0].value='';options[0].textContent='Select another IHA thermostat';for(const item of items||[]){{const panel=String(item.panelUrl||item.panel_url||'').trim();if(!panel)continue;const option=document.createElement('option');option.value=panel;option.dataset.name=item.name||item.entityId||'IHA thermostat';option.textContent=(item.name||item.entityId||'IHA thermostat')+' — '+panel;options.push(option);}}select.replaceChildren(...options);if(previous&&options.some(x=>x.value===previous))select.value=previous;}}
 function selectedChecklist(containerId) {{ return Array.from(qs(containerId).querySelectorAll('input[type=checkbox]:checked')).map(x=>x.value); }}
-function renderChecklist(containerId,items,selected,query,alexaOnly=false) {{
-  const chosen=new Set(selected||[]); const q=String(query||'').trim().toLowerCase(); const box=qs(containerId); const rows=[];
-  for(const item of items||[]) {{ const eid=String(item.entityId||''); const name=String(item.name||eid); if(alexaOnly&&!eid.toLowerCase().includes('alexa')&&!name.toLowerCase().includes('alexa'))continue; if(q&&!name.toLowerCase().includes(q)&&!eid.toLowerCase().includes(q))continue; const label=document.createElement('label');label.className='entity-choice';const check=document.createElement('input');check.type='checkbox';check.value=eid;check.checked=chosen.has(eid);check.addEventListener('change',()=>{{const key=containerId==='ts-device-list'?'deviceSelected':'alexaSelected';const set=new Set(window[key]||[]);if(check.checked)set.add(eid);else set.delete(eid);window[key]=Array.from(set);}});const text=document.createElement('div');const strong=document.createElement('strong');strong.textContent=name;const span=document.createElement('span');span.textContent=eid+(item.state?' · '+item.state:'');text.append(strong,span);label.append(check,text);rows.push(label); }}
-  box.replaceChildren(...rows); if(!rows.length){{const empty=document.createElement('div');empty.className='muted';empty.style.padding='10px';empty.textContent=alexaOnly?'No Alexa switches found.':'No matching switch entities.';box.append(empty);}}
-}}
 function renderSensorTelemetry(payload) {{ const box=qs('ts-sensor-live'); const temp=payload&&payload.temperature||{{}}; const sensors=Array.isArray(temp.sensors)?temp.sensors:[]; const rows=[]; for(const item of sensors){{const div=document.createElement('div');div.className='sensor-live';const n=item.sensorNumber||'?';const corrected=item.temperatureF==null?'--':item.temperatureF+'°F';const raw=item.rawTemperatureF==null?'--':item.rawTemperatureF+'°F';const humidity=item.humidity==null?'--':item.humidity+'%';div.textContent='Sensor '+n+(item.used?' · PRIMARY/ACTIVE':'')+'\\nCorrected: '+corrected+' · Raw: '+raw+' · Humidity: '+humidity+'\\n'+(item.healthy===false?'Warning: '+(item.ignoredReason||item.error||'health check failed'):'Status: healthy');div.style.whiteSpace='pre-line';rows.push(div);}} if(!rows.length){{const div=document.createElement('div');div.className='sensor-live';div.textContent=temp.healthMessage||'Live sensor readings are unavailable from this browser session.';rows.push(div);}} box.replaceChildren(...rows); }}
 function renderBrightnessRules() {{ const box=qs('ts-brightness-rules'); const entities=(window.lastThermostatEntities&&window.lastThermostatEntities.brightnessTriggers)||[]; box.replaceChildren(...window.brightnessRules.map((rule,index)=>{{const row=document.createElement('div');row.className='rule-row';const entityWrap=document.createElement('div');entityWrap.className='field';const entityLabel=document.createElement('label');entityLabel.textContent='Entity';const entity=document.createElement('select');const byId=new Map(entities.map(x=>[x.entityId,x]));if(rule.entityId&&!byId.has(rule.entityId))byId.set(rule.entityId,{{entityId:rule.entityId,name:rule.name||rule.entityId}});for(const item of Array.from(byId.values()).sort((a,b)=>String(a.name||a.entityId).localeCompare(String(b.name||b.entityId)))){{const option=document.createElement('option');option.value=item.entityId;option.textContent=(item.name||item.entityId)+' — '+item.entityId;option.selected=item.entityId===rule.entityId;entity.append(option);}}entity.addEventListener('change',()=>{{const item=byId.get(entity.value)||{{}};window.brightnessRules[index].entityId=entity.value;window.brightnessRules[index].name=item.name||entity.value;window.brightnessRules[index].domain=entity.value.split('.')[0];}});entityWrap.append(entityLabel,entity);
     const stateWrap=document.createElement('div');stateWrap.className='field';const stateLabel=document.createElement('label');stateLabel.textContent='When';const state=document.createElement('select');for(const v of ['on','off']){{const option=document.createElement('option');option.value=v;option.textContent=v.toUpperCase();option.selected=v===(rule.state||'on');state.append(option);}}state.addEventListener('change',()=>window.brightnessRules[index].state=state.value);stateWrap.append(stateLabel,state);
@@ -5829,17 +5412,17 @@ function setThermostatForm(s,e,telemetry) {{
   qs('ts-room-mode').value=s.roomTempControlMode||'internal'; qs('ts-heat-mode').value=s.heatControlMode||'internal'; qs('ts-cool-mode').value=s.coolControlMode||'internal'; qs('ts-fan-mode').value=s.fanControlMode||'internal'; qs('ts-room-entity').value=s.currentTempEntityId||''; qs('ts-heat-entity').value=s.externalHeatEntityId||''; qs('ts-cool-entity').value=s.externalCoolEntityId||''; qs('ts-fan-entity').value=s.externalFanEntityId||''; qs('ts-outdoor-entity').value=s.outdoorTempEntityId||''; window.doorIds=[...(s.doorEntityIds|| (s.doorEntityId?[s.doorEntityId]:[]))];renderDoorRows();qs('ts-door-delay').value=s.doorPauseDurationMinutes;qs('ts-door-limit').value=s.doorMaxResumesPerHour??0; qs('ts-disarm-code').value=s.disarmCode||''; window.loadedAlarmCode=qs('ts-disarm-code').value; window.loadedAlarmEntity=s.alarmEntityId||''; const alarmSelect=qs('ts-alarm-entity'); const alarmChoices=[new Option('Select alarm entity','')]; for(const item of (e.alarms||[])){{alarmChoices.push(new Option((item.name||item.entityId)+' — '+item.entityId,item.entityId));}} if(window.loadedAlarmEntity&&!alarmChoices.some(x=>x.value===window.loadedAlarmEntity))alarmChoices.push(new Option(window.loadedAlarmEntity,window.loadedAlarmEntity)); alarmSelect.replaceChildren(...alarmChoices);alarmSelect.value=window.loadedAlarmEntity; qs('ts-settings-code').value=s.settingsCode||'';
   qs('ts-family-url').value=s.familyCenterUrl||''; qs('ts-family-key').value=''; qs('ts-family-display-scale').value=s.familyCenterDisplayScalePercent||100; qs('ts-family-clear-key').checked=false; qs('ts-family-key-status').textContent=s.familyCenterApiKeyConfigured?'API key is saved. Leave this blank to keep it.':'No API key is saved yet.';
   fillDatalist('temperature-entities',e.temperature||[]); fillDatalist('outdoor-entities',e.outdoor||[]); fillDatalist('air-control-entities',e.airControls||[]); fillDatalist('door-entities',e.doors||[]); fillMulti('ts-auto-away-people',e.people||[],s.autoAwayPersonIds); fillMulti('ts-tracked-people',e.people||[],s.trackedPersonIds); fillMulti('ts-sync',e.syncThermostats||[],s.syncThermostatIds); fillHouseSync(e.syncThermostats||[]);
-  window.deviceSelected=s.deviceInternetSwitchIds||[];window.alexaSelected=s.alexaLockoutSwitchIds||[];renderChecklist('ts-device-list',e.switches||[],window.deviceSelected,value('ts-device-search'));renderChecklist('ts-alexa-list',e.switches||[],window.alexaSelected,value('ts-alexa-search'),true);
+
   const sensor=s.temperatureSensors||{{}};qs('ts-sensor-primary').value=String(sensor.primarySensor||2);qs('ts-sensor1-offset').value=sensor.sensor1OffsetF;qs('ts-sensor2-offset').value=sensor.sensor2OffsetF;qs('ts-sensor-delta').value=sensor.maxDisagreementF;qs('ts-sensor-jump').value=sensor.maxJumpF;renderSensorTelemetry(telemetry||{{}});
   const display=s.displaySettings||{{}};qs('ts-display-theme').value=display.theme==='original'?'original':'glassy';qs('glass-portal-theme').media=display.theme==='original'?'not all':'all';qs('ts-screen-inactivity').checked=!!display.inactivityAutoOffEnabled;qs('ts-screen-inactivity-min').value=display.inactivityAutoOffMinutes;qs('ts-screen-motion-sleep').checked=!!display.motionAutoSleepEnabled;qs('ts-screen-motion-sleep-min').value=display.motionAutoSleepMinutes;qs('ts-screen-motion-wake').checked=!!display.motionAutoWakeEnabled;qs('ts-screen-step').value=String(display.timeoutAdjustmentStepMinutes||1);qs('ts-brightness-normal').value=display.brightnessNormalPercent;qs('ts-brightness-time-enabled').checked=!!display.brightnessTimeEnabled;qs('ts-brightness-start').value=display.brightnessTimeStart||'22:00';qs('ts-brightness-end').value=display.brightnessTimeEnd||'07:00';qs('ts-brightness-time-percent').value=display.brightnessTimePercent;window.brightnessRules=JSON.parse(JSON.stringify(display.brightnessEntityRules||[]));renderBrightnessRules();
   setAudioForm(s.audioSettings||{{}});
 }}
 async function loadThermostatSettings() {{ try{{setBox(qs('ts-status'),'Loading current thermostat settings...','muted');setBox(qs('audio-status'),'Loading Audio Settings...','muted'); const response=await fetch('/api/settings/web?fresh='+Date.now(),{{cache:'no-store',headers:{{'Accept':'application/json','Cache-Control':'no-cache'}}}}); const data=await response.json().catch(()=>({{}})); if(!response.ok||!data.ok)throw new Error(data.error||'Could not load settings.'); window.lastThermostatEntities=data.entities||{{}}; setThermostatForm(data.settings||{{}},window.lastThermostatEntities,data.temperatureTelemetry||{{}}); window.thermostatSettingsLoaded=true; const warning=(data.warnings||[]).join('\\n'); const msg=warning||'Current values loaded. Changes are not applied until Save is pressed.';setBox(qs('ts-status'),msg,warning?'muted':'ok');setBox(qs('audio-status'),msg,warning?'muted':'ok');}}catch(err){{setBox(qs('ts-status'),err.message||String(err),'bad');setBox(qs('audio-status'),err.message||String(err),'bad');}} }}
-function thermostatPayload() {{ return {{settings:{{ name:value('ts-name').trim(),fan:value('ts-fan'),kidMode:qs('ts-kid-mode').checked,screenOrientation:value('ts-orientation'),awayHeat:numberValue('ts-away-heat'),awayCool:numberValue('ts-away-cool'),intimacyHoldEnabled:qs('ts-intimacy-enabled').checked,intimacyHoldTargetTemp:numberValue('ts-intimacy-temp'),autoAwayPersonIds:selectedValues('ts-auto-away-people'),coolMin:numberValue('ts-cool-min'),coolMax:numberValue('ts-cool-max'),heatMin:numberValue('ts-heat-min'),heatMax:numberValue('ts-heat-max'),safetyLow:numberValue('ts-safety-low'),safetyHigh:numberValue('ts-safety-high'),autoCoolOutdoorTarget:numberValue('ts-cool-switch'),autoHeatOutdoorTarget:numberValue('ts-heat-switch'),heatLocked:qs('ts-heat-lock').checked,coolLocked:qs('ts-cool-lock').checked,autoChangeoverHours:numberValue('ts-auto-delay'),manualChangeoverMinutes:numberValue('ts-manual-delay'),coolFanRemainOnMinutes:numberValue('ts-cool-fan'),temperatureDifferential:numberValue('ts-differential'),heatMinimumRuntimeMinutes:numberValue('ts-heat-runtime'),coolMinimumRuntimeMinutes:numberValue('ts-cool-runtime'),roomTempControlMode:value('ts-room-mode'),heatControlMode:value('ts-heat-mode'),coolControlMode:value('ts-cool-mode'),fanControlMode:value('ts-fan-mode'),currentTempEntityId:value('ts-room-entity').trim(),externalHeatEntityId:value('ts-heat-entity').trim(),externalCoolEntityId:value('ts-cool-entity').trim(),externalFanEntityId:value('ts-fan-entity').trim(),outdoorTempEntityId:value('ts-outdoor-entity').trim(),syncThermostatIds:selectedValues('ts-sync'),trackedPersonIds:selectedValues('ts-tracked-people'),doorEntityIds:(window.doorIds||[]).map(x=>x.trim()).filter(Boolean),doorMaxResumesPerHour:numberValue('ts-door-limit'),doorPauseDurationMinutes:numberValue('ts-door-delay'),deviceInternetSwitchIds:window.deviceSelected||[],alexaLockoutSwitchIds:window.alexaSelected||[],familyCenterUrl:value('ts-family-url').trim(),familyCenterApiKey:value('ts-family-key').trim(),familyCenterDisplayScalePercent:numberValue('ts-family-display-scale'),familyCenterClearApiKey:qs('ts-family-clear-key').checked,temperatureSensors:{{primarySensor:Number(value('ts-sensor-primary')),sensor1OffsetF:numberValue('ts-sensor1-offset'),sensor2OffsetF:numberValue('ts-sensor2-offset'),maxDisagreementF:numberValue('ts-sensor-delta'),maxJumpF:numberValue('ts-sensor-jump')}},displaySettings:{{theme:value('ts-display-theme'),inactivityAutoOffEnabled:qs('ts-screen-inactivity').checked,inactivityAutoOffMinutes:numberValue('ts-screen-inactivity-min'),motionAutoSleepEnabled:qs('ts-screen-motion-sleep').checked,motionAutoSleepMinutes:numberValue('ts-screen-motion-sleep-min'),motionAutoWakeEnabled:qs('ts-screen-motion-wake').checked,timeoutAdjustmentStepMinutes:Number(value('ts-screen-step')),brightnessNormalPercent:numberValue('ts-brightness-normal'),brightnessTimeEnabled:qs('ts-brightness-time-enabled').checked,brightnessTimeStart:value('ts-brightness-start'),brightnessTimeEnd:value('ts-brightness-end'),brightnessTimePercent:numberValue('ts-brightness-time-percent'),brightnessEntityRules:window.brightnessRules}},audioSettings:readAudioSettings(),alarmEntityId:value('ts-alarm-entity'),alarmEntityChanged:value('ts-alarm-entity')!==window.loadedAlarmEntity,alarmCodeChanged:value('ts-disarm-code').trim()!==window.loadedAlarmCode,disarmCode:value('ts-disarm-code').trim(),settingsCode:value('ts-settings-code').trim()}} }}; }}
+function thermostatPayload() {{ return {{settings:{{ name:value('ts-name').trim(),fan:value('ts-fan'),kidMode:qs('ts-kid-mode').checked,screenOrientation:value('ts-orientation'),awayHeat:numberValue('ts-away-heat'),awayCool:numberValue('ts-away-cool'),intimacyHoldEnabled:qs('ts-intimacy-enabled').checked,intimacyHoldTargetTemp:numberValue('ts-intimacy-temp'),autoAwayPersonIds:selectedValues('ts-auto-away-people'),coolMin:numberValue('ts-cool-min'),coolMax:numberValue('ts-cool-max'),heatMin:numberValue('ts-heat-min'),heatMax:numberValue('ts-heat-max'),safetyLow:numberValue('ts-safety-low'),safetyHigh:numberValue('ts-safety-high'),autoCoolOutdoorTarget:numberValue('ts-cool-switch'),autoHeatOutdoorTarget:numberValue('ts-heat-switch'),heatLocked:qs('ts-heat-lock').checked,coolLocked:qs('ts-cool-lock').checked,autoChangeoverHours:numberValue('ts-auto-delay'),manualChangeoverMinutes:numberValue('ts-manual-delay'),coolFanRemainOnMinutes:numberValue('ts-cool-fan'),temperatureDifferential:numberValue('ts-differential'),heatMinimumRuntimeMinutes:numberValue('ts-heat-runtime'),coolMinimumRuntimeMinutes:numberValue('ts-cool-runtime'),roomTempControlMode:value('ts-room-mode'),heatControlMode:value('ts-heat-mode'),coolControlMode:value('ts-cool-mode'),fanControlMode:value('ts-fan-mode'),currentTempEntityId:value('ts-room-entity').trim(),externalHeatEntityId:value('ts-heat-entity').trim(),externalCoolEntityId:value('ts-cool-entity').trim(),externalFanEntityId:value('ts-fan-entity').trim(),outdoorTempEntityId:value('ts-outdoor-entity').trim(),syncThermostatIds:selectedValues('ts-sync'),trackedPersonIds:selectedValues('ts-tracked-people'),doorEntityIds:(window.doorIds||[]).map(x=>x.trim()).filter(Boolean),doorMaxResumesPerHour:numberValue('ts-door-limit'),doorPauseDurationMinutes:numberValue('ts-door-delay'),familyCenterUrl:value('ts-family-url').trim(),familyCenterApiKey:value('ts-family-key').trim(),familyCenterDisplayScalePercent:numberValue('ts-family-display-scale'),familyCenterClearApiKey:qs('ts-family-clear-key').checked,temperatureSensors:{{primarySensor:Number(value('ts-sensor-primary')),sensor1OffsetF:numberValue('ts-sensor1-offset'),sensor2OffsetF:numberValue('ts-sensor2-offset'),maxDisagreementF:numberValue('ts-sensor-delta'),maxJumpF:numberValue('ts-sensor-jump')}},displaySettings:{{theme:value('ts-display-theme'),inactivityAutoOffEnabled:qs('ts-screen-inactivity').checked,inactivityAutoOffMinutes:numberValue('ts-screen-inactivity-min'),motionAutoSleepEnabled:qs('ts-screen-motion-sleep').checked,motionAutoSleepMinutes:numberValue('ts-screen-motion-sleep-min'),motionAutoWakeEnabled:qs('ts-screen-motion-wake').checked,timeoutAdjustmentStepMinutes:Number(value('ts-screen-step')),brightnessNormalPercent:numberValue('ts-brightness-normal'),brightnessTimeEnabled:qs('ts-brightness-time-enabled').checked,brightnessTimeStart:value('ts-brightness-start'),brightnessTimeEnd:value('ts-brightness-end'),brightnessTimePercent:numberValue('ts-brightness-time-percent'),brightnessEntityRules:window.brightnessRules}},audioSettings:readAudioSettings(),alarmEntityId:value('ts-alarm-entity'),alarmEntityChanged:value('ts-alarm-entity')!==window.loadedAlarmEntity,alarmCodeChanged:value('ts-disarm-code').trim()!==window.loadedAlarmCode,disarmCode:value('ts-disarm-code').trim(),settingsCode:value('ts-settings-code').trim()}} }}; }}
 async function saveAllSettings(source) {{ const button=qs(source==='audio'?'audio-save':'ts-save');const other=qs(source==='audio'?'ts-save':'audio-save');try{{button.disabled=true;other.disabled=true;setBox(qs('ts-status'),'Validating and saving thermostat, screen, sensor and audio settings...','muted');setBox(qs('audio-status'),'Validating and saving Audio Settings...','muted');const response=await fetch('/api/settings/web',{{method:'POST',cache:'no-store',headers:{{'Accept':'application/json','Content-Type':'application/json','Cache-Control':'no-cache'}},body:JSON.stringify(thermostatPayload())}});const data=await response.json().catch(()=>({{}}));if(!response.ok||!data.ok)throw new Error(data.error||'Could not save settings.');const verifyResponse=await fetch('/api/settings/web?fresh='+Date.now(),{{cache:'no-store',headers:{{'Accept':'application/json','Cache-Control':'no-cache'}}}});const verify=await verifyResponse.json().catch(()=>({{}}));if(!verifyResponse.ok||!verify.ok)throw new Error(verify.error||'Settings were saved, but the saved values could not be verified.');window.lastThermostatEntities=verify.entities||window.lastThermostatEntities||{{}};setThermostatForm(verify.settings||data.settings||{{}},window.lastThermostatEntities,verify.temperatureTelemetry||data.temperatureTelemetry||{{}});window.thermostatSettingsLoaded=true;const warning=[...(data.warnings||[]),...(verify.warnings||[])].filter((item,index,items)=>item&&items.indexOf(item)===index).join('\\n');const msg=(data.message||'Settings saved.')+(warning?'\\n'+warning:'');setBox(qs('ts-status'),msg,warning?'muted':'ok');setBox(qs('audio-status'),msg,warning?'muted':'ok');}}catch(err){{setBox(qs('ts-status'),err.message||String(err),'bad');setBox(qs('audio-status'),err.message||String(err),'bad');}}finally{{button.disabled=false;other.disabled=false;}} }}
 qs('ts-save').addEventListener('click',()=>saveAllSettings('thermostat'));qs('audio-save').addEventListener('click',()=>saveAllSettings('audio'));
 qs('ts-reload').addEventListener('click',()=>{{window.thermostatSettingsLoaded=false;loadThermostatSettings();}});qs('audio-reload').addEventListener('click',()=>{{window.thermostatSettingsLoaded=false;loadThermostatSettings();}});
-qs('ts-device-search').addEventListener('input',()=>{{renderChecklist('ts-device-list',(window.lastThermostatEntities||{{}}).switches||[],window.deviceSelected||[],value('ts-device-search'));}});qs('ts-alexa-search').addEventListener('input',()=>{{renderChecklist('ts-alexa-list',(window.lastThermostatEntities||{{}}).switches||[],window.alexaSelected||[],value('ts-alexa-search'),true);}});
+
 qs('ts-brightness-add').addEventListener('click',addBrightnessRule);qs('audio-group-add').addEventListener('click',addAudioGroup);
 qs('ts-house-sync-run').addEventListener('click',async()=>{{const select=qs('ts-house-sync-source');const panelUrl=select.value.trim();if(!panelUrl){{setBox(qs('ts-house-sync-status'),'Choose another IHA thermostat first.','bad');return;}}const option=select.selectedOptions&&select.selectedOptions[0];const sourceName=option&&option.dataset?option.dataset.name:'';try{{qs('ts-house-sync-run').disabled=true;setBox(qs('ts-house-sync-status'),'Copying Blinds, Lights, and Room setup...','muted');const response=await fetch('/api/settings/house-sync',{{method:'POST',headers:{{'Accept':'application/json','Content-Type':'application/json'}},body:JSON.stringify({{panelUrl:panelUrl,sourceName:sourceName}})}});const data=await response.json().catch(()=>({{}}));if(!response.ok||!data.ok)throw new Error(data.error||'House Sync failed.');setBox(qs('ts-house-sync-status'),data.message||'House Sync complete.','ok');}}catch(err){{setBox(qs('ts-house-sync-status'),err.message||String(err),'bad');}}finally{{qs('ts-house-sync-run').disabled=false;}}}});
 
@@ -11051,11 +10634,8 @@ def _thermostat_control_loop() -> None:
             if control_generation != _thermostat_control_generation_snapshot():
                 continue
             _apply_thermostat_outputs_to_hardware(outputs, thermostat)
-            # Device Internet schedules are transition-based: they act at the
-            # configured block/restore minute, then leave any manual override
-            # alone until the next scheduled transition.
-            _apply_device_internet_schedule_transitions()
-            _start_device_internet_peer_reconcile_if_due()
+            # Device Internet is retired; preserve the old data for backups,
+            # but do not run scheduled network changes behind the new UI.
             _volume_lock_shared_reconcile_if_due()
         except Exception as exc:  # noqa: BLE001 - keep local HVAC control alive
             print(f"Thermostat autonomous control loop error: {exc}", flush=True)
@@ -16690,6 +16270,67 @@ def _room_control_service_for_action(domain: str, action: str) -> tuple[str, str
     return (domain, service) if service else None
 
 
+def _save_panel_feature_config(payload: dict) -> dict:
+    from native_app.device_lockout import normalize, save_records
+    if not isinstance(payload, dict):
+        raise ValueError("Feature settings must be an object")
+    with _PANEL_CONFIG_LOCK:
+        config = _deepcopy_json(_read_panel_config_record().get("config") or {})
+        if "deviceLockout" in payload:
+            entries = payload["deviceLockout"]
+            if not isinstance(entries, list):
+                raise ValueError("Device lockout must be a list")
+            for entry in entries:
+                if not isinstance(entry, dict) or entry.get("lockedState") not in {"on", "off"} or not normalize(entry, alexa=bool(entry.get("alexa"))):
+                    raise ValueError("Invalid device lockout entry")
+            ha = config.setdefault("integrations", {}).setdefault("homeAssistant", {})
+            save_records(ha, entries)
+        elif "audio" in payload:
+            changes = payload["audio"]
+            if not isinstance(changes, dict) or not changes or set(changes) - {"volumeLockFeatureEnabled", "volumeLock"}:
+                raise ValueError("Invalid Volume Lock settings")
+            audio = config.setdefault("audio", {})
+            if "volumeLockFeatureEnabled" in changes:
+                if type(changes["volumeLockFeatureEnabled"]) is not bool:
+                    raise ValueError("Volume Lock feature must be enabled or disabled")
+                audio["volumeLockFeatureEnabled"] = changes["volumeLockFeatureEnabled"]
+            if "volumeLock" in changes:
+                raw = changes["volumeLock"]
+                allowed = {"autoEnabled", "days", "startTime", "endTime", "maxVolume", "forceOffControls", "lastScheduleEventKey"}
+                if not isinstance(raw, dict) or set(raw) - allowed:
+                    raise ValueError("Invalid Volume Lock limits or schedule")
+                audio.setdefault("volumeLock", {}).update(_deepcopy_json(raw))
+        else:
+            raise ValueError("No recognized feature settings")
+        record = _write_panel_config_record(config, allow_feature_settings=True)
+    return {"ok": True, **record}
+
+
+def _device_lockout_action(payload: dict) -> dict:
+    from native_app.device_lockout import records as lockout_records
+    entity_id = str(payload.get("entityId") or "").strip()
+    action = str(payload.get("action") or "").strip().lower()
+    config = _read_panel_config_record().get("config") or {}
+    ha = (config.get("integrations") or {}).get("homeAssistant") or {}
+    selected = next((item for item in lockout_records(ha) if item["entityId"] == entity_id), None)
+    if not selected or action not in {"on", "off"} or (
+        action != selected["lockedState"] and not (selected.get("alexa") and action == "on")
+    ):
+        raise ValueError("Device lockout action is not configured on this panel")
+    thermostat = _read_thermostat_record().get("thermostat") or {}
+    if any(str((_external_air_entity_for_kind(thermostat, kind) or {}).get("entityId") or "") == entity_id
+           for kind in ("heat", "cool", "fan")):
+        return {"entityId": entity_id, "state": "unknown", "actionApplied": False, "blockedByThermostat": True}
+    ha_url, token = _ha_credentials_from_panel_config()
+    # Re-read current state before any action; never send blind commands to
+    # an unavailable entity and do not repeat a command already satisfied.
+    state = _fetch_ha_entity_state(ha_url, token, entity_id)
+    current = str(state.get("state") or "").lower()
+    if current not in {"on", "off"} or current == action:
+        return {**state, "actionApplied": False}
+    return _call_room_control_service(ha_url, token, entity_id, action)
+
+
 def _call_room_control_service(ha_url: str, token: str, entity_id: str, action: str, code: str | None = None, position: int | float | str | None = None, *, authoritative_hvac: bool = False) -> dict:
     entity_id = (entity_id or "").strip()
     domain = _room_control_domain(entity_id)
@@ -17518,9 +17159,7 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
             result = _house_sync_profile_payload()
             return _json(self, 200 if result.get("ok") else 409, result)
         if path == "/api/device-internet/config":
-            if not _request_client_is_private_network(self):
-                return _json(self, 403, {"ok": False, "error": "Device Internet configuration is available only on the local network."})
-            return _json(self, 200, _device_internet_config_payload())
+            return _json(self, 410, {"ok": False, "error": "Device Internet is retired. Saved settings have been retained."})
         if path == "/api/family-center/status":
             if not _request_client_is_loopback(self):
                 return _json(self, 403, {"ok": False, "error": "Family Center status is local-only."})
@@ -17579,7 +17218,7 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/house/panel", "/api/security/settings/verify", "/api/config/alarm", "/api/config", "/api/thermostat/status", "/api/thermostat/control", "/api/thermostat/run-schedule", "/api/system/fetch-update", "/api/system/reboot", "/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-export-usb", "/api/system/config-import", "/api/system/config-import-usb", "/api/hardware/relay", "/api/hardware/rgb", "/api/hardware/release", "/api/hardware/motion", "/api/hardware/temperature-sensors", "/api/screen/lock-status", "/api/screen/lock-control", "/api/ha/covers", "/api/ha/cover/action", "/api/ha/cover/states", "/api/ha/entities", "/api/ha/entity/state", "/api/ha/alexa-lockout/devices", "/api/ha/weather/state", "/api/ha/media_players", "/api/ha/media/action", "/api/ha/media/group", "/api/ha/media/states", "/api/ha/audio/controls", "/api/ha/audio/control_states", "/api/ha/audio/control/action", "/api/ha/audio/switch_states", "/api/ha/audio/switch/action", "/api/ha/alarm/states", "/api/ha/alarm/action", "/api/ha/binary_sensor/states", "/api/ha/light/states", "/api/ha/light/action", "/api/ha/room/states", "/api/ha/room/action", "/api/device-internet/config", "/api/device-internet/config/sync", "/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync", "/api/sync/thermostats", "/api/sync/apply", "/api/house-sync/apply", "/api/sync/dispatch", "/api/sync/arm", "/api/assistant/process", "/api/assistant/playback", "/api/assistant/config", "/api/assistant/knowledge", "/api/settings/web", "/api/settings/web/room", "/api/settings/house-sync", "/api/ha/connection"}:
+        if path not in {"/api/house/panel", "/api/security/settings/verify", "/api/config/alarm", "/api/config", "/api/thermostat/status", "/api/thermostat/control", "/api/thermostat/run-schedule", "/api/system/fetch-update", "/api/system/reboot", "/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-export-usb", "/api/system/config-import", "/api/system/config-import-usb", "/api/hardware/relay", "/api/hardware/rgb", "/api/hardware/release", "/api/hardware/motion", "/api/hardware/temperature-sensors", "/api/screen/lock-status", "/api/screen/lock-control", "/api/ha/covers", "/api/ha/cover/action", "/api/ha/cover/states", "/api/ha/entities", "/api/ha/entity/state", "/api/ha/device-lockout/action", "/api/ha/alexa-lockout/devices", "/api/ha/weather/state", "/api/ha/media_players", "/api/ha/media/action", "/api/ha/media/group", "/api/ha/media/states", "/api/ha/audio/controls", "/api/ha/audio/control_states", "/api/ha/audio/control/action", "/api/ha/audio/switch_states", "/api/ha/audio/switch/action", "/api/ha/alarm/states", "/api/ha/alarm/action", "/api/ha/binary_sensor/states", "/api/ha/light/states", "/api/ha/light/action", "/api/ha/room/states", "/api/ha/room/action", "/api/device-internet/config", "/api/device-internet/config/sync", "/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync", "/api/sync/thermostats", "/api/sync/apply", "/api/house-sync/apply", "/api/sync/dispatch", "/api/sync/arm", "/api/assistant/process", "/api/assistant/playback", "/api/assistant/config", "/api/assistant/knowledge", "/api/settings/web", "/api/settings/feature-config", "/api/settings/web/room", "/api/settings/house-sync", "/api/ha/connection"}:
             self.send_error(404, "Not found")
             return
 
@@ -17611,18 +17250,8 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                     return _json(self, 400, {"ok": False, "error": str(exc)})
                 return _json(self, 200, result)
 
-            if path == "/api/device-internet/config":
-                if not _request_client_is_loopback(self):
-                    return _json(self, 403, {"ok": False, "error": "Device Internet changes must be started from this thermostat screen."})
-                result = _save_device_internet_config_payload(payload)
-                _start_device_internet_peer_reconcile_if_due(force=True)
-                return _json(self, 200, result)
-
-            if path == "/api/device-internet/config/sync":
-                if not _request_client_is_private_network(self):
-                    return _json(self, 403, {"ok": False, "error": "Device Internet sync is limited to the local network."})
-                result = _sync_device_internet_config_payload(payload)
-                return _json(self, 200, result)
+            if path in {"/api/device-internet/config", "/api/device-internet/config/sync"}:
+                return _json(self, 410, {"ok": False, "error": "Device Internet is retired. Saved settings have been retained."})
 
             if path == "/api/assistant/process":
                 if not _assistant_client_access_allowed(self.client_address[0] if self.client_address else ""):
@@ -17808,6 +17437,17 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                     payload.get("entityId", ""),
                 )
                 return _json(self, 200, {"ok": True, "entity": entity})
+
+            if path == "/api/settings/feature-config":
+                if not _request_client_is_loopback(self):
+                    return _json(self, 403, {"ok": False, "error": "Feature settings are local-only."})
+                return _json(self, 200, _save_panel_feature_config(payload))
+
+            if path == "/api/ha/device-lockout/action":
+                if not _request_client_is_loopback(self):
+                    return _json(self, 403, {"ok": False, "error": "Device lockout is local-only."})
+                control = _device_lockout_action(payload)
+                return _json(self, 200, {"ok": True, "control": control})
 
             if path == "/api/ha/alexa-lockout/devices":
                 result = _fetch_ha_alexa_lockout_devices(

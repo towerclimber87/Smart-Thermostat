@@ -54,7 +54,7 @@ class NativeDisplayTests(unittest.TestCase):
         state = main.AppState(None)
         state.config = {"display": {"theme": "original", "brightnessEntityRules": [RULE]}}
         state.thermostat = server._merge_thermostat_state({})
-        with patch.object(main.SettingsDialog, "load_device_internet_shared_config", lambda *a: None), patch.object(main.SettingsDialog, "run_settings_async", lambda *a, **k: None):
+        with patch.object(main.SettingsDialog, "run_settings_async", lambda *a, **k: None):
             dialog = main.SettingsDialog(state)
             try:
                 self.assertEqual(dialog.screen_theme_combo.currentText(), "Original")
@@ -72,7 +72,6 @@ class NativeDisplayTests(unittest.TestCase):
                 self.assertFalse(state.config["display"]["brightnessEntityRules"][0]["sleepScreen"])
                 self.assertEqual(state.config["display"]["brightnessEntityRules"][0]["brightnessPercent"], 35)
             finally:
-                dialog.device_internet_shared_refresh_timer.stop()
                 dialog.close()
                 dialog.deleteLater()
                 QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)

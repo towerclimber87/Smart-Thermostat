@@ -195,8 +195,7 @@ class GlassUiTests(unittest.TestCase):
         state = native.AppState(None)
         state.config = {}
         state.thermostat = server._merge_thermostat_state({"intimacyHoldEnabled": False})
-        with patch.object(native.SettingsDialog, "load_device_internet_shared_config", lambda *a: None), \
-             patch.object(native.SettingsDialog, "run_settings_async", lambda *a, **k: None):
+        with patch.object(native.SettingsDialog, "run_settings_async", lambda *a, **k: None):
             dialog = native.SettingsDialog(state)
             try:
                 checkbox = dialog.intimacy_enabled_checkbox
@@ -209,7 +208,6 @@ class GlassUiTests(unittest.TestCase):
                 checkbox.click()
                 self.assertFalse(dialog.build_settings_changes()["intimacyHoldEnabled"])
             finally:
-                dialog.device_internet_shared_refresh_timer.stop()
                 dialog.close()
                 dialog.deleteLater()
                 self.app.processEvents()

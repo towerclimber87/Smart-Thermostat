@@ -20,12 +20,12 @@ GROUPS = {
         "Home Assistant",
         "Manage the connection and Home Assistant device assignments.",
         ("Home Assistant Connection", "Doors / Comfort Pause", "Outside Temperature",
-         "Person Tracking", "Device Internet", "Alexa Lockout"),
+         "Person Tracking", "Device Lockout"),
     ),
     "features": (
         "Features",
         "Optional smart-home and family features.",
-        ("Kid Mode", "Family Center Application", "Jarvis", "Intimacy Hold"),
+        ("Kid Mode", "Family Center Application", "Jarvis", "Intimacy Hold", "Volume Lock"),
     ),
 }
 
@@ -132,15 +132,20 @@ SECTIONS = {
         "Home Assistant handles JARVIS processing, speech and playback. These options control announcements, "
         "the response overlay and how long it remains visible."
     ),
-    "Device Internet": (
-        "Device Internet", "Choose internet-access switches and schedules.",
-        "Select Home Assistant internet-access switches for the main-screen device button. Configure "
-        "schedules to change access at selected times. These settings concern device network access, not the thermostat's own Wi-Fi."
+    "Device Lockout": (
+        "Device Lockout", "Enforce selected device states while this screen is locked.",
+        "Choose Home Assistant lights, switches, input booleans and Alexa access switches. "
+        "Set ON or OFF for each device while the screen is locked. The panel checks immediately "
+        "and every 30 seconds, correcting devices that change. Unlocking stops enforcement; "
+        "Alexa access switches are turned ON to restore access, while ordinary devices retain their last state. "
+        "Unavailable devices are skipped until a later check. Thermostat HVAC outputs are protected."
     ),
-    "Alexa Lockout": (
-        "Alexa Lockout", "Choose Alexa devices to block when the screen is locked.",
-        "Select the Home Assistant switch entries that should be blocked while this screen is locked and "
-        "unblocked when it is unlocked."
+    "Volume Lock": (
+        "Volume Lock", "Enable or hide Volume Lock and configure its schedule and volume ceiling.",
+        "Enabled shows the Volume Lock button on the Audio screen. Choose Schedule & Limits to "
+        "configure automatic start/end times, maximum volume and audio controls kept off during Volume Lock. "
+        "Disabling hides the button and stops this panel from enforcing the schedule or volume limits. "
+        "Saved settings remain, and other panels controlling the same media player may still enforce their own Volume Lock."
     ),
     "Intimacy Hold": (
         "Intimacy Hold", "Set the six-hour two-person temperature hold.",

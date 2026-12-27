@@ -138,6 +138,7 @@ from PyQt5.QtWidgets import (
 )
 
 from api import ApiClient, ApiError
+from device_lockout import DOMAINS as LOCKOUT_DOMAINS, ALEXA_KEY, DEVICE_KEY, normalize as normalize_lockout, records as lockout_records, save_records as save_lockout_records
 from settings_help import GROUPS as SETTINGS_GROUPS, CONTROLS as SETTINGS_HELP_CONTROLS, section_title, section_description, help_content
 from theme import T, SLIDER_H, button_style, font, slider_style, current_theme, original_theme, normalize_theme, set_ui_theme, themed_stylesheet, themed_font, refresh_themed_widget
 from widgets import (
@@ -691,9 +692,11 @@ def audio_volume_lock_config(config: dict | None) -> dict:
     force_raw = raw.get("forceOffControls") if isinstance(raw.get("forceOffControls"), dict) else {}
     force_off = {key: bool(force_raw.get(key, False)) for key, _label in AUDIO_SWITCH_CONTROL_ORDER}
 
+    enabled = bool(audio.get("volumeLockFeatureEnabled", True))
     return {
-        "active": bool(raw.get("active", False)),
-        "autoEnabled": bool(raw.get("autoEnabled", False)),
+        "featureEnabled": enabled,
+        "active": enabled and bool(raw.get("active", False)),
+        "autoEnabled": enabled and bool(raw.get("autoEnabled", False)),
         "days": days,
         "startTime": _normalize_audio_volume_lock_time(raw.get("startTime"), "08:00"),
         "endTime": _normalize_audio_volume_lock_time(raw.get("endTime"), "22:00"),
@@ -701,6 +704,13 @@ def audio_volume_lock_config(config: dict | None) -> dict:
         "forceOffControls": force_off,
         "lastScheduleEventKey": str(raw.get("lastScheduleEventKey") or ""),
     }
+
+
+def volume_lock_edit_settings(config):
+    """Show the saved schedule even when the local feature is disabled."""
+    editable = copy.deepcopy(config)
+    editable.setdefault("audio", {})["volumeLockFeatureEnabled"] = True
+    return audio_volume_lock_config(editable)
 
 
 def audio_group_definitions(config: dict | None) -> list[dict]:
@@ -2104,133 +2114,6 @@ class SyncButton(QAbstractButton):
         p.setPen(text)
         label = f"{int(self._remaining)}" if active and self._remaining > 0 else "SYNC"
         p.drawText(QRectF(3, r.bottom() - 16, r.width() - 6, 14), Qt.AlignCenter, label)
-
-
-class DeviceInternetButton(QAbstractButton):
-    """Main-screen device internet toggle drawn as a small tablet/iPad."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFixedSize(58, 58)
-        self._blocked = False
-        self._mixed = False
-        self._busy = False
-        self.setToolTip("Manage internet for selected devices")
-
-    def setState(self, blocked: bool, *, mixed: bool = False, busy: bool = False):
-        self._blocked = bool(blocked)
-        self._mixed = bool(mixed)
-        self._busy = bool(busy)
-        if self._busy:
-            tip = "Refreshing internet access for selected devices…"
-        elif self._mixed:
-            tip = "Selected devices have mixed internet states; tap to manage them"
-        elif self._blocked:
-            tip = "Selected devices are offline; tap to manage them"
-        else:
-            tip = "Selected devices are online; tap to manage them"
-        self.setToolTip(tip)
-        self.update()
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
-            self.clicked.emit()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
-        r = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
-
-        g = QLinearGradient(r.topLeft(), r.bottomRight())
-        if self._busy:
-            g.setColorAt(0.0, QColor(84, 98, 125, 238))
-            g.setColorAt(0.58, QColor(45, 58, 83, 235))
-            g.setColorAt(1.0, QColor(18, 27, 45, 240))
-            border = QColor(196, 216, 255, 165)
-            screen = QColor(181, 204, 236, 185)
-        elif self._mixed:
-            g.setColorAt(0.0, QColor(157, 116, 35, 240))
-            g.setColorAt(0.58, QColor(92, 65, 24, 236))
-            g.setColorAt(1.0, QColor(36, 28, 20, 242))
-            border = QColor(255, 215, 124, 215)
-            screen = QColor(255, 225, 159, 235)
-        elif self._blocked:
-            g.setColorAt(0.0, QColor(151, 39, 59, 242))
-            g.setColorAt(0.58, QColor(87, 24, 42, 238))
-            g.setColorAt(1.0, QColor(34, 14, 27, 242))
-            border = QColor(255, 137, 156, 220)
-            screen = QColor(255, 217, 225, 235)
-        else:
-            g.setColorAt(0.0, QColor(31, 91, 100, 236))
-            g.setColorAt(0.58, QColor(18, 54, 68, 232))
-            g.setColorAt(1.0, QColor(10, 22, 38, 240))
-            border = QColor(91, 241, 225, 165)
-            screen = QColor(211, 255, 248, 235)
-
-        p.setBrush(QBrush(g))
-        p.setPen(QPen(border, 1.35))
-        p.drawRoundedRect(r, 20, 20)
-
-        glow = QRadialGradient(r.center(), 34)
-        glow.setColorAt(0.0, QColor(border.red(), border.green(), border.blue(), 58))
-        glow.setColorAt(0.72, QColor(border.red(), border.green(), border.blue(), 12))
-        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(self.rect(), glow)
-
-        # Tablet/iPad silhouette. Keep the icon slightly high so a live network
-        # status can sit directly beneath it without changing the floating control size.
-        tablet = QRectF(r.center().x() - 11.5, r.top() + 5.0, 23.0, 31.0)
-        p.setPen(QPen(screen, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.setBrush(QColor(screen.red(), screen.green(), screen.blue(), 24))
-        p.drawRoundedRect(tablet, 4.0, 4.0)
-        display = tablet.adjusted(3.6, 3.8, -3.6, -5.4)
-        p.setPen(QPen(QColor(screen.red(), screen.green(), screen.blue(), 145), 1.0))
-        p.setBrush(QColor(6, 14, 26, 135))
-        p.drawRoundedRect(display, 2.2, 2.2)
-        p.setPen(Qt.NoPen)
-        p.setBrush(screen)
-        p.drawEllipse(QRectF(tablet.center().x() - 1.3, tablet.bottom() - 4.0, 2.6, 2.6))
-
-        # Small Wi-Fi mark on the tablet screen makes the function readable.
-        cx = display.center().x()
-        cy = display.center().y() + 1.5
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(screen, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawArc(QRectF(cx - 6.2, cy - 6.3, 12.4, 8.8), 35 * 16, 110 * 16)
-        p.drawArc(QRectF(cx - 4.0, cy - 3.4, 8.0, 5.7), 35 * 16, 110 * 16)
-        p.setPen(Qt.NoPen)
-        p.setBrush(screen)
-        p.drawEllipse(QRectF(cx - 1.15, cy + 1.8, 2.3, 2.3))
-
-        if self._blocked:
-            p.setPen(QPen(QColor(255, 235, 239, 245), 2.5, Qt.SolidLine, Qt.RoundCap))
-            p.drawLine(QPointF(tablet.left() + 2, tablet.bottom() - 2), QPointF(tablet.right() - 2, tablet.top() + 2))
-        elif self._mixed:
-            p.setFont(font(8, QFont.Black))
-            p.setPen(screen)
-            p.drawText(QRectF(display.left(), display.top() - 1, display.width(), display.height()), Qt.AlignCenter, "?")
-
-        # The button's active state means the selected tablets are intentionally
-        # blocked. Home Assistant switch OFF = blocked/offline; switch ON = online.
-        if self._busy:
-            status_text = "..."
-            status_color = QColor(210, 225, 247, 230)
-        elif self._mixed:
-            status_text = "MIXED"
-            status_color = QColor(255, 215, 124, 245)
-        elif self._blocked:
-            status_text = "OFFLINE"
-            status_color = QColor(255, 105, 119, 255)
-        else:
-            status_text = "ONLINE"
-            status_color = QColor(100, 255, 157, 255)
-        p.setFont(font(6, QFont.Black, 8))
-        p.setPen(status_color)
-        p.drawText(QRectF(2, r.bottom() - 16, r.width() - 4, 13), Qt.AlignCenter, status_text)
 
 
 class IntimacyHoldButton(QAbstractButton):
@@ -11364,6 +11247,7 @@ class AudioScreen(Page):
         volume_lock_row.setSpacing(0)
         self.volume_lock_button = HoldRoundButton("Volume Lock", min_h=40, hold_ms=2000)
         self.volume_lock_button.setFixedSize(138, 42)
+        self.volume_lock_button.setVisible(audio_volume_lock_config(self.s.config)["featureEnabled"])
         self.volume_lock_button.setToolTip("Tap to toggle Volume Lock. Hold 2 seconds for schedule and limits.")
         self.volume_lock_button.clicked.connect(self.toggle_volume_lock)
         self.volume_lock_button.held.connect(self.show_volume_lock_settings)
@@ -12375,6 +12259,7 @@ class AudioScreen(Page):
         if button is None:
             return
         cfg = self.volume_lock_config()
+        button.setVisible(bool(cfg.get("featureEnabled")))
         button.setActive(bool(cfg.get("active")))
         auto_text = "Auto schedule on" if cfg.get("autoEnabled") else "Auto schedule off"
         button.setToolTip(
@@ -12413,6 +12298,8 @@ class AudioScreen(Page):
         )
 
     def publish_volume_lock_shared(self):
+        if not self.volume_lock_config()["featureEnabled"]:
+            return
         # Serialize local intent: a rapid ON/OFF/ON cannot arrive at the server
         # in reverse order. Incoming peer updates never call this function.
         self._volume_lock_share_epoch += 1
@@ -12423,6 +12310,9 @@ class AudioScreen(Page):
         self._send_volume_lock_shared()
 
     def _send_volume_lock_shared(self):
+        if not self.volume_lock_config()["featureEnabled"]:
+            self._volume_lock_share_pending = False
+            return
         if not self._volume_lock_share_pending:
             return
         player = str(self.player_id() or "").strip().lower()
@@ -12454,6 +12344,8 @@ class AudioScreen(Page):
         self.run_async("audio-volume-lock-share", lambda: self.s.api.post("/api/audio/volume-lock/shared", payload), done, failed)
 
     def refresh_volume_lock_shared(self):
+        if not self.volume_lock_config()["featureEnabled"]:
+            return
         player = str(self.player_id() or "").strip().lower()
         if not player.startswith("media_player.") or self._volume_lock_shared_busy:
             return
@@ -12469,7 +12361,7 @@ class AudioScreen(Page):
         read_epoch = self._volume_lock_share_epoch
         def done(result):
             self._volume_lock_shared_busy = False
-            if read_epoch != self._volume_lock_share_epoch or self._volume_lock_share_running or self._volume_lock_share_pending:
+            if not self.volume_lock_config()["featureEnabled"] or read_epoch != self._volume_lock_share_epoch or self._volume_lock_share_running or self._volume_lock_share_pending:
                 return
             records = result.get("records") if isinstance(result, dict) else {}
             entry = records.get(player) if isinstance(records, dict) else None
@@ -12491,6 +12383,8 @@ class AudioScreen(Page):
         self.run_async("audio-volume-lock-shared-read", lambda: self.s.api.get("/api/audio/volume-lock/shared"), done, failed)
 
     def toggle_volume_lock(self):
+        if not self.volume_lock_config()["featureEnabled"]:
+            return
         raw = self._volume_lock_raw()
         cfg = self.volume_lock_config()
         turning_on = not bool(cfg.get("active"))
@@ -12505,7 +12399,9 @@ class AudioScreen(Page):
             self.requestToast.emit("Volume Lock off · schedule remains enabled")
 
     def show_volume_lock_settings(self):
-        before = self.volume_lock_config()
+        if not self.volume_lock_config()["featureEnabled"]:
+            return
+        before = volume_lock_edit_settings(self.s.config)
         dialog = AudioVolumeLockDialog(before, self)
         if dialog.exec_() != QDialog.Accepted:
             return
@@ -12595,6 +12491,9 @@ class AudioScreen(Page):
         return state in {"on", "open", "true", "1", "playing", "paused", "idle"}
 
     def volume_lock_tick(self):
+        self.update_volume_lock_button()
+        if not self.volume_lock_config()["featureEnabled"]:
+            return
         self.refresh_volume_lock_shared()
         if not self._volume_lock_shared_ready:
             return
@@ -12642,7 +12541,7 @@ class AudioScreen(Page):
                             current_pct = int(clamp(round(float(raw_volume) * 100), 0, 100))
                         except (TypeError, ValueError):
                             current_pct = -1
-                        if current_pct > max_volume:
+                        if current_pct > max_volume and self.volume_lock_config()["active"]:
                             corrected = self.s.api.post(
                                 "/api/ha/media/action",
                                 self.s.ha_payload({"entityId": media_player_id, "action": "volume", "value": max_volume}),
@@ -12670,7 +12569,7 @@ class AudioScreen(Page):
                         if not isinstance(control, dict):
                             continue
                         result["controls"][name] = control
-                        if self._volume_lock_control_is_on(control):
+                        if self._volume_lock_control_is_on(control) and self.volume_lock_config()["active"]:
                             response = self.s.api.post(
                                 "/api/ha/room/action",
                                 self.s.ha_payload({"entityId": entity_id, "action": "off"}),
@@ -13362,8 +13261,8 @@ class PeopleSelectionDialog(QDialog):
 
 
 
-class AlexaLockoutSelectionDialog(QDialog):
-    """Multi-select Home Assistant switches whose name contains 'Alexa'."""
+class DeviceLockoutSelectionDialog(QDialog):
+    """Explicitly select supported devices and their required locked states."""
 
     saved = pyqtSignal(list)
     loadCompleted = pyqtSignal(object)
@@ -13371,12 +13270,12 @@ class AlexaLockoutSelectionDialog(QDialog):
     def __init__(self, state: AppState, selected_entities: list[dict] | None = None, parent=None):
         super().__init__(parent)
         self.s = state
-        self.selected_entities = copy.deepcopy(selected_entities or [])
+        self.selected_entities = [item for raw in (selected_entities or []) if (item := self._normalize_selection(raw))]
         self.available_entities: list[dict] = []
         self.buttons: dict[str, RoundButton] = {}
         self._loading = False
         self.setModal(True)
-        self.setWindowTitle("Alexa Lockout")
+        self.setWindowTitle("Device Lockout")
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(720, 520)
         self.resize(1280, 800)
@@ -13400,60 +13299,30 @@ class AlexaLockoutSelectionDialog(QDialog):
         fit_dialog_to_available_screen(self, margin=0)
 
     @staticmethod
-    def _normalize_switch(item: dict) -> dict | None:
-        if not isinstance(item, dict):
-            return None
-        entity_id = str(item.get("entityId") or item.get("entity_id") or "").strip()
-        if not entity_id.startswith("switch."):
-            return None
-        friendly_name = str(item.get("name") or item.get("friendly_name") or entity_id).strip() or entity_id
-        # Be deliberately broad: the user asked for every switch whose entity ID
-        # OR friendly name contains "Alexa" anywhere, case-insensitively.
-        if "alexa" not in entity_id.lower() and "alexa" not in friendly_name.lower():
-            return None
-        # UniFi's client-access switch often has the generic friendly name
-        # "Blocked". In that case the entity ID carries the useful room name,
-        # e.g. switch.office_alexa_blocked -> "Office Alexa Blocked".
-        display_name = friendly_name
-        if "alexa" not in friendly_name.lower() and "alexa" in entity_id.lower():
-            stem = entity_id.split(".", 1)[1] if "." in entity_id else entity_id
-            display_name = " ".join(part.capitalize() for part in stem.split("_") if part) or friendly_name
-        return {
-            "entityId": entity_id,
-            "name": display_name,
-            "controlName": friendly_name,
-            "state": str(item.get("state") or ""),
-        }
+    def _normalize_selection(raw):
+        return normalize_lockout(raw, alexa=bool(raw.get("alexa"))) if isinstance(raw, dict) else None
 
     @staticmethod
-    def _normalize_selection(item: dict) -> dict | None:
-        if not isinstance(item, dict):
+    def _normalize_device(raw):
+        item = normalize_lockout(raw)
+        if not item:
             return None
-        entity_id = str(item.get("entityId") or item.get("entity_id") or "").strip()
-        if not entity_id.startswith("switch."):
-            return None
-        name = str(item.get("name") or item.get("friendly_name") or item.get("controlName") or entity_id).strip() or entity_id
-        return {
-            "entityId": entity_id,
-            "name": name,
-            "controlName": str(item.get("controlName") or item.get("control_name") or name).strip() or name,
-            "state": str(item.get("state") or ""),
-        }
+        eid, name = item["entityId"], item["name"]
+        alexa = eid.startswith("switch.") and ("alexa" in eid.lower() or "alexa" in name.lower())
+        if alexa and "alexa" not in name.lower():
+            item["name"] = eid.split(".", 1)[1].replace("_", " ").title()
+        item["alexa"] = alexa
+        return item
 
-    def selected_ids(self) -> set[str]:
-        return {
-            str(item.get("entityId") or "").strip()
-            for item in (self._normalize_selection(raw) for raw in self.selected_entities)
-            if item and str(item.get("entityId") or "").strip()
-        }
+    def selected_ids(self):
+        return {item["entityId"] for item in self.selected_entities}
 
     def load_entities(self):
         if self._loading:
             return
         self._loading = True
         self.refresh()
-        payload = self.s.ha_payload({"domains": ["switch"]})
-
+        payload = self.s.ha_payload({"domains": list(LOCKOUT_DOMAINS)})
         def worker():
             try:
                 data = self.s.api.post("/api/ha/entities", payload)
@@ -13464,45 +13333,22 @@ class AlexaLockoutSelectionDialog(QDialog):
                 self.loadCompleted.emit(result)
             except RuntimeError:
                 pass
+        threading.Thread(target=worker, name="device-lockout-picker-load", daemon=True).start()
 
-        threading.Thread(target=worker, name="alexa-lockout-picker-load", daemon=True).start()
-
-    def _handle_loaded(self, info: object):
+    def _handle_loaded(self, info):
         self._loading = False
         data = info if isinstance(info, dict) else {}
-        by_id: dict[str, dict] = {}
+        available = {}
         for raw in data.get("entities") or []:
-            item = self._normalize_switch(raw)
-            if not item:
-                continue
-            by_id[item["entityId"]] = item
-        self.available_entities = sorted(
-            by_id.values(),
-            key=lambda item: (str(item.get("name") or "").lower(), str(item.get("entityId") or "").lower()),
-        )
-
-        # Keep any saved selection that is still a valid switch. If it is in the
-        # freshly loaded list, refresh its friendly name/state from Home Assistant.
-        available_by_id = {item["entityId"]: item for item in self.available_entities}
-        migrated: list[dict] = []
-        seen: set[str] = set()
-        for raw in self.selected_entities:
-            item = self._normalize_selection(raw)
-            if not item:
-                continue
-            entity_id = item["entityId"]
-            if entity_id in seen:
-                continue
-            seen.add(entity_id)
-            if entity_id in available_by_id:
-                item = copy.deepcopy(available_by_id[entity_id])
-            migrated.append(item)
-        self.selected_entities = migrated
+            item = self._normalize_device(raw)
+            if item:
+                available[item["entityId"]] = item
+        self.available_entities = list(available.values())
+        # Preserve saved metadata, classification and desired state even if HA
+        # is offline or returns a renamed device.
         self.refresh()
-
-        error = str(data.get("error") or "").strip()
-        if error:
-            QMessageBox.warning(self, "Alexa Lockout", f"Could not load Alexa switches from Home Assistant:\n{error}")
+        if data.get("error"):
+            QMessageBox.warning(self, "Device Lockout", "Could not refresh devices. Saved selections are still available.")
 
     def build(self):
         root = QVBoxLayout(self)
@@ -13510,20 +13356,18 @@ class AlexaLockoutSelectionDialog(QDialog):
         root.setSpacing(8)
 
         header = QHBoxLayout()
-        title = QLabel("ALEXA LOCKOUT")
+        title = QLabel("DEVICE LOCKOUT")
         title.setFont(font(22, QFont.Black))
         title.setStyleSheet("color:#55f0ff; letter-spacing:3px;")
-        select_all = RoundButton("Select All", active=True, min_h=40)
         clear = RoundButton("Clear", active=False, kind="danger", min_h=40)
         header.addWidget(title)
         header.addStretch(1)
-        header.addWidget(select_all)
         header.addWidget(clear)
         root.addLayout(header)
 
         note = QLabel(
-            "Select one or more Home Assistant switch entities containing 'Alexa' in the name. "
-            "Every selected switch is controlled together when this screen locks or unlocks."
+            "Select devices and choose ON or OFF for each while the screen is locked. "
+            "Alexa switches regain access on unlock; other devices are released without changing state."
         )
         note.setWordWrap(True)
         note.setFont(font(10, QFont.Black))
@@ -13552,7 +13396,6 @@ class AlexaLockoutSelectionDialog(QDialog):
         bottom.addWidget(save)
         root.addLayout(bottom)
 
-        select_all.clicked.connect(self.select_all)
         clear.clicked.connect(self.clear_all)
         cancel.clicked.connect(self.reject)
         save.clicked.connect(self.save)
@@ -13564,990 +13407,61 @@ class AlexaLockoutSelectionDialog(QDialog):
             if item.widget():
                 item.widget().deleteLater()
         self.buttons = {}
-
-        if not self.available_entities:
-            text = (
-                "Loading Alexa switches from Home Assistant…"
-                if self._loading
-                else "No switch entities containing 'Alexa' were found in Home Assistant."
-            )
-            none = QLabel(text)
-            none.setWordWrap(True)
-            none.setStyleSheet(
-                "color:#c4d0e5; background:rgba(255,255,255,0.05); "
-                "border-radius:12px; padding:12px;"
-            )
-            self.body_lay.addWidget(none)
-            return
-
-        selected = self.selected_ids()
-        for entity in self.available_entities:
-            if not device_picker_matches(self.search, entity):
+        selected = {x["entityId"]: x for x in self.selected_entities}
+        available = {x["entityId"]: x for x in self.available_entities}
+        available.update(selected)
+        self.state_buttons = {}
+        count = 0
+        for eid, item in sorted(available.items(), key=lambda kv: (kv[0] not in selected, not kv[1].get("alexa"), kv[1]["name"].lower())):
+            if not device_picker_matches(self.search, item):
                 continue
-            entity_id = str(entity.get("entityId") or "")
-            name = str(entity.get("name") or entity_id)
-            is_selected = entity_id in selected
-            prefix = "✓  " if is_selected else "○  "
-            # Show the entity ID underneath/in-line when it differs from the
-            # friendly name so similarly named Alexa controls stay unambiguous.
-            detail = "" if name == entity_id else f"  ·  {entity_id}"
-            button = RoundButton(prefix + name + detail, active=is_selected, min_h=52)
-            button.clicked.connect(lambda checked=False, e=entity: self.toggle_entity(e))
-            self.buttons[entity_id] = button
-            self.body_lay.addWidget(button)
-        self.body_lay.addStretch(1)
-
-    def toggle_entity(self, entity: dict):
-        normalized = self._normalize_switch(entity)
-        if not normalized:
-            return
-        entity_id = normalized["entityId"]
-        selected = self.selected_ids()
-        if entity_id in selected:
-            self.selected_entities = [
-                item for item in self.selected_entities
-                if str((self._normalize_selection(item) or {}).get("entityId") or "") != entity_id
-            ]
-        else:
-            # Multi-select by design: add this switch without clearing the others.
-            self.selected_entities.append(copy.deepcopy(normalized))
-        self.refresh()
-
-    def select_all(self):
-        self.selected_entities = [copy.deepcopy(item) for item in self.available_entities]
-        self.refresh()
-
-    def clear_all(self):
-        self.selected_entities = []
-        self.refresh()
-
-    def save(self):
-        clean: list[dict] = []
-        seen: set[str] = set()
-        available_by_id = {item["entityId"]: item for item in self.available_entities}
-        for raw in self.selected_entities:
-            item = self._normalize_selection(raw)
-            if not item:
-                continue
-            entity_id = item["entityId"]
-            if entity_id in seen:
-                continue
-            seen.add(entity_id)
-            if entity_id in available_by_id:
-                item = copy.deepcopy(available_by_id[entity_id])
-            clean.append(item)
-        self.saved.emit(clean)
-        self.accept()
-
-
-class DeviceInternetControlDialog(QDialog):
-    """Touch-friendly popup for controlling the selected network devices independently."""
-
-    refreshRequested = pyqtSignal()
-    stateChangeRequested = pyqtSignal(str, bool)  # entity id, internet enabled
-
-    def __init__(self, entities: list[dict] | None = None, parent=None):
-        super().__init__(parent)
-        self.entities = copy.deepcopy(entities or [])
-        self.rows: dict[str, dict[str, object]] = {}
-        self._states: dict[str, str] = {}
-        self.setModal(True)
-        self.setWindowTitle("Device Internet")
-        self.setWindowFlag(Qt.FramelessWindowHint, True)
-        self.setMinimumSize(620, 420)
-        self.resize(760, 500)
-        self.setStyleSheet("""
-            QDialog { background:#08111d; color:#ffffff; border:2px solid rgba(105,235,255,0.42); }
-            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
-            QCheckBox {
-                color:#ffffff;
-                font-family:Arial;
-                font-size:15px;
-                font-weight:900;
-                spacing:12px;
-                min-height:38px;
-                padding:4px 8px;
-            }
-            QCheckBox::indicator {
-                width:30px;
-                height:30px;
-                border-radius:9px;
-                border:2px solid rgba(107,226,255,0.55);
-                background:rgba(7,13,25,0.90);
-            }
-            QCheckBox::indicator:checked {
-                background:#49e6ff;
-                border:2px solid rgba(255,255,255,0.70);
-            }
-            QCheckBox:disabled { color:#c7d3e6; }
-            QCheckBox::indicator:disabled {
-                border:2px solid rgba(150,165,185,0.28);
-                background:rgba(255,255,255,0.04);
-            }
-        """)
-        self.build()
-        self.live_refresh_timer = QTimer(self)
-        self.live_refresh_timer.setInterval(5000)
-        self.live_refresh_timer.timeout.connect(self.refreshRequested.emit)
-        self.live_refresh_timer.start()
-        QTimer.singleShot(0, self._center_on_parent)
-        QTimer.singleShot(0, self.refreshRequested.emit)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self._center_on_parent()
-
-    def _center_on_parent(self):
-        parent = self.parentWidget()
-        if parent is not None:
-            width = min(max(self.minimumWidth(), self.width()), max(self.minimumWidth(), parent.width() - 80))
-            height = min(max(self.minimumHeight(), self.height()), max(self.minimumHeight(), parent.height() - 70))
-            self.resize(width, height)
-            self.move(
-                parent.x() + max(0, (parent.width() - self.width()) // 2),
-                parent.y() + max(0, (parent.height() - self.height()) // 2),
-            )
-            return
-        screen = self.screen() or QApplication.primaryScreen()
-        if screen:
-            geo = screen.availableGeometry()
-            self.move(
-                geo.x() + max(0, (geo.width() - self.width()) // 2),
-                geo.y() + max(0, (geo.height() - self.height()) // 2),
-            )
-
-    def build(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
-
-        header = QHBoxLayout()
-        title = QLabel("DEVICE INTERNET")
-        title.setFont(font(20, QFont.Black))
-        title.setStyleSheet("color:#55f0ff; letter-spacing:2px;")
-        close = RoundButton("Close", active=False, min_h=38)
-        close.setMinimumWidth(105)
-        close.clicked.connect(self.accept)
-        header.addWidget(title)
-        header.addStretch(1)
-        header.addWidget(close)
-        root.addLayout(header)
-
-        note = QLabel(
-            "Check a device to allow internet or uncheck it to block that device. "
-            "The Turn On/Turn Off button is a manual override; that choice stays until the next scheduled transition."
-        )
-        note.setWordWrap(True)
-        note.setFont(font(9, QFont.Black))
-        note.setStyleSheet(
-            "color:#f4f8ff; background:rgba(16,30,48,0.98); "
-            "border:1px solid rgba(130,220,255,0.30); border-radius:10px; padding:10px;"
-        )
-        root.addWidget(note)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea{background:transparent;border:0;} QScrollBar:vertical{background:rgba(255,255,255,0.05); width:12px; border-radius:6px;} QScrollBar::handle:vertical{background:rgba(110,225,255,0.50); min-height:28px; border-radius:6px;}")
-        body = QWidget()
-        self.body_lay = QVBoxLayout(body)
-        self.body_lay.setContentsMargins(0, 0, 0, 0)
-        self.body_lay.setSpacing(8)
-        scroll.setWidget(body)
-        root.addWidget(scroll, 1)
-
-        for raw in self.entities:
-            if not isinstance(raw, dict):
-                continue
-            entity_id = str(raw.get("entityId") or raw.get("entity_id") or "").strip()
-            if not entity_id.startswith("switch.") or entity_id in self.rows:
-                continue
-            name = str(raw.get("name") or raw.get("friendly_name") or entity_id).strip() or entity_id
-
-            row = QFrame()
-            row.setStyleSheet(
-                "QFrame{background:rgba(14,24,38,0.98); border:1px solid rgba(135,190,235,0.30); "
-                "border-radius:12px;}"
-            )
+            count += 1
+            row = QWidget()
             lay = QHBoxLayout(row)
-            lay.setContentsMargins(12, 8, 12, 8)
-            lay.setSpacing(12)
-
-            labels = QVBoxLayout()
-            labels.setSpacing(2)
-            name_label = QLabel(name)
-            name_label.setFont(font(12, QFont.Black))
-            name_label.setStyleSheet("color:#ffffff; background:transparent; border:0;")
-            entity_label = QLabel(entity_id)
-            entity_label.setFont(font(7, QFont.Bold))
-            entity_label.setStyleSheet("color:#c9d6eb; background:transparent; border:0;")
-            labels.addWidget(name_label)
-            labels.addWidget(entity_label)
-
-            state_label = QLabel("CHECKING…")
-            state_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            state_label.setMinimumWidth(110)
-            state_label.setFont(font(9, QFont.Black))
-            state_label.setStyleSheet("color:#e4edf9; background:rgba(255,255,255,0.07); border:1px solid rgba(180,200,225,0.22); border-radius:10px; padding:6px 10px;")
-
-            check = QCheckBox("Internet")
-            check.setMinimumWidth(122)
-            check.setEnabled(False)
-            check.clicked.connect(lambda checked, eid=entity_id: self._request_change(eid, bool(checked)))
-
-            override = RoundButton("Override", active=True, min_h=38)
-            override.setMinimumWidth(120)
-            override.setEnabled(False)
-            override.clicked.connect(lambda checked=False, eid=entity_id: self._request_override(eid))
-
-            lay.addLayout(labels, 1)
-            lay.addWidget(state_label)
-            lay.addWidget(check)
-            lay.addWidget(override)
+            lay.setContentsMargins(0, 0, 0, 0)
+            chosen = eid in selected
+            detail = item["name"] + ("  ·  " + eid if item["name"] != eid else "")
+            button = RoundButton(("✓  " if chosen else "○  ") + detail, active=chosen, min_h=52)
+            button.clicked.connect(lambda checked=False, e=item: self.toggle_entity(e))
+            self.buttons[eid] = button
+            lay.addWidget(button, 1)
+            if chosen:
+                label = QLabel("When locked:")
+                lay.addWidget(label)
+                for target in ("off", "on"):
+                    state_button = RoundButton(target.upper(), active=item["lockedState"] == target, min_h=48)
+                    state_button.setMinimumWidth(82)
+                    state_button.clicked.connect(lambda checked=False, e=eid, t=target: self.set_locked_state(e, t))
+                    self.state_buttons[(eid, target)] = state_button
+                    lay.addWidget(state_button)
             self.body_lay.addWidget(row)
-            self.rows[entity_id] = {"check": check, "state": state_label, "override": override, "frame": row}
-
-        if not self.rows:
-            empty = QLabel("No devices are selected in Settings.")
-            empty.setAlignment(Qt.AlignCenter)
-            empty.setFont(font(12, QFont.Black))
-            empty.setStyleSheet("color:#e3eefc; padding:30px;")
-            self.body_lay.addWidget(empty)
+        if not count:
+            self.body_lay.addWidget(QLabel("Loading devices…" if self._loading else "No matching lights, switches or input booleans."))
         self.body_lay.addStretch(1)
 
-    def _request_override(self, entity_id: str):
-        state = str(self._states.get(str(entity_id or "").strip()) or "").strip().lower()
-        if state not in {"on", "off"}:
-            return
-        self._request_change(entity_id, state != "on")
-
-    def _request_change(self, entity_id: str, internet_enabled: bool):
-        row = self.rows.get(entity_id)
-        if not row:
-            return
-        check = row.get("check")
-        override = row.get("override")
-        state_label = row.get("state")
-        if isinstance(check, QCheckBox):
-            check.setEnabled(False)
-        if isinstance(override, RoundButton):
-            override.setEnabled(False)
-            override.setText("CHANGING…")
-        if isinstance(state_label, QLabel):
-            state_label.setText("CHANGING…")
-            state_label.setStyleSheet("color:#1b1400; background:#ffd77c; border:1px solid rgba(255,230,150,0.70); border-radius:10px; padding:6px 10px;")
-        self.stateChangeRequested.emit(entity_id, bool(internet_enabled))
-
-    def set_entity_state(self, entity_id: str, state: str, *, busy: bool = False):
-        row = self.rows.get(str(entity_id or "").strip())
-        if not row:
-            return
-        normalized = str(state or "").strip().lower()
-        self._states[str(entity_id or "").strip()] = normalized
-        check = row.get("check")
-        override = row.get("override")
-        state_label = row.get("state")
-        if isinstance(check, QCheckBox):
-            check.blockSignals(True)
-            check.setChecked(normalized == "on")
-            check.blockSignals(False)
-            check.setEnabled(not busy and normalized in {"on", "off"})
-        if isinstance(override, RoundButton):
-            if busy:
-                override.setText("CHANGING…")
-            elif normalized == "on":
-                override.setText("Turn Off")
-            elif normalized == "off":
-                override.setText("Turn On")
-            else:
-                override.setText("Override")
-            override.setEnabled(not busy and normalized in {"on", "off"})
-        if isinstance(state_label, QLabel):
-            if busy:
-                text, color = "CHANGING…", "#ffd77c"
-            elif normalized == "on":
-                text, color = "ONLINE", "#64ff9d"
-            elif normalized == "off":
-                text, color = "OFFLINE", "#ff6977"
-            else:
-                text, color = "UNAVAILABLE", "#9aa9bf"
-            state_label.setText(text)
-            
-            if busy:
-                bg = "#ffd77c"
-                border = "rgba(255,230,150,0.70)"
-                text_color = "#1b1400"
-            elif normalized == "on":
-                bg = "rgba(100,255,157,0.18)"
-                border = "rgba(100,255,157,0.55)"
-                text_color = "#b8ffd0"
-            elif normalized == "off":
-                bg = "rgba(255,105,119,0.18)"
-                border = "rgba(255,105,119,0.55)"
-                text_color = "#ffc0c7"
-            else:
-                bg = "rgba(255,255,255,0.07)"
-                border = "rgba(180,200,225,0.22)"
-                text_color = "#e4edf9"
-            state_label.setStyleSheet(
-                f"color:{text_color}; background:{bg}; border:1px solid {border}; border-radius:10px; padding:6px 10px;"
-            )
-
-    def set_states(self, states: dict[str, str]):
-        for entity_id in self.rows:
-            self.set_entity_state(entity_id, str((states or {}).get(entity_id) or ""), busy=False)
-
-    def set_entity_error(self, entity_id: str):
-        row = self.rows.get(str(entity_id or "").strip())
-        if not row:
-            return
-        state_label = row.get("state")
-        if isinstance(state_label, QLabel):
-            state_label.setText("ERROR")
-            state_label.setStyleSheet("color:#ffe6e9; background:rgba(255,105,119,0.22); border:1px solid rgba(255,105,119,0.55); border-radius:10px; padding:6px 10px;")
-        check = row.get("check")
-        override = row.get("override")
-        previous = self._states.get(str(entity_id or "").strip(), "")
-        if isinstance(check, QCheckBox):
-            check.blockSignals(True)
-            check.setChecked(previous == "on")
-            check.blockSignals(False)
-            check.setEnabled(previous in {"on", "off"})
-        if isinstance(override, RoundButton):
-            override.setText("Turn Off" if previous == "on" else "Turn On" if previous == "off" else "Override")
-            override.setEnabled(previous in {"on", "off"})
-
-
-class DeviceInternetSelectionDialog(QDialog):
-    """Searchable multi-select picker for device network-access switches."""
-
-    saved = pyqtSignal(list)
-    loadCompleted = pyqtSignal(object)
-
-    def __init__(
-        self,
-        state: AppState,
-        selected_entities: list[dict] | None = None,
-        parent=None,
-        *,
-        title: str = "Device Internet",
-        note: str | None = None,
-        save_text: str = "Save Selected",
-    ):
-        super().__init__(parent)
-        self.s = state
-        self.dialog_title = str(title or "Device Internet")
-        self.dialog_note = note
-        self.save_text = str(save_text or "Save Selected")
-        self.selected_entities = copy.deepcopy(selected_entities or [])
-        self.available_entities: list[dict] = []
-        self.buttons: dict[str, RoundButton] = {}
-        self._loading = False
-        self.setModal(True)
-        self.setWindowTitle(self.dialog_title)
-        self.setWindowFlag(Qt.FramelessWindowHint, True)
-        self.setMinimumSize(720, 520)
-        self.resize(1280, 800)
-        themed_stylesheet(self, """
-            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
-            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
-            QLineEdit {
-                background:rgba(7,13,25,0.96);
-                color:#ffffff;
-                border:1px solid rgba(100,229,255,0.42);
-                border-radius:11px;
-                padding:8px 12px;
-                font-weight:900;
-                font-size:14px;
-                min-height:28px;
-            }
-        """, """
-            QDialog { background:#09111f; color:#f7fbff; }
-            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
-            QLineEdit {
-                background:rgba(7,13,25,0.96);
-                color:#ffffff;
-                border:1px solid rgba(100,229,255,0.42);
-                border-radius:11px;
-                padding:8px 12px;
-                font-weight:900;
-                font-size:14px;
-                min-height:28px;
-            }
-        """)
-        self.loadCompleted.connect(self._handle_loaded)
-        self.build()
-        QTimer.singleShot(0, self.load_entities)
-        QTimer.singleShot(0, self.fit_to_screen)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self.fit_to_screen()
-
-    def fit_to_screen(self):
-        fit_dialog_to_available_screen(self, margin=0)
-
-    @staticmethod
-    def _normalize_switch(item: dict) -> dict | None:
-        if not isinstance(item, dict):
-            return None
-        entity_id = str(item.get("entityId") or item.get("entity_id") or "").strip()
-        if not entity_id.startswith("switch."):
-            return None
-        friendly_name = str(item.get("name") or item.get("friendly_name") or entity_id).strip() or entity_id
-        display_name = friendly_name
-        # Generic UniFi network-access switches often have an unhelpful friendly
-        # name such as "Blocked". In that case, make the entity ID human-readable.
-        if friendly_name.lower() in {"blocked", "block", "network access", "client access"}:
-            stem = entity_id.split(".", 1)[1] if "." in entity_id else entity_id
-            display_name = " ".join(part.capitalize() for part in stem.split("_") if part) or friendly_name
-        return {
-            "entityId": entity_id,
-            "name": display_name,
-            "controlName": friendly_name,
-            "state": str(item.get("state") or ""),
-        }
-
-    @staticmethod
-    def _normalize_selection(item: dict) -> dict | None:
-        if not isinstance(item, dict):
-            return None
-        entity_id = str(item.get("entityId") or item.get("entity_id") or "").strip()
-        if not entity_id.startswith("switch."):
-            return None
-        name = str(item.get("name") or item.get("friendly_name") or item.get("controlName") or entity_id).strip() or entity_id
-        return {
-            "entityId": entity_id,
-            "name": name,
-            "controlName": str(item.get("controlName") or item.get("control_name") or name).strip() or name,
-            "state": str(item.get("state") or ""),
-        }
-
-    def selected_ids(self) -> set[str]:
-        return {
-            str(item.get("entityId") or "").strip()
-            for item in (self._normalize_selection(raw) for raw in self.selected_entities)
-            if item and str(item.get("entityId") or "").strip()
-        }
-
-    def load_entities(self):
-        if self._loading:
-            return
-        self._loading = True
-        self.refresh()
-        payload = self.s.ha_payload({"domains": ["switch"]})
-
-        def worker():
-            try:
-                data = self.s.api.post("/api/ha/entities", payload)
-                result = {"entities": data.get("entities") or [], "error": None}
-            except Exception as exc:
-                result = {"entities": [], "error": str(exc)}
-            try:
-                self.loadCompleted.emit(result)
-            except RuntimeError:
-                pass
-
-        threading.Thread(target=worker, name="device-internet-picker-load", daemon=True).start()
-
-    def _handle_loaded(self, info: object):
-        self._loading = False
-        data = info if isinstance(info, dict) else {}
-        by_id: dict[str, dict] = {}
-        for raw in data.get("entities") or []:
-            item = self._normalize_switch(raw)
-            if item:
-                by_id[item["entityId"]] = item
-        self.available_entities = sorted(
-            by_id.values(),
-            key=lambda item: (str(item.get("name") or "").lower(), str(item.get("entityId") or "").lower()),
-        )
-
-        available_by_id = {item["entityId"]: item for item in self.available_entities}
-        migrated: list[dict] = []
-        seen: set[str] = set()
-        for raw in self.selected_entities:
-            item = self._normalize_selection(raw)
-            if not item:
-                continue
-            entity_id = item["entityId"]
-            if entity_id in seen:
-                continue
-            seen.add(entity_id)
-            if entity_id in available_by_id:
-                item = copy.deepcopy(available_by_id[entity_id])
-            migrated.append(item)
-        self.selected_entities = migrated
-        self.refresh()
-
-        error = str(data.get("error") or "").strip()
-        if error:
-            QMessageBox.warning(self, "Device Internet", f"Could not load switch entities from Home Assistant:\n{error}")
-
-    def build(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 10)
-        root.setSpacing(8)
-
-        header = QHBoxLayout()
-        title = QLabel(self.dialog_title.upper())
-        title.setFont(font(22, QFont.Black))
-        title.setStyleSheet("color:#55f0ff; letter-spacing:3px;")
-        clear = RoundButton("Clear Selected", active=False, kind="danger", min_h=40)
-        header.addWidget(title)
-        header.addStretch(1)
-        header.addWidget(clear)
-        root.addLayout(header)
-
-        note = QLabel(
-            self.dialog_note
-            or (
-                "Choose the Home Assistant switch entities that control internet/network access for the devices you want on the main-screen iPad button. "
-                "The iPad button opens a popup where each selected device can be turned online or offline independently."
-            )
-        )
-        note.setWordWrap(True)
-        note.setFont(font(10, QFont.Black))
-        note.setStyleSheet(
-            "color:#cdd8ee; background:rgba(255,255,255,0.06); "
-            "border:1px solid rgba(255,255,255,0.10); border-radius:12px; padding:8px;"
-        )
-        root.addWidget(note)
-
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Search device name or entity ID…")
-        self.search.setClearButtonEnabled(True)
-        # This panel runs on a touchscreen and does not rely on an OS keyboard.
-        # Match the other searchable entity picker: tapping the search field opens
-        # the built-in keyboard, then setText() drives the existing live filter.
-        self.search.mousePressEvent = lambda event: self.open_search_keyboard()
-        self.search.textChanged.connect(self.refresh)
-        root.addWidget(self.search)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea{background:transparent;border:0;} QScrollBar:vertical{background:rgba(255,255,255,0.05); width:12px; border-radius:6px;} QScrollBar::handle:vertical{background:rgba(110,225,255,0.50); min-height:28px; border-radius:6px;}")
-        body = QWidget()
-        self.body_lay = QVBoxLayout(body)
-        self.body_lay.setContentsMargins(0, 0, 0, 0)
-        self.body_lay.setSpacing(8)
-        scroll.setWidget(body)
-        root.addWidget(scroll, 1)
-
-        bottom = QHBoxLayout()
-        cancel = RoundButton("Cancel", active=False, min_h=42)
-        save = RoundButton(self.save_text, active=True, min_h=42)
-        bottom.addStretch(1)
-        bottom.addWidget(cancel)
-        bottom.addWidget(save)
-        root.addLayout(bottom)
-
-        clear.clicked.connect(self.clear_all)
-        cancel.clicked.connect(self.reject)
-        save.clicked.connect(self.save)
-        self.refresh()
-
-    def open_search_keyboard(self):
-        value = MiniTextKeyboardDialog.get_text(self, "Search Devices", self.search.text())
-        if value is not None:
-            self.search.setText(value)
-            self.refresh()
-
-    def filtered_entities(self) -> list[dict]:
-        query = str(self.search.text() if hasattr(self, "search") else "").strip().lower()
-        if not query:
-            return list(self.available_entities)
-        words = [word for word in query.split() if word]
-        matched: list[dict] = []
-        for entity in self.available_entities:
-            haystack = " ".join([
-                str(entity.get("name") or ""),
-                str(entity.get("controlName") or ""),
-                str(entity.get("entityId") or ""),
-            ]).lower()
-            if all(word in haystack for word in words):
-                matched.append(entity)
-        return matched
-
-    def refresh(self):
-        if not hasattr(self, "body_lay"):
-            return
-        while self.body_lay.count():
-            item = self.body_lay.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self.buttons = {}
-
-        if not self.available_entities:
-            text = "Loading switch entities from Home Assistant…" if self._loading else "No Home Assistant switch entities were found."
-            none = QLabel(text)
-            none.setWordWrap(True)
-            none.setStyleSheet("color:#c4d0e5; background:rgba(255,255,255,0.05); border-radius:12px; padding:12px;")
-            self.body_lay.addWidget(none)
-            return
-
-        filtered = self.filtered_entities()
-        if not filtered:
-            none = QLabel("No switches match your search.")
-            none.setWordWrap(True)
-            none.setStyleSheet("color:#c4d0e5; background:rgba(255,255,255,0.05); border-radius:12px; padding:12px;")
-            self.body_lay.addWidget(none)
-            return
-
-        selected = self.selected_ids()
-        for entity in filtered:
-            entity_id = str(entity.get("entityId") or "")
-            name = str(entity.get("name") or entity_id)
-            is_selected = entity_id in selected
-            prefix = "✓  " if is_selected else "○  "
-            detail = "" if name == entity_id else f"  ·  {entity_id}"
-            button = RoundButton(prefix + name + detail, active=is_selected, min_h=52)
-            button.clicked.connect(lambda checked=False, e=entity: self.toggle_entity(e))
-            self.buttons[entity_id] = button
-            self.body_lay.addWidget(button)
-        self.body_lay.addStretch(1)
-
-    def toggle_entity(self, entity: dict):
-        normalized = self._normalize_switch(entity)
-        if not normalized:
-            return
-        entity_id = normalized["entityId"]
-        if entity_id in self.selected_ids():
-            self.selected_entities = [
-                item for item in self.selected_entities
-                if str((self._normalize_selection(item) or {}).get("entityId") or "") != entity_id
-            ]
+    def toggle_entity(self, entity):
+        eid = entity["entityId"]
+        if eid in self.selected_ids():
+            self.selected_entities = [item for item in self.selected_entities if item["entityId"] != eid]
         else:
-            self.selected_entities.append(copy.deepcopy(normalized))
+            item = self._normalize_selection(entity)
+            if item:
+                self.selected_entities.append(item)
         self.refresh()
+
+    def set_locked_state(self, eid, target):
+        if target in ("on", "off"):
+            for item in self.selected_entities:
+                if item["entityId"] == eid:
+                    item["lockedState"] = target
+            self.refresh()
 
     def clear_all(self):
         self.selected_entities = []
         self.refresh()
 
     def save(self):
-        clean: list[dict] = []
-        seen: set[str] = set()
-        available_by_id = {item["entityId"]: item for item in self.available_entities}
-        for raw in self.selected_entities:
-            item = self._normalize_selection(raw)
-            if not item:
-                continue
-            entity_id = item["entityId"]
-            if entity_id in seen:
-                continue
-            seen.add(entity_id)
-            if entity_id in available_by_id:
-                item = copy.deepcopy(available_by_id[entity_id])
-            clean.append(item)
-        self.saved.emit(clean)
-        self.accept()
-
-
-class DeviceInternetScheduleEditDialog(QDialog):
-    """Edit one recurring Device Internet blackout rule."""
-
-    saved = pyqtSignal(dict)
-
-    def __init__(self, state: AppState, schedule: dict | None = None, parent=None):
-        super().__init__(parent)
-        self.s = state
-        self.schedule = copy.deepcopy(schedule or {})
-        is_new = not bool(self.schedule.get("id"))
-        self.name = str(self.schedule.get("name") or "Internet Schedule")
-        self.enabled = bool(self.schedule.get("enabled", True))
-        self.days = normalize_schedule_days(self.schedule.get("days")) if not is_new else list(SCHEDULE_DAY_KEYS[:5])
-        self.devices = copy.deepcopy(self.schedule.get("devices") or [])
-        self.disable_hour, self.disable_minute = parse_schedule_time_24h(self.schedule.get("disableTime") or "20:00", 20, 0)
-        self.enable_hour, self.enable_minute = parse_schedule_time_24h(self.schedule.get("enableTime") or "07:00", 7, 0)
-        self.day_buttons: dict[str, RoundButton] = {}
-        self.setModal(True)
-        self.setWindowTitle("Device Internet Schedule")
-        self.setWindowFlag(Qt.FramelessWindowHint, True)
-        self.setMinimumSize(700, 500)
-        self.resize(980, 650)
-        themed_stylesheet(self, """
-            QDialog { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.48 #182c31,stop:1 #101c23); color:#f7fbff; }
-            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
-            QScrollArea { background:transparent; border:0; }
-            QScrollBar:vertical { background:rgba(255,255,255,0.06); width:10px; border-radius:5px; }
-            QScrollBar::handle:vertical { background:rgba(85,240,255,0.45); min-height:28px; border-radius:5px; }
-        """, """
-            QDialog { background:#09111f; color:#f7fbff; }
-            QLabel { color:#f7fbff; font-family:Arial; font-weight:900; }
-            QScrollArea { background:transparent; border:0; }
-            QScrollBar:vertical { background:rgba(255,255,255,0.06); width:10px; border-radius:5px; }
-            QScrollBar::handle:vertical { background:rgba(85,240,255,0.45); min-height:28px; border-radius:5px; }
-        """)
-        self.build()
-        QTimer.singleShot(0, lambda: fit_dialog_to_available_screen(self, margin=8))
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        fit_dialog_to_available_screen(self, margin=8)
-
-    def small_label(self, text: str) -> QLabel:
-        label = QLabel(text)
-        label.setFont(font(9, QFont.Black))
-        label.setStyleSheet("color:#cddbf0; background:transparent; border:0;")
-        return label
-
-    def build(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(9)
-
-        header = QHBoxLayout()
-        title = QLabel("INTERNET SCHEDULE")
-        title.setFont(font(21, QFont.Black))
-        title.setStyleSheet("color:#55f0ff; letter-spacing:2px;")
-        self.summary_label = QLabel("")
-        self.summary_label.setFont(font(9, QFont.Black))
-        self.summary_label.setStyleSheet("color:#cde6ff; background:transparent; border:0;")
-        header.addWidget(title)
-        header.addStretch(1)
-        header.addWidget(self.summary_label)
-        root.addLayout(header)
-
-        note = QLabel(
-            "At the Disable time the selected devices are blocked. At the Re-enable time they are restored. "
-            "A manual change from any iPad popup stays in effect until the next scheduled transition."
-        )
-        note.setWordWrap(True)
-        note.setFont(font(9, QFont.Black))
-        note.setStyleSheet("color:#d9e7fb; background:rgba(255,255,255,0.055); border:1px solid rgba(255,255,255,0.10); border-radius:10px; padding:8px;")
-        root.addWidget(note)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        body = QWidget()
-        lay = QVBoxLayout(body)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(9)
-
-        name_panel = GlassPanel(radius=16)
-        name_lay = QHBoxLayout(name_panel)
-        name_lay.setContentsMargins(10, 8, 10, 8)
-        name_lay.addWidget(self.small_label("Schedule name"))
-        self.name_button = RoundButton(self.name, active=True, min_h=38)
-        self.name_button.clicked.connect(self.edit_name)
-        name_lay.addWidget(self.name_button, 1)
-        lay.addWidget(name_panel)
-
-        times = QHBoxLayout()
-        times.setSpacing(10)
-        times.addWidget(self.time_panel("Disable Internet", "disable"), 1)
-        times.addWidget(self.time_panel("Re-enable Internet", "enable"), 1)
-        lay.addLayout(times)
-
-        lay.addWidget(self.days_panel())
-        lay.addWidget(self.devices_panel())
-        scroll.setWidget(body)
-        root.addWidget(scroll, 1)
-
-        bottom = QHBoxLayout()
-        self.enabled_button = RoundButton("Enabled", active=self.enabled, min_h=42)
-        self.enabled_button.clicked.connect(self.toggle_enabled)
-        cancel = RoundButton("Cancel", active=False, kind="danger", min_h=42)
-        save = RoundButton("Save Schedule", active=True, min_h=42)
-        cancel.clicked.connect(self.reject)
-        save.clicked.connect(self.save)
-        bottom.addWidget(self.enabled_button)
-        bottom.addStretch(1)
-        bottom.addWidget(cancel)
-        bottom.addWidget(save)
-        root.addLayout(bottom)
-        self.refresh()
-
-    def time_panel(self, title: str, kind: str) -> QWidget:
-        panel = GlassPanel(radius=16)
-        lay = QGridLayout(panel)
-        lay.setContentsMargins(10, 8, 10, 8)
-        lay.setHorizontalSpacing(7)
-        lay.setVerticalSpacing(6)
-        label = QLabel(title)
-        label.setFont(font(11, QFont.Black))
-        label.setStyleSheet("color:#ffffff; background:transparent; border:0;")
-        lay.addWidget(label, 0, 0, 1, 4)
-        value = QLabel("")
-        value.setObjectName(f"{kind}_time_value")
-        value.setAlignment(Qt.AlignCenter)
-        value.setFont(font(20, QFont.Black))
-        value.setStyleSheet("background:rgba(255,255,255,0.07); border:1px solid rgba(85,240,255,0.25); border-radius:12px; padding:5px;")
-        lay.addWidget(value, 1, 0, 1, 2)
-        ampm = RoundButton("AM", active=False, min_h=38)
-        ampm.setObjectName(f"{kind}_ampm")
-        ampm.clicked.connect(lambda checked=False, k=kind: self.toggle_ampm(k))
-        lay.addWidget(ampm, 1, 2, 1, 2)
-        for text, dh, dm, row, col in [
-            ("Hour −", -1, 0, 2, 0), ("Hour +", 1, 0, 2, 1),
-            ("Min −", 0, -5, 2, 2), ("Min +", 0, 5, 2, 3),
-        ]:
-            button = RoundButton(text, active=False, min_h=36)
-            button.clicked.connect(lambda checked=False, k=kind, h=dh, m=dm: self.adjust_time(k, h, m))
-            lay.addWidget(button, row, col)
-        return panel
-
-    def days_panel(self) -> QWidget:
-        panel = GlassPanel(radius=16)
-        lay = QVBoxLayout(panel)
-        lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(6)
-        top = QHBoxLayout()
-        top.addWidget(self.small_label("Blackout starts on these days"))
-        top.addStretch(1)
-        weekdays = RoundButton("Weekdays", active=False, min_h=32)
-        every_day = RoundButton("Every Day", active=False, min_h=32)
-        weekdays.clicked.connect(lambda checked=False: self.set_days(SCHEDULE_DAY_KEYS[:5]))
-        every_day.clicked.connect(lambda checked=False: self.set_days(SCHEDULE_DAY_KEYS))
-        top.addWidget(weekdays)
-        top.addWidget(every_day)
-        lay.addLayout(top)
-        row = QHBoxLayout()
-        row.setSpacing(5)
-        for key, short, _long in SCHEDULE_DAY_OPTIONS:
-            button = RoundButton(short, active=key in self.days, min_h=34)
-            button.setMinimumWidth(50)
-            button.clicked.connect(lambda checked=False, d=key: self.toggle_day(d))
-            self.day_buttons[key] = button
-            row.addWidget(button)
-        lay.addLayout(row)
-        return panel
-
-    def devices_panel(self) -> QWidget:
-        panel = GlassPanel(radius=16)
-        lay = QVBoxLayout(panel)
-        lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(6)
-        top = QHBoxLayout()
-        top.addWidget(self.small_label("Devices controlled by this schedule"))
-        top.addStretch(1)
-        choose = RoundButton("Choose Devices", active=True, min_h=34)
-        choose.clicked.connect(self.choose_devices)
-        top.addWidget(choose)
-        lay.addLayout(top)
-        self.devices_summary = QLabel("")
-        self.devices_summary.setWordWrap(True)
-        self.devices_summary.setFont(font(9, QFont.Black))
-        self.devices_summary.setStyleSheet("color:#e5efff; background:rgba(5,10,20,0.42); border:1px dashed rgba(160,180,210,0.26); border-radius:8px; padding:8px;")
-        lay.addWidget(self.devices_summary)
-        return panel
-
-    def edit_name(self):
-        value = TextKeyboardDialog.get_text(self, "Schedule Name", self.name)
-        if value:
-            self.name = value[:80]
-            self.refresh()
-
-    def adjust_time(self, kind: str, dh: int, dm: int):
-        hour = self.disable_hour if kind == "disable" else self.enable_hour
-        minute = self.disable_minute if kind == "disable" else self.enable_minute
-        total = (hour * 60 + minute + dh * 60 + dm) % (24 * 60)
-        hour, minute = divmod(total, 60)
-        if kind == "disable":
-            self.disable_hour, self.disable_minute = hour, minute
-        else:
-            self.enable_hour, self.enable_minute = hour, minute
-        self.refresh()
-
-    def toggle_ampm(self, kind: str):
-        if kind == "disable":
-            self.disable_hour = (self.disable_hour + 12) % 24
-        else:
-            self.enable_hour = (self.enable_hour + 12) % 24
-        self.refresh()
-
-    def set_days(self, days: Any):
-        self.days = normalize_schedule_days(days)
-        self.refresh()
-
-    def toggle_day(self, day: str):
-        selected = set(self.days)
-        if day in selected and len(selected) > 1:
-            selected.remove(day)
-        else:
-            selected.add(day)
-        self.days = [key for key in SCHEDULE_DAY_KEYS if key in selected]
-        self.refresh()
-
-    def toggle_enabled(self):
-        self.enabled = not self.enabled
-        self.refresh()
-
-    def choose_devices(self):
-        dlg = DeviceInternetSelectionDialog(
-            self.s,
-            self.devices,
-            self,
-            title="Schedule Devices",
-            note=(
-                "Select one or more network-access switches for this schedule. "
-                "These devices do not have to be the same devices shown on the main iPad popup."
-            ),
-            save_text="Use Devices",
-        )
-        dlg.saved.connect(self.set_devices)
-        dlg.exec_()
-
-    def set_devices(self, devices: list[dict]):
-        self.devices = copy.deepcopy(devices or [])
-        self.refresh()
-
-    def refresh(self):
-        self.name_button.setText(self.name)
-        disable_value = f"{self.disable_hour:02d}:{self.disable_minute:02d}"
-        enable_value = f"{self.enable_hour:02d}:{self.enable_minute:02d}"
-        for label in self.findChildren(QLabel):
-            if label.objectName() == "disable_time_value":
-                label.setText(format_schedule_time_12h(disable_value))
-            elif label.objectName() == "enable_time_value":
-                label.setText(format_schedule_time_12h(enable_value))
-        for button in self.findChildren(RoundButton):
-            if button.objectName() == "disable_ampm":
-                button.setText("PM" if self.disable_hour >= 12 else "AM")
-                button.setActive(self.disable_hour >= 12)
-            elif button.objectName() == "enable_ampm":
-                button.setText("PM" if self.enable_hour >= 12 else "AM")
-                button.setActive(self.enable_hour >= 12)
-        for key, button in self.day_buttons.items():
-            button.setActive(key in self.days)
-        names = [str(item.get("name") or item.get("entityId") or "Device") for item in self.devices if isinstance(item, dict)]
-        if names:
-            shown = ", ".join(names[:4])
-            if len(names) > 4:
-                shown += f" +{len(names) - 4} more"
-            self.devices_summary.setText(shown)
-        else:
-            self.devices_summary.setText("No devices selected yet.")
-        self.enabled_button.setText("Enabled" if self.enabled else "Disabled")
-        self.enabled_button.setActive(self.enabled)
-        self.summary_label.setText(
-            f"{schedule_days_text(self.days, compact=True)}  ·  "
-            f"{format_schedule_time_12h(disable_value)} → {format_schedule_time_12h(enable_value)}"
-        )
-
-    def save(self):
-        if not self.devices:
-            QMessageBox.warning(self, "Internet Schedule", "Choose at least one device for this schedule.")
-            return
-        if not self.days:
-            QMessageBox.warning(self, "Internet Schedule", "Choose at least one day.")
-            return
-        disable_time = f"{self.disable_hour:02d}:{self.disable_minute:02d}"
-        enable_time = f"{self.enable_hour:02d}:{self.enable_minute:02d}"
-        if disable_time == enable_time:
-            QMessageBox.warning(self, "Internet Schedule", "Disable and Re-enable times must be different.")
-            return
-        payload = {
-            "id": str(self.schedule.get("id") or f"internet-schedule-{int(time.time() * 1000)}"),
-            "name": self.name or "Internet Schedule",
-            "enabled": self.enabled,
-            "days": normalize_schedule_days(self.days),
-            "disableTime": disable_time,
-            "enableTime": enable_time,
-            "devices": copy.deepcopy(self.devices),
-        }
-        self.saved.emit(payload)
+        self.saved.emit(copy.deepcopy(self.selected_entities))
         self.accept()
 
 
@@ -16278,7 +15192,7 @@ class AudioVolumeLockDialog(QDialog):
         title = QLabel("VOLUME LOCK")
         title.setFont(font(23, QFont.Black))
         title.setStyleSheet("color:#49e6ff; letter-spacing:3px;")
-        subtitle = QLabel("Tap to toggle manually. Hold 2 seconds for settings. Manual changes never disable the next scheduled run.")
+        subtitle = QLabel("Set automatic schedule, maximum volume and controls to keep off. Manual changes do not disable the next scheduled run.")
         subtitle.setWordWrap(True)
         subtitle.setStyleSheet("color:rgba(225,235,248,0.76); font-size:12px;")
         header.addWidget(title)
@@ -17438,15 +16352,6 @@ class SettingsDialog(QDialog):
         self._brightness_entities_loading = False
         self.house_sync_source: dict | None = None
         self.house_sync_running = False
-        self.device_internet_shared: dict = {
-            "schemaVersion": 2,
-            "updatedAt": 0,
-            "origin": "",
-            "popupDevices": copy.deepcopy(
-                (self.s.ha().get("deviceInternetSwitchEntitiesV1") if isinstance(self.s.ha(), dict) else []) or []
-            ),
-            "schedules": [],
-        }
         self.build()
         self.finalize_section_index()
         self.done.clicked.connect(self.close_settings)
@@ -17456,12 +16361,7 @@ class SettingsDialog(QDialog):
         self.source_temp_refresh_timer = QTimer(self)
         self.source_temp_refresh_timer.setInterval(3000)
         self.source_temp_refresh_timer.timeout.connect(self.refresh_source_temp_sensors)
-        self.device_internet_shared_refresh_timer = QTimer(self)
-        self.device_internet_shared_refresh_timer.setInterval(30000)
-        self.device_internet_shared_refresh_timer.timeout.connect(self.load_device_internet_shared_config)
-        self.device_internet_shared_refresh_timer.start()
         QTimer.singleShot(0, self.fit_to_screen)
-        QTimer.singleShot(120, self.load_device_internet_shared_config)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -17755,6 +16655,9 @@ class SettingsDialog(QDialog):
         body.setWordWrap(True)
         body.setFont(font(13, QFont.Normal))
         body.setStyleSheet("color:#d4e4ed; background:transparent; border:0;")
+        # QLabel's sizeHint alone can underestimate wrapped text in a fixed-width
+        # dialog. Reserve the actual wrapped text height before centering it.
+        body.setMinimumHeight(max(0, body.heightForWidth(dialog.width() - 52)))
         layout.addWidget(body, 1)
         done = RoundButton("Got it", active=True, min_h=44)
         done.setMinimumWidth(140)
@@ -18402,392 +17305,89 @@ class SettingsDialog(QDialog):
             prefix="Home screen shows",
         )
 
-    def selected_device_internet_entities(self) -> list[dict]:
-        ha = self.s.ha()
-        raw = ha.get("deviceInternetSwitchEntitiesV1") if isinstance(ha, dict) else []
-        clean: list[dict] = []
-        seen: set[str] = set()
-        for item in raw if isinstance(raw, list) else []:
-            if not isinstance(item, dict):
-                continue
-            entity_id = str(item.get("entityId") or item.get("entity_id") or "").strip()
-            if not entity_id.startswith("switch.") or entity_id in seen:
-                continue
-            seen.add(entity_id)
-            clean.append({
-                "entityId": entity_id,
-                "name": str(item.get("name") or item.get("friendly_name") or entity_id),
-                "controlName": str(item.get("controlName") or item.get("control_name") or entity_id),
-                "state": str(item.get("state") or ""),
-            })
-        return clean
+    def selected_device_lockout_entities(self):
+        return lockout_records(self.s.ha())
 
-    def device_internet_summary_text(self) -> str:
-        entities = self.selected_device_internet_entities()
+    def device_lockout_summary_text(self):
+        entities = self.selected_device_lockout_entities()
         if not entities:
-            return "No devices selected. The main-screen iPad button will stay hidden."
-        names = [str(item.get("name") or item.get("entityId") or "Device") for item in entities]
-        shown = ", ".join(names[:3])
-        if len(names) > 3:
-            shown += f" +{len(names)-3} more"
-        return f"iPad button controls: {shown}"
+            return "No devices selected. Screen lock will not change Home Assistant devices."
+        names = [f"{item['name']} → {item['lockedState'].upper()}" for item in entities]
+        return "While locked: " + ", ".join(names[:5]) + (f" +{len(names)-5} more" if len(names) > 5 else "")
 
-    def _normalize_device_internet_shared(self, value: object) -> dict:
-        source = value if isinstance(value, dict) else {}
-        popup: list[dict] = []
-        seen: set[str] = set()
-        for raw in source.get("popupDevices") or []:
-            if not isinstance(raw, dict):
-                continue
-            entity_id = str(raw.get("entityId") or raw.get("entity_id") or "").strip()
-            if not entity_id.startswith("switch.") or entity_id in seen:
-                continue
-            seen.add(entity_id)
-            name = str(raw.get("name") or raw.get("friendly_name") or raw.get("controlName") or entity_id).strip() or entity_id
-            popup.append({
-                "entityId": entity_id,
-                "name": name,
-                "controlName": str(raw.get("controlName") or raw.get("control_name") or name),
-            })
-        schedules: list[dict] = []
-        schedule_seen: set[str] = set()
-        for raw in source.get("schedules") or []:
-            if not isinstance(raw, dict):
-                continue
-            schedule_id = str(raw.get("id") or "").strip()
-            if not schedule_id or schedule_id in schedule_seen:
-                continue
-            schedule_seen.add(schedule_id)
-            devices: list[dict] = []
-            device_seen: set[str] = set()
-            for item in raw.get("devices") or []:
-                if not isinstance(item, dict):
-                    continue
-                entity_id = str(item.get("entityId") or item.get("entity_id") or "").strip()
-                if not entity_id.startswith("switch.") or entity_id in device_seen:
-                    continue
-                device_seen.add(entity_id)
-                name = str(item.get("name") or item.get("friendly_name") or item.get("controlName") or entity_id).strip() or entity_id
-                devices.append({
-                    "entityId": entity_id,
-                    "name": name,
-                    "controlName": str(item.get("controlName") or item.get("control_name") or name),
-                })
-            disable_time = f"{parse_schedule_time_24h(raw.get('disableTime') or '20:00', 20, 0)[0]:02d}:{parse_schedule_time_24h(raw.get('disableTime') or '20:00', 20, 0)[1]:02d}"
-            enable_time = f"{parse_schedule_time_24h(raw.get('enableTime') or '07:00', 7, 0)[0]:02d}:{parse_schedule_time_24h(raw.get('enableTime') or '07:00', 7, 0)[1]:02d}"
-            schedules.append({
-                "id": schedule_id,
-                "name": str(raw.get("name") or "Internet Schedule"),
-                "enabled": bool(raw.get("enabled", True)),
-                "days": normalize_schedule_days(raw.get("days")),
-                "disableTime": disable_time,
-                "enableTime": enable_time,
-                "devices": devices,
-            })
-        try:
-            updated_at = int(float(source.get("updatedAt") or 0))
-        except (TypeError, ValueError):
-            updated_at = 0
-        return {
-            "schemaVersion": 2,
-            "updatedAt": updated_at,
-            "origin": str(source.get("origin") or ""),
-            "popupDevices": popup,
-            "schedules": schedules,
-        }
-
-    def apply_device_internet_shared_config(self, value: object):
-        source = value.get("config") if isinstance(value, dict) and isinstance(value.get("config"), dict) else value
-        shared = self._normalize_device_internet_shared(source)
-        self.device_internet_shared = shared
-        ha = self.s.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
-        ha["deviceInternetSwitchEntitiesV1"] = copy.deepcopy(shared.get("popupDevices") or [])
-        ha["deviceInternetSchemaVersion"] = 2
-        if hasattr(self, "device_internet_summary"):
-            self.device_internet_summary.setText(self.device_internet_summary_text())
-            self.device_internet_summary.repaint()
-        self.refresh_device_internet_schedule_rows()
-        parent = self.parent()
-        if parent is not None:
-            if hasattr(parent, "position_sleep_controls"):
-                QTimer.singleShot(0, parent.position_sleep_controls)
-            if hasattr(parent, "refresh_device_internet_state"):
-                QTimer.singleShot(0, parent.refresh_device_internet_state)
-
-    def load_device_internet_shared_config(self):
-        if int(getattr(self, "_settings_write_jobs", 0) or 0) > 0:
+    def choose_device_lockout_entities(self):
+        if self._settings_write_jobs:
             return
-        def done(result):
-            self.apply_device_internet_shared_config(result)
-
-        def failed(error):
-            trace_runtime(f"device internet shared config load failed error={error}")
-            self.refresh_device_internet_schedule_rows()
-
-        self.run_settings_async(
-            "device-internet-shared-load",
-            lambda: self.s.api.get("/api/device-internet/config"),
-            done,
-            failed,
-        )
-
-    def persist_device_internet_shared_config(self, next_config: dict, previous_config: dict | None = None):
-        previous = copy.deepcopy(previous_config if isinstance(previous_config, dict) else self.device_internet_shared)
-        candidate = self._normalize_device_internet_shared(next_config)
-        # Apply optimistically so the section responds immediately while the
-        # backend saves and broadcasts it to the other IHA panels.
-        self.apply_device_internet_shared_config(candidate)
-
-        def done(result):
-            self.apply_device_internet_shared_config(result)
-            self.saved.emit()
-
-        def failed(error):
-            self.apply_device_internet_shared_config(previous)
-            QMessageBox.warning(self, "Device Internet", error)
-
-        self.run_settings_write(
-            "device-internet-shared-save",
-            lambda: self.s.api.post("/api/device-internet/config", {"config": candidate}, timeout=8.0),
-            done,
-            failed,
-        )
-
-    def choose_device_internet_entities(self):
-        current = self.selected_device_internet_entities()
-        dlg = DeviceInternetSelectionDialog(self.s, current, self)
-
+        dlg = DeviceLockoutSelectionDialog(self.s, self.selected_device_lockout_entities(), self)
         def apply(entities):
-            previous = copy.deepcopy(self.device_internet_shared)
-            next_config = copy.deepcopy(previous)
-            next_config["popupDevices"] = copy.deepcopy(entities or [])
-            self.persist_device_internet_shared_config(next_config, previous)
-
-        dlg.saved.connect(apply)
-        dlg.exec_()
-
-    def device_internet_schedules(self) -> list[dict]:
-        shared = self.device_internet_shared if isinstance(self.device_internet_shared, dict) else {}
-        return [copy.deepcopy(item) for item in (shared.get("schedules") or []) if isinstance(item, dict)]
-
-    def refresh_device_internet_schedule_rows(self):
-        lay = getattr(self, "device_internet_schedule_rows", None)
-        if lay is None:
-            return
-        while lay.count():
-            item = lay.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-            elif item.layout():
-                child_lay = item.layout()
-                while child_lay.count():
-                    child = child_lay.takeAt(0)
-                    if child.widget():
-                        child.widget().deleteLater()
-        schedules = self.device_internet_schedules()
-        if not schedules:
-            empty = QLabel("No internet schedules yet. Tap + Add Schedule to create one.")
-            empty.setWordWrap(True)
-            empty.setFont(font(7, QFont.Bold))
-            empty.setStyleSheet("color:#aebfd5; background:rgba(255,255,255,0.035); border-radius:8px; padding:7px;")
-            lay.addWidget(empty)
-            return
-        for schedule in schedules:
-            row = QFrame()
-            row.setStyleSheet("QFrame{background:rgba(5,10,20,0.44); border:1px solid rgba(160,180,210,0.20); border-radius:9px;}")
-            row_lay = QHBoxLayout(row)
-            row_lay.setContentsMargins(8, 6, 8, 6)
-            row_lay.setSpacing(6)
-            names = [str(item.get("name") or item.get("entityId") or "Device") for item in schedule.get("devices") or [] if isinstance(item, dict)]
-            devices_text = ", ".join(names[:3])
-            if len(names) > 3:
-                devices_text += f" +{len(names)-3}"
-            summary = QLabel(
-                f"{schedule.get('name') or 'Internet Schedule'}\n"
-                f"{schedule_days_text(schedule.get('days'), compact=True)}  ·  "
-                f"{format_schedule_time_12h(schedule.get('disableTime') or '20:00')} → "
-                f"{format_schedule_time_12h(schedule.get('enableTime') or '07:00')}  ·  {devices_text or 'No devices'}"
-            )
-            summary.setWordWrap(True)
-            summary.setFont(font(7, QFont.Black))
-            summary.setStyleSheet("color:#e0eaff; background:transparent; border:0;")
-            enabled = bool(schedule.get("enabled", True))
-            toggle = RoundButton("On" if enabled else "Off", active=enabled, min_h=30)
-            toggle.setMinimumWidth(58)
-            toggle.clicked.connect(lambda checked=False, sid=str(schedule.get("id") or ""): self.toggle_device_internet_schedule(sid))
-            edit = RoundButton("Edit", active=True, min_h=30)
-            edit.setMinimumWidth(66)
-            edit.clicked.connect(lambda checked=False, sid=str(schedule.get("id") or ""): self.edit_device_internet_schedule(sid))
-            delete = RoundButton("Delete", active=False, kind="danger", min_h=30)
-            delete.setMinimumWidth(74)
-            delete.clicked.connect(lambda checked=False, sid=str(schedule.get("id") or ""): self.delete_device_internet_schedule(sid))
-            row_lay.addWidget(summary, 1)
-            row_lay.addWidget(toggle)
-            row_lay.addWidget(edit)
-            row_lay.addWidget(delete)
-            lay.addWidget(row)
-
-    def add_device_internet_schedule(self):
-        dlg = DeviceInternetScheduleEditDialog(self.s, None, self)
-        dlg.saved.connect(self.save_device_internet_schedule)
-        dlg.exec_()
-
-    def edit_device_internet_schedule(self, schedule_id: str):
-        schedule = next((item for item in self.device_internet_schedules() if str(item.get("id") or "") == str(schedule_id or "")), None)
-        if not schedule:
-            return
-        dlg = DeviceInternetScheduleEditDialog(self.s, schedule, self)
-        dlg.saved.connect(self.save_device_internet_schedule)
-        dlg.exec_()
-
-    def save_device_internet_schedule(self, schedule: dict):
-        previous = copy.deepcopy(self.device_internet_shared)
-        schedules = self.device_internet_schedules()
-        schedule_id = str(schedule.get("id") or "")
-        replaced = False
-        for index, item in enumerate(schedules):
-            if str(item.get("id") or "") == schedule_id:
-                schedules[index] = copy.deepcopy(schedule)
-                replaced = True
-                break
-        if not replaced:
-            schedules.append(copy.deepcopy(schedule))
-        next_config = copy.deepcopy(previous)
-        next_config["schedules"] = schedules
-        self.persist_device_internet_shared_config(next_config, previous)
-
-    def toggle_device_internet_schedule(self, schedule_id: str):
-        previous = copy.deepcopy(self.device_internet_shared)
-        schedules = self.device_internet_schedules()
-        changed = False
-        for item in schedules:
-            if str(item.get("id") or "") == str(schedule_id or ""):
-                item["enabled"] = not bool(item.get("enabled", True))
-                changed = True
-                break
-        if not changed:
-            return
-        next_config = copy.deepcopy(previous)
-        next_config["schedules"] = schedules
-        self.persist_device_internet_shared_config(next_config, previous)
-
-    def delete_device_internet_schedule(self, schedule_id: str):
-        schedule = next((item for item in self.device_internet_schedules() if str(item.get("id") or "") == str(schedule_id or "")), None)
-        if not schedule:
-            return
-        answer = QMessageBox.question(
-            self,
-            "Delete Internet Schedule",
-            f"Delete {schedule.get('name') or 'this internet schedule'}?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if answer != QMessageBox.Yes:
-            return
-        previous = copy.deepcopy(self.device_internet_shared)
-        schedules = [item for item in self.device_internet_schedules() if str(item.get("id") or "") != str(schedule_id or "")]
-        next_config = copy.deepcopy(previous)
-        next_config["schedules"] = schedules
-        self.persist_device_internet_shared_config(next_config, previous)
-
-
-    def selected_alexa_lockout_entities(self) -> list[dict]:
-        ha = self.s.ha()
-        raw = ha.get("alexaLockoutSwitchEntitiesV2") if isinstance(ha, dict) else []
-        clean: list[dict] = []
-        seen: set[str] = set()
-        for item in raw if isinstance(raw, list) else []:
-            if not isinstance(item, dict):
-                continue
-            entity_id = str(item.get("entityId") or item.get("entity_id") or "").strip()
-            if not entity_id.startswith("switch.") or entity_id in seen:
-                continue
-            seen.add(entity_id)
-            clean.append({
-                "alexaDeviceId": str(item.get("alexaDeviceId") or item.get("alexa_device_id") or ""),
-                "alexaEventEntity": str(item.get("alexaEventEntity") or item.get("alexa_event_entity") or ""),
-                "serialNumber": str(item.get("serialNumber") or item.get("serial_number") or ""),
-                "entityId": entity_id,
-                "name": str(item.get("name") or item.get("friendly_name") or entity_id),
-                "controlName": str(item.get("controlName") or item.get("control_name") or entity_id),
-                "state": str(item.get("state") or ""),
-            })
-        return clean
-
-    def alexa_lockout_summary_text(self) -> str:
-        entities = self.selected_alexa_lockout_entities()
-        if not entities:
-            return "No Alexa devices selected. Screen lock will not change Alexa access."
-        names = [str(item.get("name") or item.get("entityId") or "Alexa") for item in entities]
-        shown = ", ".join(names[:3])
-        if len(names) > 3:
-            shown += f" +{len(names)-3} more"
-        return f"Blocked while this screen is locked: {shown}"
-
-    def choose_alexa_lockout_entities(self):
-        current = self.selected_alexa_lockout_entities()
-        dlg = AlexaLockoutSelectionDialog(self.s, current, self)
-
-        def apply(entities):
-            clean: list[dict] = []
-            seen: set[str] = set()
-            for item in entities if isinstance(entities, list) else []:
-                if not isinstance(item, dict):
-                    continue
-                entity_id = str(item.get("entityId") or item.get("entity_id") or "").strip()
-                if not entity_id.startswith("switch.") or entity_id in seen:
-                    continue
-                seen.add(entity_id)
-                clean.append({
-                    "alexaDeviceId": str(item.get("alexaDeviceId") or item.get("alexa_device_id") or ""),
-                    "alexaEventEntity": str(item.get("alexaEventEntity") or item.get("alexa_event_entity") or ""),
-                    "serialNumber": str(item.get("serialNumber") or item.get("serial_number") or ""),
-                    "entityId": entity_id,
-                    "name": str(item.get("name") or item.get("friendly_name") or entity_id),
-                    "controlName": str(item.get("controlName") or item.get("control_name") or entity_id),
-                    "state": str(item.get("state") or ""),
-                })
-
-            ha = self.s.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
-            previous = copy.deepcopy(ha.get("alexaLockoutSwitchEntitiesV2") or [])
-            ha["alexaLockoutSwitchEntitiesV2"] = copy.deepcopy(clean)
-            ha["alexaLockoutSchemaVersion"] = 2
-            ha.pop("alexaLockoutEntities", None)
-            if hasattr(self, "alexa_lockout_summary"):
-                self.alexa_lockout_summary.setText(self.alexa_lockout_summary_text())
-                self.alexa_lockout_summary.repaint()
-            config_snapshot = copy.deepcopy(self.s.config)
-
+            # Only write feature-owned fields; other configuration edits can proceed safely.
+            snapshot = copy.deepcopy(self.s.config)
+            ha = snapshot.setdefault("integrations", {}).setdefault("homeAssistant", {})
+            save_lockout_records(ha, entities)
             def done(record):
-                if isinstance(record, dict):
-                    self.s.config = record.get("config") or self.s.config
-                if hasattr(self, "alexa_lockout_summary"):
-                    self.alexa_lockout_summary.setText(self.alexa_lockout_summary_text())
-                # Settings can only be opened from an unlocked panel. Reconcile
-                # immediately so newly selected Alexa switches are definitely
-                # unblocked before the user leaves Settings.
+                actual = record.get("config") if isinstance(record, dict) else None
+                saved_ha = (actual or snapshot).get("integrations", {}).get("homeAssistant", {})
+                live_ha = self.s.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
+                for key in (ALEXA_KEY, DEVICE_KEY, "alexaLockoutSchemaVersion"):
+                    live_ha[key] = copy.deepcopy(saved_ha[key])
+                self.device_lockout_summary.setText(self.device_lockout_summary_text())
+                self.saved.emit()
                 parent = self.parent()
                 if parent is not None and hasattr(parent, "apply_alexa_lockout_state"):
-                    QTimer.singleShot(0, lambda p=parent: p.apply_alexa_lockout_state(False))
-                self.saved.emit()
-
-            def failed(error):
-                ha_now = self.s.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
-                ha_now["alexaLockoutSwitchEntitiesV2"] = previous
-                if hasattr(self, "alexa_lockout_summary"):
-                    self.alexa_lockout_summary.setText(self.alexa_lockout_summary_text())
-                QMessageBox.warning(self, "Alexa Lockout", error)
-
-            self.run_settings_write(
-                "alexa-lockout-save",
-                lambda: self.s.api.save_config(config_snapshot),
-                done,
-                failed,
-            )
-
+                    parent.apply_alexa_lockout_state(bool(getattr(parent, "navigation_locked", False)))
+            self.run_settings_write("device-lockout-save", lambda: self.s.api.post("/api/settings/feature-config", {"deviceLockout": entities}), done,
+                lambda error: QMessageBox.warning(self, "Device Lockout", error))
         dlg.saved.connect(apply)
         dlg.exec_()
 
+    def refresh_volume_lock_feature(self):
+        enabled = audio_volume_lock_config(self.s.config)["featureEnabled"]
+        self.volume_feature_button.setText("Enabled" if enabled else "Disabled")
+        self.volume_feature_button.setActive(enabled)
+        self.volume_feature_settings.setEnabled(enabled)
+
+    def save_volume_feature(self, changes):
+        if self._settings_write_jobs:
+            return
+        snapshot = copy.deepcopy(self.s.config)
+        audio = snapshot.setdefault("audio", {})
+        audio.update(changes)
+        def done(record):
+            actual = record.get("config") if isinstance(record, dict) else None
+            saved_audio = (actual or snapshot).get("audio", {})
+            live = self.s.config.setdefault("audio", {})
+            for key in changes:
+                live[key] = copy.deepcopy(saved_audio[key])
+            self.refresh_volume_lock_feature()
+            parent = self.parent()
+            page = getattr(parent, "pages", {}).get("Audio")
+            if isinstance(page, AudioScreen):
+                page._volume_lock_share_epoch += 1
+                page._volume_lock_shared_ready = False
+                page._volume_lock_shared_last_check = 0.0
+                page._volume_lock_shared_version = (0, "")
+                page.update_volume_lock_button()
+                if audio_volume_lock_config(self.s.config)["featureEnabled"]:
+                    if "volumeLock" in changes:
+                        page.publish_volume_lock_shared()
+                    QTimer.singleShot(0, page.volume_lock_tick)
+            self.saved.emit()
+        self.run_settings_write("volume-lock-feature", lambda: self.s.api.post("/api/settings/feature-config", {"audio": changes}), done,
+            lambda error: QMessageBox.warning(self, "Volume Lock", error))
+
+    def toggle_volume_lock_feature(self):
+        self.save_volume_feature({"volumeLockFeatureEnabled": not audio_volume_lock_config(self.s.config)["featureEnabled"]})
+
+    def open_volume_lock_feature_settings(self):
+        before = volume_lock_edit_settings(self.s.config)
+        dlg = AudioVolumeLockDialog(before, self)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        updated = dlg.settings()
+        raw = dict(updated)
+        if any(before.get(key) != updated.get(key) for key in ("autoEnabled", "days", "startTime", "endTime")):
+            raw["lastScheduleEventKey"] = ""
+        self.save_volume_feature({"volumeLock": raw})
 
     def selected_sync_peers(self) -> list[dict]:
         ha = self.s.ha()
@@ -20754,79 +19354,33 @@ class SettingsDialog(QDialog):
         jarvis_save_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
         jarvis.layout().addWidget(jarvis_save_note)
 
-        device_internet = self.add_section("Device Internet", -2, 0, 1, 2)
-        device_note = QLabel("Select the Home Assistant network-access switches shown by the iPad button on the thermostat screen. Tapping the button opens individual controls for the selected devices.")
-        device_note.setWordWrap(True)
-        device_note.setFont(font(8, QFont.Bold))
-        device_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
-        device_internet.layout().addWidget(device_note)
-        device_row = QHBoxLayout()
-        device_row.setSpacing(8)
-        self.device_internet_summary = QLabel(self.device_internet_summary_text())
-        self.device_internet_summary.setWordWrap(True)
-        self.device_internet_summary.setFont(font(8, QFont.Black))
-        self.device_internet_summary.setStyleSheet("color:#c4d0e5; background:rgba(5,10,20,0.42); border:1px dashed rgba(160,180,210,0.26); border-radius:8px; padding:7px;")
-        choose_devices = RoundButton("Choose Devices", active=True, min_h=34)
-        choose_devices.setMinimumWidth(162)
-        choose_devices.clicked.connect(self.choose_device_internet_entities)
-        device_row.addWidget(self.device_internet_summary, 1)
-        device_row.addWidget(choose_devices)
-        device_internet.layout().addLayout(device_row)
-        device_status = QLabel("MULTI-SELECT   ·   CHECKED = ONLINE   ·   UNCHECKED = OFFLINE/BLOCKED")
-        device_status.setWordWrap(True)
-        device_status.setFont(font(7, QFont.Black))
-        device_status.setStyleSheet("color:#8fffd0; background:transparent; border:0;")
-        device_internet.layout().addWidget(device_status)
+        device_lockout = self.add_section("Device Lockout", -2, 2, 1, 2)
+        lock_note = QLabel("Choose lights, switches, input booleans or Alexa access switches. For each, select ON or OFF while this screen is locked. Devices are checked every 30 seconds. Unlocking restores Alexa access and releases all other devices.")
+        lock_note.setWordWrap(True)
+        lock_note.setFont(font(10, QFont.Bold))
+        device_lockout.layout().addWidget(lock_note)
+        self.device_lockout_summary = QLabel(self.device_lockout_summary_text())
+        self.device_lockout_summary.setWordWrap(True)
+        device_lockout.layout().addWidget(self.device_lockout_summary)
+        choose = RoundButton("Choose Devices", active=True, min_h=44)
+        choose.clicked.connect(self.choose_device_lockout_entities)
+        device_lockout.layout().addWidget(choose)
 
-        schedule_header = QHBoxLayout()
-        schedule_header.setSpacing(8)
-        schedule_title = QLabel("INTERNET SCHEDULES")
-        schedule_title.setFont(font(8, QFont.Black))
-        schedule_title.setStyleSheet("color:#55f0ff; background:transparent; border:0; letter-spacing:1px;")
-        add_schedule = RoundButton("+ Add Schedule", active=True, min_h=32)
-        add_schedule.setMinimumWidth(145)
-        add_schedule.clicked.connect(self.add_device_internet_schedule)
-        schedule_header.addWidget(schedule_title)
-        schedule_header.addStretch(1)
-        schedule_header.addWidget(add_schedule)
-        device_internet.layout().addLayout(schedule_header)
-
-        schedule_note = QLabel(
-            "Schedules and the iPad device list sync across all IHA thermostat screens. "
-            "Each schedule can control its own set of devices. Manual overrides remain until the next scheduled transition."
-        )
-        schedule_note.setWordWrap(True)
-        schedule_note.setFont(font(7, QFont.Bold))
-        schedule_note.setStyleSheet("color:#b7c7de; background:transparent; border:0;")
-        device_internet.layout().addWidget(schedule_note)
-        self.device_internet_schedule_rows = QVBoxLayout()
-        self.device_internet_schedule_rows.setSpacing(5)
-        device_internet.layout().addLayout(self.device_internet_schedule_rows)
-        self.refresh_device_internet_schedule_rows()
-
-        alexa_lockout = self.add_section("Alexa Lockout", -2, 2, 1, 2)
-        alexa_note = QLabel("Choose one or more Home Assistant Alexa switches this thermostat should control while its screen is locked. Each thermostat stores its own selection.")
-        alexa_note.setWordWrap(True)
-        alexa_note.setFont(font(8, QFont.Bold))
-        alexa_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
-        alexa_lockout.layout().addWidget(alexa_note)
-        alexa_row = QHBoxLayout()
-        alexa_row.setSpacing(8)
-        self.alexa_lockout_summary = QLabel(self.alexa_lockout_summary_text())
-        self.alexa_lockout_summary.setWordWrap(True)
-        self.alexa_lockout_summary.setFont(font(8, QFont.Black))
-        self.alexa_lockout_summary.setStyleSheet("color:#c4d0e5; background:rgba(5,10,20,0.42); border:1px dashed rgba(160,180,210,0.26); border-radius:8px; padding:7px;")
-        choose_alexa = RoundButton("Choose Alexa Devices", active=True, min_h=34)
-        choose_alexa.setMinimumWidth(176)
-        choose_alexa.clicked.connect(self.choose_alexa_lockout_entities)
-        alexa_row.addWidget(self.alexa_lockout_summary, 1)
-        alexa_row.addWidget(choose_alexa)
-        alexa_lockout.layout().addLayout(alexa_row)
-        alexa_status = QLabel("MULTI-SELECT   ·   LOCKED = BLOCKED   ·   UNLOCKED = UNBLOCKED")
-        alexa_status.setWordWrap(True)
-        alexa_status.setFont(font(7, QFont.Black))
-        alexa_status.setStyleSheet("color:#8fffd0; background:transparent; border:0;")
-        alexa_lockout.layout().addWidget(alexa_status)
+        volume_feature = self.add_section("Volume Lock", -2, 0, 1, 2)
+        note = QLabel("Enable this feature to show Volume Lock on the Audio screen. Disable it to hide the button and stop this panel's volume limits and schedule. Saved limits are retained.")
+        note.setWordWrap(True)
+        note.setFont(font(10, QFont.Bold))
+        volume_feature.layout().addWidget(note)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Volume Lock feature"), 1)
+        self.volume_feature_button = RoundButton("Enabled", active=True, min_h=44)
+        self.volume_feature_button.clicked.connect(self.toggle_volume_lock_feature)
+        row.addWidget(self.volume_feature_button)
+        volume_feature.layout().addLayout(row)
+        self.volume_feature_settings = RoundButton("Schedule & Limits", active=True, min_h=44)
+        self.volume_feature_settings.clicked.connect(self.open_volume_lock_feature_settings)
+        volume_feature.layout().addWidget(self.volume_feature_settings)
+        self.refresh_volume_lock_feature()
 
         auto_home = self.add_section("Auto Away / Home", 0, 0, 1, 2)
         auto_grid = self.section_grid(auto_home, 2)
@@ -22697,14 +21251,6 @@ class MainWindow(Background):
         self.sleep_button.clicked.connect(lambda: self.enter_display_sleep(manual=True))
         self.sync_button = SyncButton(self)
         self.sync_button.clicked.connect(self.toggle_sync_mode)
-        self.device_internet_button = DeviceInternetButton(self)
-        self.device_internet_button.clicked.connect(self.show_device_internet_controls)
-        self._device_internet_toggle_running = False
-        self._device_internet_refresh_running = False
-        self._device_internet_state_known = False
-        self._device_internet_blocked = False
-        self._device_internet_mixed = False
-        self._device_internet_sequence = 0
         self.intimacy_button = IntimacyHoldButton(self)
         self.intimacy_button.clicked.connect(self.toggle_intimacy_hold)
         self._intimacy_toggle_running = False
@@ -22847,10 +21393,13 @@ class MainWindow(Background):
         self.screen_lock_command_timer.setInterval(1000)
         self.screen_lock_command_timer.timeout.connect(self.refresh_screen_lock_command)
         self.screen_lock_command_timer.start()
-        self.device_internet_state_timer = QTimer(self)
-        self.device_internet_state_timer.setInterval(30000)
-        self.device_internet_state_timer.timeout.connect(self.refresh_device_internet_state)
-        self.device_internet_state_timer.start()
+        self._lockout_running = False
+        self._lockout_pending = None
+        self._alexa_lockout_sequence = 0
+        self.device_lockout_timer = QTimer(self)
+        self.device_lockout_timer.setInterval(30000)
+        self.device_lockout_timer.timeout.connect(self.check_device_lockout)
+        self.device_lockout_timer.start()
         self.reloadAllCompleted.connect(self._handle_reload_all_completed)
         self.ui_heartbeat_timer = QTimer(self)
         self.ui_heartbeat_timer.setInterval(500)
@@ -22998,7 +21547,6 @@ class MainWindow(Background):
                 # local-only and can never be remotely downgraded or bypassed.
                 QTimer.singleShot(0, self.report_screen_lock_state)
                 QTimer.singleShot(100, self.refresh_screen_lock_command)
-                QTimer.singleShot(250, self.refresh_device_internet_state)
                 if not getattr(self, "_thermal_protection_active", False):
                     self.toast.show_message("Native panel ready")
             except Exception as exc:
@@ -23039,7 +21587,7 @@ class MainWindow(Background):
                 self.sleep_button.move(sleep_x, sleep_y)
                 self.sleep_button.setVisible(not assistant_active and not getattr(self, "_display_sleeping", False))
             # Sync belongs beside the schedule manager; Intimacy Hold belongs
-            # between Fan and the sleep moon. Device Internet stays above Alarmo.
+            # between Fan and the sleep moon.
             kid_mode = self.kid_mode_active()
             show_sync = False
             if hasattr(self, "sync_button"):
@@ -23052,16 +21600,6 @@ class MainWindow(Background):
                 )
                 self.sync_button.setVisible(show_sync)
 
-            show_device_internet = False
-            if hasattr(self, "device_internet_button"):
-                show_device_internet = (
-                    not assistant_active
-                    and not getattr(self, "_display_sleeping", False)
-                    and self.current_name == "Thermostat"
-                    and bool(self.selected_device_internet_entities())
-                )
-                self.device_internet_button.setVisible(show_device_internet)
-
             show_intimacy = False
             if hasattr(self, "intimacy_button"):
                 show_intimacy = (
@@ -23072,41 +21610,6 @@ class MainWindow(Background):
                     and intimacy_hold_enabled(self.s.thermostat)
                 )
                 self.intimacy_button.setVisible(show_intimacy)
-
-            quick_controls = []
-            if show_device_internet and hasattr(self, "device_internet_button"):
-                quick_controls.append(self.device_internet_button)
-
-            if quick_controls:
-                gap = 8
-                row_height = max(button.height() for button in quick_controls)
-                row_width = sum(button.width() for button in quick_controls) + gap * (len(quick_controls) - 1)
-
-                # Anchor the floating row to the visible Alarmo card on the
-                # thermostat page so it remains aligned as the screen resizes.
-                alarm_left = max(0, self.width() - 226 - 42)
-                alarm_top = max(0, sleep_y - 164)
-                alarm_width = 226
-                try:
-                    thermostat_page = self.pages.get("Thermostat") if hasattr(self, "pages") else None
-                    alarm_card = getattr(thermostat_page, "alarm_card", None)
-                    if alarm_card is not None:
-                        alarm_pos = alarm_card.mapTo(self, QPoint(0, 0))
-                        alarm_left = alarm_pos.x()
-                        alarm_top = alarm_pos.y()
-                        alarm_width = alarm_card.width()
-                except Exception:
-                    pass
-
-                row_x = alarm_left + (alarm_width - row_width) // 2
-                row_x = max(margin, min(row_x, max(margin, self.width() - row_width - margin)))
-                row_y = max(0, alarm_top - row_height - 10)
-
-                x = row_x
-                for button in quick_controls:
-                    button.move(x, row_y + (row_height - button.height()) // 2)
-                    button.raise_()
-                    x += button.width() + gap
 
             # Sleep shield is above the normal UI, but the active assistant screen
             # is deliberately top-most so a terminal command can wake the display
@@ -23124,8 +21627,6 @@ class MainWindow(Background):
                     self.sleep_button.hide()
                 if hasattr(self, "sync_button"):
                     self.sync_button.hide()
-                if hasattr(self, "device_internet_button"):
-                    self.device_internet_button.hide()
                 if hasattr(self, "intimacy_button"):
                     self.intimacy_button.hide()
                 if hasattr(self, "assistant_overlay"):
@@ -24711,480 +23212,80 @@ class MainWindow(Background):
             return "Security lock active: alarm control only"
         return "Screen locked: temperature and alarm controls only"
 
-    def selected_device_internet_entities(self) -> list[dict]:
-        """Return the explicitly configured network-access switches for the iPad button."""
-        ha = self.s.ha()
-        raw = ha.get("deviceInternetSwitchEntitiesV1") if isinstance(ha, dict) else []
-        clean: list[dict] = []
-        seen: set[str] = set()
-        for item in raw if isinstance(raw, list) else []:
-            if not isinstance(item, dict):
-                continue
-            entity_id = str(item.get("entityId") or item.get("entity_id") or "").strip()
-            if not entity_id.startswith("switch.") or entity_id in seen:
-                continue
-            seen.add(entity_id)
-            clean.append({
-                "entityId": entity_id,
-                "name": str(item.get("name") or item.get("friendly_name") or entity_id),
-                "controlName": str(item.get("controlName") or item.get("control_name") or entity_id),
-                "state": str(item.get("state") or ""),
-            })
-        return clean
-
-    def set_device_internet_button_state(self, *, blocked: bool, mixed: bool = False, busy: bool = False):
-        self._device_internet_blocked = bool(blocked)
-        self._device_internet_mixed = bool(mixed)
-        if hasattr(self, "device_internet_button"):
-            self.device_internet_button.setState(blocked, mixed=mixed, busy=busy)
-
-    def refresh_device_internet_state(self):
-        """Refresh shared popup selection, then read actual HA switch states."""
-        if getattr(self, "_device_internet_refresh_running", False) or getattr(self, "_device_internet_toggle_running", False):
-            return
-        self._device_internet_refresh_running = True
-        fallback_entities = self.selected_device_internet_entities()
-        ha_payload = self.s.ha_payload({"domains": ["switch"]})
-
-        def worker():
-            shared = None
-            try:
-                shared_result = self.s.api.get("/api/device-internet/config")
-                shared = shared_result.get("config") if isinstance(shared_result, dict) and isinstance(shared_result.get("config"), dict) else shared_result
-            except Exception as exc:
-                trace_runtime(f"device internet shared selection refresh failed error={exc}")
-            if isinstance(shared, dict):
-                devices = [item for item in (shared.get("popupDevices") or []) if isinstance(item, dict)]
-            else:
-                devices = copy.deepcopy(fallback_entities)
-            wanted = {
-                str(item.get("entityId") or item.get("entity_id") or "").strip()
-                for item in devices
-                if str(item.get("entityId") or item.get("entity_id") or "").strip().startswith("switch.")
-            }
-            if not wanted:
-                return {"shared": shared, "devices": devices, "wanted": [], "entities": []}
-            state_result = self.s.api.post("/api/ha/entities", ha_payload, timeout=6.0)
-            return {
-                "shared": shared,
-                "devices": devices,
-                "wanted": sorted(wanted),
-                "entities": state_result.get("entities") or [],
-            }
-
-        def done(result):
-            self._device_internet_refresh_running = False
-            info = result if isinstance(result, dict) else {}
-            shared = info.get("shared") if isinstance(info.get("shared"), dict) else None
-            devices = info.get("devices") if isinstance(info.get("devices"), list) else []
-            if shared is not None:
-                ha = self.s.config.setdefault("integrations", {}).setdefault("homeAssistant", {})
-                ha["deviceInternetSwitchEntitiesV1"] = copy.deepcopy(devices)
-                ha["deviceInternetSchemaVersion"] = 2
-            wanted = [str(x) for x in (info.get("wanted") or []) if str(x)]
-            if not wanted:
-                self._device_internet_state_known = False
-                self.set_device_internet_button_state(blocked=False, mixed=False, busy=False)
-                self.position_sleep_controls()
-                return
-            rows = info.get("entities") if isinstance(info.get("entities"), list) else []
-            by_id = {
-                str(item.get("entityId") or item.get("entity_id") or ""): str(item.get("state") or "").strip().lower()
-                for item in rows if isinstance(item, dict)
-            }
-            states = [by_id.get(entity_id, "") for entity_id in wanted]
-            all_on = bool(states) and all(state == "on" for state in states)
-            all_off = bool(states) and all(state == "off" for state in states)
-            mixed = not (all_on or all_off)
-            self._device_internet_state_known = bool(all_on or all_off)
-            self.set_device_internet_button_state(blocked=all_off, mixed=mixed, busy=False)
-            self.position_sleep_controls()
-
-        def failed(error):
-            self._device_internet_refresh_running = False
-            trace_runtime(f"device internet state refresh failed error={error}")
-            self.position_sleep_controls()
-
-        self.run_async("device-internet-state", worker, done, failed)
-
-    def _apply_device_internet_entities(self, entities: list[dict], *, blocked: bool, sequence: int) -> dict:
-        """Set every selected network-access switch and verify each resulting state.
-
-        The main-screen button is active when the selected tablets are OFFLINE.
-        These Home Assistant network-access switches are inverse to that button:
-        switch OFF = internet blocked, switch ON = internet allowed.
-        """
-        # Never use toggle here. The button state is deterministic: pressing it
-        # from ONLINE requests switch.turn_off (blocked), and pressing it from
-        # OFFLINE requests switch.turn_on (internet restored).
-        action = "off" if bool(blocked) else "on"
-        results: list[dict] = []
-        for item in entities or []:
-            if sequence != int(getattr(self, "_device_internet_sequence", 0) or 0):
-                return {"stale": True, "results": results}
-            entity_id = str((item or {}).get("entityId") or (item or {}).get("entity_id") or "").strip()
-            if not entity_id.startswith("switch."):
-                continue
-            result = self._set_alexa_switch_state(entity_id, action, attempts=10)
-            results.append(result)
-            trace_runtime(
-                f"device internet entity={entity_id} requested={action} ok={bool(result.get('ok'))} "
-                f"state={result.get('state') or 'unknown'} attempts={result.get('attempts') or 0}"
-            )
-        return {"stale": False, "results": results}
-
-    def show_device_internet_controls(self):
-        if getattr(self, "navigation_locked", False):
-            self.toast.show_message(self.lock_restriction_message())
-            return
-        entities = self.selected_device_internet_entities()
-        if not entities:
-            self.position_sleep_controls()
-            return
-        dlg = DeviceInternetControlDialog(entities, self)
-        self._device_internet_dialog = dlg
-        dlg.refreshRequested.connect(lambda d=dlg: self.refresh_device_internet_dialog(d))
-        dlg.stateChangeRequested.connect(
-            lambda entity_id, internet_enabled, d=dlg: self.set_single_device_internet(d, entity_id, internet_enabled)
-        )
-        dlg.exec_()
-        if getattr(self, "_device_internet_dialog", None) is dlg:
-            self._device_internet_dialog = None
-        QTimer.singleShot(0, self.refresh_device_internet_state)
-
-    def refresh_device_internet_dialog(self, dialog: DeviceInternetControlDialog):
-        """Refresh the per-device popup from actual Home Assistant switch states."""
-        if dialog is None:
-            return
-        entities = self.selected_device_internet_entities()
-        wanted = {str(item.get("entityId") or "") for item in entities}
-        payload = self.s.ha_payload({"domains": ["switch"]})
-
-        def done(result):
-            try:
-                if not dialog.isVisible():
-                    return
-                rows = result.get("entities") if isinstance(result, dict) else []
-                by_id = {
-                    str(item.get("entityId") or item.get("entity_id") or ""): str(item.get("state") or "").strip().lower()
-                    for item in rows if isinstance(item, dict)
-                }
-                dialog.set_states({entity_id: by_id.get(entity_id, "") for entity_id in wanted})
-            except RuntimeError:
-                return
-
-        def failed(error):
-            trace_runtime(f"device internet popup refresh failed error={error}")
-            try:
-                if dialog.isVisible():
-                    dialog.set_states({entity_id: "" for entity_id in wanted})
-            except RuntimeError:
-                return
-
-        self.run_async(
-            "device-internet-popup-state",
-            lambda: self.s.api.post("/api/ha/entities", payload, timeout=6.0),
-            done,
-            failed,
-        )
-
-    def set_single_device_internet(self, dialog: DeviceInternetControlDialog, entity_id: str, internet_enabled: bool):
-        """Apply one row from the device popup without changing the other selected devices."""
-        entity_id = str(entity_id or "").strip()
-        if not entity_id.startswith("switch."):
-            return
-        action = "on" if bool(internet_enabled) else "off"
-        try:
-            dialog.set_entity_state(entity_id, action, busy=True)
-        except RuntimeError:
-            return
-
-        def worker():
-            return self._set_alexa_switch_state(entity_id, action, attempts=10)
-
-        def done(result):
-            info = result if isinstance(result, dict) else {}
-            ok = bool(info.get("ok"))
-            state = str(info.get("state") or "").strip().lower()
-            try:
-                if dialog.isVisible():
-                    if ok:
-                        dialog.set_entity_state(entity_id, state or action, busy=False)
-                    else:
-                        dialog.set_entity_error(entity_id)
-            except RuntimeError:
-                pass
-            if not ok:
-                self.toast.show_message("Device internet change failed", 2800)
-                QTimer.singleShot(150, lambda d=dialog: self.refresh_device_internet_dialog(d))
-            QTimer.singleShot(0, self.refresh_device_internet_state)
-
-        def failed(error):
-            trace_runtime(f"device internet single toggle failed entity={entity_id} error={error}")
-            try:
-                if dialog.isVisible():
-                    dialog.set_entity_error(entity_id)
-            except RuntimeError:
-                pass
-            self.toast.show_message("Device internet change failed", 2800)
-            QTimer.singleShot(150, lambda d=dialog: self.refresh_device_internet_dialog(d))
-            QTimer.singleShot(0, self.refresh_device_internet_state)
-
-        self.run_async(f"device-internet-{entity_id}", worker, done, failed)
-
-
-    def toggle_device_internet(self):
-        if getattr(self, "navigation_locked", False):
-            self.toast.show_message(self.lock_restriction_message())
-            return
-        if getattr(self, "_device_internet_toggle_running", False):
-            return
-        entities = self.selected_device_internet_entities()
-        if not entities:
-            self.position_sleep_controls()
-            return
-
-        # The iPad button's ON/active state means OFFLINE/BLOCKED. Therefore a tap
-        # while the selected switches are ON (internet allowed) must send them OFF.
-        # If state is mixed/unknown, normalize everything to OFFLINE/BLOCKED first.
-        currently_offline = bool(getattr(self, "_device_internet_blocked", False)) and not bool(getattr(self, "_device_internet_mixed", False))
-        target_blocked = not currently_offline
-        self._device_internet_toggle_running = True
-        self._device_internet_sequence = int(getattr(self, "_device_internet_sequence", 0) or 0) + 1
-        sequence = self._device_internet_sequence
-        self.set_device_internet_button_state(
-            blocked=bool(getattr(self, "_device_internet_blocked", False)),
-            mixed=bool(getattr(self, "_device_internet_mixed", False)),
-            busy=True,
-        )
-        if not hasattr(self, "_device_internet_apply_lock"):
-            self._device_internet_apply_lock = threading.Lock()
-        apply_lock = self._device_internet_apply_lock
-
-        def worker():
-            with apply_lock:
-                if sequence != int(getattr(self, "_device_internet_sequence", 0) or 0):
-                    return {"stale": True, "results": []}
-                return self._apply_device_internet_entities(entities, blocked=target_blocked, sequence=sequence)
-
-        def done(result):
-            self._device_internet_toggle_running = False
-            info = result if isinstance(result, dict) else {}
-            if info.get("stale"):
-                self.refresh_device_internet_state()
-                return
-            results = [item for item in (info.get("results") or []) if isinstance(item, dict)]
-            failures = [item for item in results if not bool(item.get("ok"))]
-            if failures or len(results) != len(entities):
-                self.toast.show_message("Device internet change was incomplete; checking actual states", 3200)
-                QTimer.singleShot(150, self.refresh_device_internet_state)
-                return
-            self._device_internet_state_known = True
-            self.set_device_internet_button_state(blocked=target_blocked, mixed=False, busy=False)
-            count = len(results)
-            if target_blocked:
-                self.toast.show_message(f"Internet disabled for {count} device{'s' if count != 1 else ''}")
-            else:
-                self.toast.show_message(f"Internet restored for {count} device{'s' if count != 1 else ''}")
-
-        def failed(error):
-            self._device_internet_toggle_running = False
-            self.set_device_internet_button_state(
-                blocked=bool(getattr(self, "_device_internet_blocked", False)),
-                mixed=bool(getattr(self, "_device_internet_mixed", False)),
-                busy=False,
-            )
-            self.toast.show_message(f"Device internet change failed: {error}", 3500)
-            QTimer.singleShot(150, self.refresh_device_internet_state)
-
-        self.run_async("device-internet-toggle", worker, done, failed)
-
-
-    def selected_alexa_lockout_entities(self) -> list[dict]:
-        """Return this panel's configured Alexa network-access controls."""
-        ha = self.s.ha()
-        raw = ha.get("alexaLockoutSwitchEntitiesV2") if isinstance(ha, dict) else []
-        clean: list[dict] = []
-        seen: set[str] = set()
-        for item in raw if isinstance(raw, list) else []:
-            if not isinstance(item, dict):
-                continue
-            entity_id = str(item.get("entityId") or item.get("entity_id") or "").strip()
-            if not entity_id.startswith("switch.") or entity_id in seen:
-                continue
-            seen.add(entity_id)
-            clean.append({
-                "alexaDeviceId": str(item.get("alexaDeviceId") or item.get("alexa_device_id") or ""),
-                "entityId": entity_id,
-                "name": str(item.get("name") or item.get("friendly_name") or entity_id),
-                "controlName": str(item.get("controlName") or item.get("control_name") or entity_id),
-            })
-        return clean
-
-    def _set_alexa_switch_state(self, entity_id: str, action: str, *, attempts: int = 3) -> dict:
-        """Set one network-access switch once, then wait for HA to confirm it.
-
-        UniFi-backed switch entities can lag behind an accepted service call by a
-        few seconds. Re-sending turn_on/turn_off and checking only the immediate
-        response caused successful changes to be reported as failures. Keep the
-        command idempotent and poll the one live entity until the state catches up.
-        """
-        entity_id = str(entity_id or "").strip()
-        action = str(action or "").strip().lower()
-        if not entity_id.startswith("switch.") or action not in {"on", "off"}:
-            raise ValueError("Invalid Alexa lockout switch request")
-
-        checks = max(1, int(attempts))
-        command_payload = self.s.ha_payload({"entityId": entity_id, "action": action})
-        last_result: dict = {}
-        last_state = ""
-        last_error = ""
-
-        # Send the requested state exactly once. A timeout here is not necessarily
-        # proof that HA rejected the service call, so verification still runs.
-        try:
-            result = self.s.api.post("/api/ha/audio/switch/action", command_payload, timeout=5.0)
-            last_result = result if isinstance(result, dict) else {}
-            control = last_result.get("control") if isinstance(last_result.get("control"), dict) else {}
-            last_state = str(control.get("state") or "").strip().lower()
-            if last_state == action:
-                return {"entityId": entity_id, "ok": True, "state": last_state, "attempts": 1}
-            last_error = f"Home Assistant initially reported state {last_state or 'unknown'}"
-        except Exception as exc:
-            last_error = str(exc)
-
-        state_payload = self.s.ha_payload({"entityId": entity_id})
-        for check in range(checks):
-            # Give UniFi/Home Assistant a moment to publish the resulting entity
-            # state before the first verification read.
-            time.sleep(0.65 if check == 0 else 0.55)
-            try:
-                state_result = self.s.api.post("/api/ha/entity/state", state_payload, timeout=4.0)
-                entity = state_result.get("entity") if isinstance(state_result, dict) else {}
-                last_state = str((entity or {}).get("state") or "").strip().lower()
-                if last_state == action:
-                    return {"entityId": entity_id, "ok": True, "state": last_state, "attempts": check + 2}
-                last_error = f"Home Assistant reported state {last_state or 'unknown'}"
-            except Exception as exc:
-                last_error = str(exc)
-
-        return {
-            "entityId": entity_id,
-            "ok": False,
-            "state": last_state,
-            "attempts": checks + 1,
-            "error": last_error or "Could not verify requested switch state",
-            "result": last_result,
-        }
-
-    def _apply_alexa_entities(self, entities: list[dict], *, locked: bool, sequence: int | None = None) -> dict:
-        """Apply lock state to an explicit entity list. OFF blocks UniFi clients; ON unblocks."""
-        action = "off" if bool(locked) else "on"
-        results: list[dict] = []
-        for item in entities or []:
-            if sequence is not None and sequence != int(getattr(self, "_alexa_lockout_sequence", 0) or 0):
-                return {"stale": True, "results": results}
-            entity_id = str((item or {}).get("entityId") or (item or {}).get("entity_id") or "").strip()
-            if not entity_id.startswith("switch."):
-                continue
-            result = self._set_alexa_switch_state(entity_id, action, attempts=3)
-            results.append(result)
-            trace_runtime(
-                f"alexa lockout entity={entity_id} requested={action} ok={bool(result.get('ok'))} "
-                f"state={result.get('state') or 'unknown'} attempts={result.get('attempts') or 0}"
-            )
-        return {"stale": False, "results": results}
+    def selected_device_lockout_entities(self):
+        return lockout_records(self.s.ha())
 
     def migrate_alexa_lockout_config(self):
-        """Reset legacy Alexa selections once so only explicit current-panel choices are controlled."""
-        integrations = self.s.config.setdefault("integrations", {})
-        ha = integrations.setdefault("homeAssistant", {})
-        if not isinstance(ha, dict):
+        """Existing explicit V2 selections are kept; no destructive migration."""
+        # Restore only existing Alexa devices following an unlocked restart.
+        QTimer.singleShot(350, lambda: self.apply_alexa_lockout_state(bool(self.navigation_locked)))
+
+    def check_device_lockout(self):
+        if getattr(self, "_lockout_running", False):
             return
-
-        try:
-            schema = int(ha.get("alexaLockoutSchemaVersion") or 0)
-        except (TypeError, ValueError):
-            schema = 0
-
-        if schema >= 2:
-            # The native UI always starts unlocked after a restart/update. Reconcile
-            # the selected switches to that state so a previous crash cannot strand
-            # an Echo in UniFi's blocked state.
-            QTimer.singleShot(350, lambda: self.apply_alexa_lockout_state(False))
-            return
-
-        legacy_raw = ha.get("alexaLockoutEntities")
-        legacy: list[dict] = []
-        seen: set[str] = set()
-        for item in legacy_raw if isinstance(legacy_raw, list) else []:
-            if not isinstance(item, dict):
-                continue
-            entity_id = str(item.get("entityId") or item.get("entity_id") or "").strip()
-            if not entity_id.startswith("switch.") or entity_id in seen:
-                continue
-            seen.add(entity_id)
-            legacy.append({"entityId": entity_id})
-
-        # Start the corrected implementation with a clean, per-panel selection.
-        # This prevents entities automatically carried forward from 16.45-16.48
-        # from being controlled on screens where the user did not select them now.
-        ha["alexaLockoutSwitchEntitiesV2"] = []
-        ha["alexaLockoutSchemaVersion"] = 2
-        ha.pop("alexaLockoutEntities", None)
-        snapshot = copy.deepcopy(self.s.config)
-
-        def worker():
-            # Do not operate any legacy switch during migration. Older builds
-            # could have saved arbitrary Alexa-named helper switches, so changing
-            # them automatically would risk affecting devices this panel no longer
-            # owns. The corrected selection starts empty and only explicit V2
-            # selections are controlled from this point forward.
-            saved = self.s.api.save_config(snapshot)
-            return {"saved": saved}
-
-        def done(result):
-            record = result.get("saved") if isinstance(result, dict) else None
-            if isinstance(record, dict):
-                self.s.config = record.get("config") or self.s.config
-            trace_runtime(f"alexa lockout migration complete legacy_cleared={len(legacy)}")
-
-        self.run_async(
-            "alexa-lockout-migrate",
-            worker,
-            done,
-            lambda error: trace_runtime(f"alexa lockout migration failed error={error}"),
-        )
+        if self.navigation_locked:
+            self.apply_alexa_lockout_state(True)
+        elif getattr(self, "_lockout_restore_pending", set()):
+            self._alexa_lockout_sequence += 1
+            self._lockout_pending = (False, self._alexa_lockout_sequence)
+            self._start_device_lockout_pass()
 
     def apply_alexa_lockout_state(self, locked: bool):
-        """Block/unblock only the Alexa switches explicitly selected on this panel.
-
-        Home Assistant's UniFi client-access switch is ON when network access is
-        allowed and OFF when the client is blocked. Therefore screen LOCKED sends
-        turn_off, and screen UNLOCKED sends turn_on.
+        """Apply current on/off targets immediately and every 30 seconds while locked.
+        The legacy method name is retained for existing call sites.
         """
-        entities = self.selected_alexa_lockout_entities()
-        if not entities:
-            return
-
-        self._alexa_lockout_sequence = int(getattr(self, "_alexa_lockout_sequence", 0) or 0) + 1
+        self._alexa_lockout_sequence = int(getattr(self, "_alexa_lockout_sequence", 0)) + 1
         sequence = self._alexa_lockout_sequence
-        if not hasattr(self, "_alexa_lockout_apply_lock"):
-            self._alexa_lockout_apply_lock = threading.Lock()
-        apply_lock = self._alexa_lockout_apply_lock
+        self._lockout_restore_pending = set() if locked else {
+            item["entityId"] for item in self.selected_device_lockout_entities() if item.get("alexa")
+        }
+        self._lockout_pending = (bool(locked), sequence)
+        self._start_device_lockout_pass()
 
+    def _start_device_lockout_pass(self):
+        if getattr(self, "_lockout_running", False) or self._lockout_pending is None:
+            return
+        locked, sequence = self._lockout_pending
+        self._lockout_pending = None
+        entities = self.selected_device_lockout_entities()
+        targets = [(item["entityId"], item["lockedState"] if locked else "on")
+                   for item in entities if locked or (
+                       item.get("alexa") and item["entityId"] in getattr(self, "_lockout_restore_pending", set())
+                   )]
+        if not targets:
+            return
+        self._lockout_running = True
         def worker():
-            with apply_lock:
-                if sequence != int(getattr(self, "_alexa_lockout_sequence", 0) or 0):
-                    return {"stale": True, "results": []}
-                return self._apply_alexa_entities(entities, locked=bool(locked), sequence=sequence)
-
-        self.run_async(
-            "alexa-lockout",
-            worker,
-            lambda _result: None,
-            lambda error: trace_runtime(f"alexa lockout apply failed error={error}"),
-        )
+            completed = set()
+            for eid, target in targets:
+                if sequence != self._alexa_lockout_sequence:
+                    break
+                try:
+                    state = self.s.api.post("/api/ha/entity/state", self.s.ha_payload({"entityId": eid}), timeout=5.0)
+                    current = str((state.get("entity") or {}).get("state") or "").lower()
+                    # Do not energize or toggle an unavailable/unknown device.
+                    if current == target:
+                        completed.add(eid)
+                        continue
+                    if current not in ("on", "off"):
+                        continue
+                    if sequence != self._alexa_lockout_sequence:
+                        break
+                    result = self.s.api.post("/api/ha/device-lockout/action",
+                        self.s.ha_payload({"entityId": eid, "action": target}), timeout=5.0)
+                    control = result.get("control") or {}
+                    if control.get("state") == target or control.get("blockedByThermostat"):
+                        completed.add(eid)
+                    trace_runtime(f"device lockout entity={eid} target={target} result={control.get('state', 'unknown')}")
+                except Exception as exc:
+                    trace_runtime(f"device lockout check failed entity={eid}: {exc}")
+            return completed
+        def finish(result):
+            if not locked and sequence == self._alexa_lockout_sequence and isinstance(result, set):
+                self._lockout_restore_pending.difference_update(result)
+            self._lockout_running = False
+            self._start_device_lockout_pass()
+        self.run_async("device-lockout", worker, finish, finish)
 
     def report_screen_lock_state(self):
         """Mirror the existing native lock state to the local backend."""
@@ -25261,7 +23362,6 @@ class MainWindow(Background):
         self.header.set_locked(self.navigation_locked, self.security_lock_active)
         self.sleep_button.setEnabled(not self.navigation_locked)
         self.sync_button.setEnabled(not self.navigation_locked)
-        self.device_internet_button.setEnabled(not self.navigation_locked)
         self.intimacy_button.setEnabled(not self.navigation_locked)
 
         thermostat_page = self.pages.get("Thermostat")
@@ -25271,8 +23371,7 @@ class MainWindow(Background):
         # Report only after the existing lock state and permitted controls have
         # been applied locally. Failure here never changes or blocks the UI lock.
         self.report_screen_lock_state()
-        # Apply this panel's configured Alexa network/device lockouts in parallel.
-        # These are ordinary HA switches, so Alexa discovery is never touched.
+        # Apply this panel's selected device targets after changing lock state.
         self.apply_alexa_lockout_state(self.navigation_locked)
 
         if self.navigation_locked:
@@ -25340,10 +23439,11 @@ class MainWindow(Background):
 
     def _handle_main_async_completed(self, info: object):
         data = info if isinstance(info, dict) else {}
-        callbacks = self._main_async_jobs.pop(str(data.get("id") or ""), None)
+        job_id = str(data.get("id") or "")
+        callbacks = self._main_async_jobs.pop(job_id, None)
         if not callbacks:
             return
-        if getattr(self, "_thermal_protection_active", False):
+        if getattr(self, "_thermal_protection_active", False) and not job_id.startswith("device-lockout-"):
             self.position_sleep_controls()
             return
         on_success, on_error = callbacks
@@ -25724,7 +23824,6 @@ class MainWindow(Background):
         self.sync_runtime_only()
         self.update_sync_button_state()
         self.position_sleep_controls()
-        QTimer.singleShot(0, self.refresh_device_internet_state)
         self._update_screen_motion_poll_interval()
         QTimer.singleShot(0, self.refresh_screen_motion_status)
         errors = [str(item) for item in (data.get("errors") or []) if str(item)]

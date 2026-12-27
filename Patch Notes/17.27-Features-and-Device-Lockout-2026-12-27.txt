@@ -1,0 +1,65 @@
+IHA SMART THERMOSTAT - v17.27
+December 27, 2026
+Base: v17.26 (Smart-Thermostat-Development(10).zip)
+
+FEATURES
+- Comfort Setup > Features > Volume Lock: enable/disable the optional
+  feature, and open its existing Schedule & Limits controls.
+- OFF hides the Audio-screen Volume Lock button and stops this panel's
+  schedule, volume ceiling, forced-off controls and shared-lock processing.
+  Saved Volume Lock settings are retained. Existing units default to enabled
+  to preserve their previous behavior. Other enabled panels linked to the
+  same Home Assistant media player can still enforce their shared lock.
+- The existing Audio-screen button is available when enabled; tap toggles
+  manual lock and a two-second hold is still a shortcut to Schedule & Limits.
+
+HOME ASSISTANT
+- Retired Device Internet: removed its menu, iPad/device button, picker, dialog,
+  schedule editor, runtime scheduler, peer synchronization, and active
+  config endpoints. Old JSON values and device-internet-config.json remain
+  untouched for backup compatibility. Retired endpoints respond HTTP 410.
+  This does not change the current state of a previously scheduled device.
+  Update every panel: an older panel may still run its legacy schedule.
+- Renamed Alexa Lockout to Device Lockout with searchable multi-select
+  lights, switches and input booleans, including the original Alexa-named
+  switches. Set the desired ON/OFF state independently for each selection.
+- At lock, check each selected entity and correct mismatches. Recheck every
+  30 seconds while locked; slow HA operations do not overlap. On unlock,
+  regular devices are released in their last state, and Alexa access switches
+  restore ON (retry temporarily unavailable switches until restored).
+- Unavailable/unknown entities are skipped rather than blindly operated.
+  Configured local external heating, cooling and fan outputs are protected.
+  Avoid choosing any device relied on for safety-critical equipment.
+- Circled information buttons describe this behavior; popups reserve enough
+  height for wrapped content. Temporary browser portal removes the obsolete
+  controls and directs Device Lockout/Volume Lock edits to the touchscreen.
+
+CONFIGURATION COMPATIBILITY
+- No default JSON, runtime data, credentials, or existing assignments are
+  included in this patch. Existing Alexa V2 switch records retain their
+  metadata and key; missing lockedState defaults to OFF. Generic lockout
+  selections use an additive homeAssistant.deviceLockoutEntitiesV1 list.
+- audio.volumeLockFeatureEnabled is additive, defaults to true if absent.
+- Feature saves use local-only targeted writes, guarding against stale or
+  unrelated full-config saves clearing the new settings.
+- Existing thermostat settings, Home Assistant connection, screen settings,
+  device assignments, and two-second hold gestures remain intact.
+
+INSTALL
+- Back up configuration and installed app files first.
+- Extract this changed-files-only ZIP into the existing application root
+  (VERSION, server.py and native_app/ must be at their original paths).
+- Restart smart-thermostat-backend.service and smart-thermostat-native.service.
+- Verify version, Device Lockout selections, Volume Lock visibility, and
+  lock/unlock on one unit before updating the remaining units.
+- If using a retired Device Internet schedule, it will no longer change
+  switch states on updated panels. Adjust those devices in Home Assistant
+  if needed; no automatic bulk restore is performed.
+
+VALIDATION
+- 93 automated tests: existing 84 regression tests plus 9 targeted cases,
+  covering legacy Alexa settings, new entity types/state persistence, empty
+  selection, stale-save safety, blocked HVAC outputs, device correction,
+  unlock release, 30-second timer and disabled Volume Lock.
+- Offline native Qt screenshots verified; no live HA or physical equipment
+  was operated during testing.

@@ -48,7 +48,6 @@ class ComfortSetupNavigationTests(unittest.TestCase):
             "limits": {"heat": {"min": 61, "max": 78}, "cool": {"min": 66, "max": 81}},
         })
         self.patches = [
-            patch.object(native.SettingsDialog, "load_device_internet_shared_config", lambda *_: None),
             patch.object(native.SettingsDialog, "refresh_source_temp_sensors", lambda *_args, **_kw: None),
             patch.object(native, "fit_dialog_to_available_screen", lambda dialog, margin=0: dialog.resize(1280 - margin*2, 800 - margin*2)),
         ]
@@ -64,7 +63,6 @@ class ComfortSetupNavigationTests(unittest.TestCase):
         self.errors = []
 
     def cleanup_dialog(self):
-        self.dialog.device_internet_shared_refresh_timer.stop()
         self.dialog.source_temp_refresh_timer.stop()
         self.dialog._settings_save_timer.stop()
         self.dialog.hide()
