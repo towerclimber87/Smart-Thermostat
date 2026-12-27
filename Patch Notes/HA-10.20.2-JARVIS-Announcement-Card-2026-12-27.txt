@@ -1,0 +1,83 @@
+Home Assistant integration update — 10.20.2
+2026-12-27
+
+Extract this outer patch ZIP directly into the Smart-Thermostat-Development
+repository root and overwrite matching files. Do not extract the nested
+Supporting/iha.zip into the GitHub root.
+
+This patch changes only the bundled Home Assistant integration and its
+documentation. The wall-panel VERSION file and all wall-panel software
+are deliberately unchanged.
+
+# IHA Smart Thermostat 10.20.2 — 2026-12-27
+
+## JARVIS Announcement dashboard card
+- Embedded the announcement card under the IHA custom component. No separate
+  Home Assistant www installation, HACS package, or extra helper is required.
+- The component serves its own frontend files and automatically registers the
+  versioned card resource in normal (storage-managed) Lovelace dashboards.
+- Upgrades an existing standalone IHA card resource in place and avoids
+  duplicate versions. Unrelated dashboard resources are left unchanged.
+- Automatically lists configured IHA thermostats by their existing JARVIS
+  Volume sensor attributes rather than hard-coding names and config-entry IDs.
+- Multiline message, send button, empty-message validation, in-progress
+  lockout, submission feedback, and retry-safe error handling.
+- Uses the existing iha.jarvis_announcement action and the selected panel's
+  existing TTS, display and audio settings.
+
+## Install / update
+1. Put this iha.zip into the same GitHub/release location as your previous
+   IHA package. The archive retains the original top-level iha/ directory.
+   On HA, the resulting directory is /config/custom_components/iha/.
+2. Restart Home Assistant once to load integration 10.20.2.
+3. Refresh the HA browser page. Edit the desired dashboard and choose
+   Add card > IHA JARVIS Announcement. If the picker does not show it,
+   choose Manual and paste:
+
+   ```yaml
+   type: custom:iha-jarvis-announcement-card
+   title: JARVIS Announcement
+   language: en
+   ```
+
+4. Save the dashboard. Choose a thermostat, enter a message, then select Send
+   announcement. The card reports successful action submission, not independent
+   confirmation that audio finished or the screen displayed the message.
+
+The card is not automatically placed into any dashboard: placement is left
+to the user. No existing dashboards or automations are rewritten.
+
+## YAML-managed resources only
+If the installation explicitly uses `lovelace.resource_mode: yaml`, Lovelace
+does not allow automatic resource registration in its read-only collection.
+Add the following entry to the existing `lovelace.resources` list (preserve
+other resources), then reload resources:
+
+```yaml
+- url: /iha_dashboard/iha-jarvis-announcement-card.js?v=10.20.2
+  type: module
+```
+
+The same URL is available under Settings > Dashboards > Resources as a manual
+fallback if automatic registration fails in storage mode. No file needs to be
+copied elsewhere. Do not also load the old standalone /local/ card URL.
+
+## Compatibility
+- Existing IHA 10.20.1 thermostat entities, services, storage and automations
+  are unchanged. No wall-panel software update is needed.
+- UI registration is optional; a registration failure logs an error and does
+  not block the existing thermostat integration or JARVIS actions.
+- The resource remains registered across individual thermostat reloads. If
+  uninstalling IHA entirely, remove the card and its resource from dashboards.
+- Home Assistant dashboard resource registration uses the Lovelace storage
+  collection API; live HA installation has not been exercised in this build.
+
+## Validation
+- All Python integration modules parsed; JavaScript syntax and manifest passed.
+- Mocked HA registration tests passed for first install, lazy-loaded resource
+  collection, existing unrelated resources, repeated setup, legacy-resource
+  migration, duplicate cleanup, YAML mode, recovery mode, and failure
+  isolation.
+- Mocked card tests passed for thermostat discovery, exact announcement
+  action payload, validation, duplicate-submit protection, and retry behavior.
+- This is not a live Home Assistant or physical-screen test.

@@ -1,6 +1,10 @@
-## Current bundled IHA integration (10.20.1)
+## Current bundled IHA integration (10.20.2)
 
-The included `Supporting/iha.zip` currently contains IHA integration version **10.20.1**. Install/merge this package into Home Assistant's existing `/config/custom_components/iha/` directory and restart Home Assistant after updating.
+The included `Supporting/iha.zip` contains IHA integration version **10.20.2**. Install/merge this package into Home Assistant's existing `/config/custom_components/iha/` directory and restart Home Assistant after updating.
+
+## JARVIS Announcement dashboard card (10.20.2)
+
+IHA now includes a dashboard announcement card with automatic thermostat discovery, multiline message entry, and a Send button. Its frontend is bundled inside the custom component and registers automatically for standard storage-managed dashboards. No separate `/config/www` file is needed. After updating Home Assistant and refreshing the browser, add **IHA JARVIS Announcement** to the desired dashboard. YAML-managed resources require the resource URL documented in the integration's patch notes. The thermostat application version is unchanged.
 
 
 
