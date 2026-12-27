@@ -107,6 +107,7 @@ def install_crash_logging():
         trace_runtime(f"Crash logging unavailable: {exc}")
 
 
+from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QPainter, QPen, QBrush, QLinearGradient, QPainterPath, QPolygonF, QRadialGradient, QPixmap
 from PyQt5.QtWidgets import (
@@ -137,6 +138,7 @@ from PyQt5.QtWidgets import (
 )
 
 from api import ApiClient, ApiError
+from settings_help import GROUPS as SETTINGS_GROUPS, CONTROLS as SETTINGS_HELP_CONTROLS, section_title, section_description, help_content
 from theme import T, SLIDER_H, button_style, font, slider_style, current_theme, original_theme, normalize_theme, set_ui_theme, themed_stylesheet, themed_font, refresh_themed_widget
 from widgets import (
     Background,
@@ -17085,21 +17087,20 @@ class SettingsDialog(QDialog):
         """)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(5, 4, 5, 5)
-        root.setSpacing(3)
+        root.setContentsMargins(20, 16, 20, 18)
+        root.setSpacing(12)
 
         header = QHBoxLayout()
-        header.setSpacing(5)
-        title = QLabel("<span style='color:#46e8ff; letter-spacing:2px; font-size:8px; font-weight:900'>PANEL SETTINGS</span><br><span style='font-size:20px; font-weight:1000; color:#ffffff'>Comfort Setup</span>")
-        title.setTextFormat(Qt.RichText)
-        title.setMinimumHeight(34)
-        title.setMaximumHeight(38)
+        header.setSpacing(9)
+        title = QLabel("Comfort Setup")
+        title.setFont(font(25, QFont.Black))
+        title.setStyleSheet("color:#ffffff; background:transparent; border:0;")
         header.addWidget(title)
         header.addStretch(1)
-        self.hardware = RoundButton("Hardware", active=True, min_h=32)
-        self.history = RoundButton("History", active=True, min_h=32)
-        self.bottom_save = RoundButton("Save Settings", active=True, min_h=32)
-        self.done = RoundButton("Done", active=True, min_h=32)
+        self.hardware = RoundButton("Hardware", active=False, min_h=44)
+        self.history = RoundButton("History", active=False, min_h=44)
+        self.bottom_save = RoundButton("Save Settings", active=True, min_h=44)
+        self.done = RoundButton("Done", active=True, min_h=44)
         self.hardware.setMinimumWidth(110)
         self.history.setMinimumWidth(96)
         self.bottom_save.setMinimumWidth(142)
@@ -17110,9 +17111,10 @@ class SettingsDialog(QDialog):
         header.addWidget(self.done)
         root.addLayout(header)
 
-        section_hint = QLabel("Tap a section to view and edit its settings.")
-        section_hint.setFont(font(9, QFont.Bold))
-        section_hint.setStyleSheet("color:#9fb0c8; background:transparent; border:0; padding:1px 3px 4px 3px;")
+        section_hint = QLabel("Choose what you want to configure. Tap a circled i for an explanation.")
+        section_hint.setFont(font(12, QFont.Bold))
+        section_hint.setWordWrap(True)
+        section_hint.setStyleSheet("color:#c5d4d6; background:transparent; border:0; padding:2px 3px 6px 3px;")
         root.addWidget(section_hint)
 
         scroll = QScrollArea()
@@ -17123,8 +17125,8 @@ class SettingsDialog(QDialog):
         body.setStyleSheet("background:transparent;")
         scroll.viewport().setStyleSheet("background:transparent;")
         self.grid = QGridLayout(body)
-        self.grid.setSpacing(8)
-        self.grid.setContentsMargins(4, 2, 4, 6)
+        self.grid.setSpacing(12)
+        self.grid.setContentsMargins(2, 2, 2, 6)
         for col in range(4):
             self.grid.setColumnStretch(col, 1)
         scroll.setWidget(body)
@@ -17363,7 +17365,7 @@ class SettingsDialog(QDialog):
         meta = self.value_control_widgets.get(key) or {}
         panel = meta.get("panel")
         val = meta.get("value")
-        if not panel or not val:
+        if not panel or not val or sip.isdeleted(panel) or sip.isdeleted(val):
             return
         seq = int(meta.get("popSeq") or 0) + 1
         meta["popSeq"] = seq
@@ -17379,9 +17381,10 @@ class SettingsDialog(QDialog):
             return
         panel = meta.get("panel")
         val = meta.get("value")
-        if panel:
+        # Delayed feedback can outlive the settings dialog after Done.
+        if panel and not sip.isdeleted(panel):
             panel.setStyleSheet(self.value_control_style(False))
-        if val:
+        if val and not sip.isdeleted(val):
             val.setFont(font(11, QFont.Black))
             val.setStyleSheet("color:#ffffff; background:transparent; border:0;")
             val.repaint()
@@ -17393,28 +17396,30 @@ class SettingsDialog(QDialog):
 
     def value_control(self, key: str, label: str, value, low=None, high=None, suffix="°") -> QFrame:
         panel = QFrame()
-        panel.setMinimumHeight(44)
-        panel.setMaximumHeight(50)
+        panel.setMinimumHeight(58)
+        panel.setMaximumHeight(72)
         panel.setStyleSheet(self.value_control_style(False))
         lay = QHBoxLayout(panel)
         lay.setContentsMargins(7, 4, 7, 4)
         lay.setSpacing(6)
         lab = QLabel(label)
-        lab.setFont(font(8, QFont.Black))
+        lab.setFont(font(10, QFont.Bold))
         lab.setStyleSheet("color:#e7efff; background:transparent; border:0;")
-        lab.setWordWrap(False)
-        minus = RoundButton("−", min_h=34)
-        minus.setFixedSize(40, 34)
+        lab.setWordWrap(True)
+        minus = RoundButton("−", min_h=40)
+        minus.setFixedSize(42, 40)
         minus.setFont(font(13, QFont.Black))
         val = QLabel(str(value) + suffix)
         val.setAlignment(Qt.AlignCenter)
         val.setMinimumWidth(56)
         val.setFont(font(11, QFont.Black))
         val.setStyleSheet("color:#ffffff; background:transparent; border:0;")
-        plus = RoundButton("+", min_h=34)
-        plus.setFixedSize(40, 34)
+        plus = RoundButton("+", min_h=40)
+        plus.setFixedSize(42, 40)
         plus.setFont(font(13, QFont.Black))
         lay.addWidget(lab, 1)
+        if key in SETTINGS_HELP_CONTROLS:
+            lay.addWidget(self.setting_info_button(key))
         lay.addWidget(minus)
         lay.addWidget(val)
         lay.addWidget(plus)
@@ -17441,31 +17446,92 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.value_control(key, label, value, low, high, suffix), row, col, 1, colspan)
 
     def section_description(self, title: str) -> str:
-        descriptions = {
-            "Auto Away / Home": "Away temperatures and the people used for occupancy changes",
-            "Range": "Minimum and maximum heating and cooling setpoints",
-            "Safety / Mode Switches": "Safety limits, seasonal thresholds, and heat/cool lockouts",
-            "Changeover / Fan": "Mode-change delays, fan run-on time, and fan operation",
-            "Temperature Differential": "Degrees past the setpoint before heating or cooling restarts",
-            "Minimum Runtime": "Minimum equipment on-time and off-time for each cycle",
-            "Internal / External Sources": "Choose sources and configure both onboard temperature sensors",
-            "Outside Temperature": "Home Assistant source for outdoor temperature and weather",
-            "Sync": "Thermostat control syncing and one-time room setup copying",
-            "Intimacy Hold": "Temperature used by the six-hour two-person hold button",
-            "Person Tracking": "People displayed on the main thermostat screen",
-            "Doors / Comfort Pause": "Door sensor and delay before heating or cooling pauses",
-            "Security Codes": "Alarm disarm and settings-access PINs",
-            "Thermostat Unit": "The name used to identify this thermostat",
-            "Screen Settings": "Rotation, compact auto on/off, and automatic brightness rules",
-            "Audio Settings": "Create media-player groups and configure Audio-page controls",
-            "Jarvis": "Home Assistant speech volume, response, and screen-display controls",
-            "Device Internet": "Choose device network-access switches for the main-screen iPad button",
-            "Alexa Lockout": "Choose which Alexa devices are blocked while this screen is locked",
-            "Family Center Application": "Connect the Family Center URL and API key for kid points and privileges",
-            "Kid Mode": "Limit main-screen controls for a child-safe thermostat display",
-            "Features": "Kid Mode, Family Center, Jarvis, internet access, Alexa lockout, and intimacy hold",
-        }
-        return descriptions.get(str(title or ""), "Open this section to view its settings")
+        return section_description(title)
+
+    def setting_info_button(self, key: str, large: bool = False) -> QPushButton:
+        """Independent touch target. Reading help never modifies a setting."""
+        title, _detail = help_content(key)
+        button = QPushButton("i")
+        button.setObjectName("settings-info:" + key)
+        button.setAccessibleName("Information: " + title)
+        button.setToolTip("About " + title)
+        button.setCursor(Qt.PointingHandCursor)
+        size = 48 if large else 38
+        button.setFixedSize(size, size)
+        button.setFont(font(15 if large else 13, QFont.Black))
+        button.setStyleSheet(f"""
+            QPushButton {{background:#142b3b; color:#a0f5ee;
+                border:2px solid #65bfcc; border-radius:{size // 2}px; padding:0;}}
+            QPushButton:pressed {{background:#327b88; color:#ffffff;}}
+            QPushButton:focus {{border:2px solid #c2fff7;}}
+        """)
+        button.clicked.connect(lambda checked=False, b=button, k=key: self.show_setting_help(k, b.window()))
+        return button
+
+    def with_setting_help(self, widget: QWidget, key: str) -> QWidget:
+        """Keep the original control and its signals; add a sibling help button."""
+        row = QWidget()
+        row.setStyleSheet("background:transparent; border:0;")
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(7)
+        layout.addWidget(widget, 1)
+        layout.addWidget(self.setting_info_button(key))
+        return row
+
+    def center_settings_dialog(self, dialog: QDialog):
+        center = self.mapToGlobal(self.rect().center())
+        frame = dialog.frameGeometry()
+        frame.moveCenter(center)
+        dialog.move(frame.topLeft())
+
+    def show_setting_help(self, key: str, parent=None):
+        title, explanation = help_content(key)
+        dialog = QDialog(parent or self)
+        dialog.setObjectName("settings-info-dialog")
+        dialog.setWindowTitle("About " + title)
+        dialog.setModal(True)
+        dialog.setWindowFlag(Qt.FramelessWindowHint, True)
+        dialog.setStyleSheet("""
+            QDialog {background:#0d1c2b; border:2px solid #6ccfd4; border-radius:22px;}
+            QLabel {color:#f7fbff; background:transparent; border:0;}
+        """)
+        dialog.setFixedWidth(min(650, max(320, self.width() - 60)))
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(26, 24, 26, 22)
+        layout.setSpacing(16)
+        heading = QHBoxLayout()
+        marker = QLabel("i")
+        marker.setAlignment(Qt.AlignCenter)
+        marker.setFixedSize(38, 38)
+        marker.setFont(font(15, QFont.Black))
+        marker.setStyleSheet("color:#a0f5ee; background:#142b3b; border:2px solid #65bfcc; border-radius:19px;")
+        heading.addWidget(marker)
+        title_label = QLabel(title)
+        title_label.setFont(font(19, QFont.Black))
+        title_label.setWordWrap(True)
+        heading.addWidget(title_label, 1)
+        layout.addLayout(heading)
+        body = QLabel(explanation)
+        body.setTextFormat(Qt.PlainText)
+        body.setWordWrap(True)
+        body.setFont(font(13, QFont.Normal))
+        body.setStyleSheet("color:#d4e4ed; background:transparent; border:0;")
+        layout.addWidget(body, 1)
+        done = RoundButton("Got it", active=True, min_h=44)
+        done.setMinimumWidth(140)
+        done.clicked.connect(dialog.accept)
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        footer.addWidget(done)
+        layout.addLayout(footer)
+        dialog.adjustSize()
+        dialog.resize(dialog.width(), max(260, dialog.sizeHint().height()))
+        QTimer.singleShot(0, lambda: self.center_settings_dialog(dialog))
+        try:
+            dialog.exec_()
+        finally:
+            dialog.deleteLater()
 
     def family_center_config(self, create: bool = False) -> dict:
         config = self.s.config if isinstance(self.s.config, dict) else {}
@@ -17642,14 +17708,16 @@ class SettingsDialog(QDialog):
         if "jarvisResponseHoldSeconds" in self.controls:
             voice["responseHoldSeconds"] = max(0, min(15, self.val_number("jarvisResponseHoldSeconds")))
 
-    def section_header_button(self, title: str) -> QPushButton:
-        description = self.section_description(title)
+    def section_header_button(self, title: str, *, menu: bool = False, display_title: str | None = None, description: str | None = None) -> QPushButton:
+        display_title = display_title or section_title(title)
+        description = description if description is not None else self.section_description(title)
         button = QPushButton()
         button.setCursor(Qt.PointingHandCursor)
-        button.setAccessibleName(title)
+        button.setObjectName("settings-section:" + title)
+        button.setAccessibleName(display_title)
         button.setAccessibleDescription(description)
-        button.setMinimumHeight(62)
-        button.setMaximumHeight(68)
+        button.setMinimumHeight(112 if menu else 82)
+        button.setMaximumHeight(126 if menu else 94)
         button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         button.setStyleSheet("""
             QPushButton {
@@ -17681,13 +17749,14 @@ class SettingsDialog(QDialog):
         text_layout = QVBoxLayout()
         text_layout.setContentsMargins(0, 0, 0, 0)
         text_layout.setSpacing(1)
-        title_label = QLabel(title)
-        title_label.setFont(font(12, QFont.Black))
+        title_label = QLabel(display_title)
+        title_label.setWordWrap(True)
+        title_label.setFont(font(16 if menu else 12, QFont.Black))
         title_label.setStyleSheet("color:#f7fbff; background:transparent; border:0;")
         title_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        subtitle_label = QLabel(f"({description})")
-        subtitle_label.setWordWrap(False)
-        subtitle_label.setFont(font(7, QFont.Bold))
+        subtitle_label = QLabel(description)
+        subtitle_label.setWordWrap(True)
+        subtitle_label.setFont(font(10 if menu else 9, QFont.Bold))
         subtitle_label.setStyleSheet("color:#93a9c5; background:transparent; border:0;")
         subtitle_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         text_layout.addWidget(title_label)
@@ -17715,6 +17784,8 @@ class SettingsDialog(QDialog):
         layout.setSpacing(8)
 
         header = self.section_header_button(title)
+        header.setParent(self._section_storage)
+        header.hide()
         header.clicked.connect(lambda checked=False, t=title, p=panel: self.open_section_dialog(t, p))
         self._section_entries.append({
             "title": title,
@@ -17728,7 +17799,9 @@ class SettingsDialog(QDialog):
         return panel
 
     def add_section_link(self, title: str, row: int, col: int, callback, rowspan: int = 1, colspan: int = 1):
-        header = self.section_header_button(title)
+        header = self.section_header_button(title, menu=True)
+        header.setParent(self._section_storage)
+        header.hide()
         header.clicked.connect(callback)
         self._section_entries.append({
             "title": title,
@@ -17741,30 +17814,55 @@ class SettingsDialog(QDialog):
         })
         return header
 
-    def open_features_dialog(self, entries: list[dict]):
-        """Feature category navigation; keep the original setting panels and save paths."""
+    def section_menu_tile(self, header: QPushButton, key: str, *, menu: bool = False) -> QWidget:
+        tile = QWidget()
+        tile.setStyleSheet("background:transparent; border:0;")
+        layout = QHBoxLayout(tile)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        layout.addWidget(header, 1)
+        header.show()
+        layout.addWidget(self.setting_info_button(key, large=True), 0, Qt.AlignVCenter)
+        return tile
+
+    def open_category_dialog(self, group: str):
+        """Open the category as a real modal; Back from a child returns here."""
         if self._active_section_dialog is not None:
             return
+        title, description, section_ids = SETTINGS_GROUPS[group]
+        entries = {entry["title"]: entry for entry in self._section_entries}
         dlg = QDialog(self)
         self._active_section_dialog = dlg
-        dlg.setWindowTitle("Features")
+        dlg.setObjectName("settings-category:" + group)
+        dlg.setWindowTitle(title)
         dlg.setModal(True)
         dlg.setWindowFlag(Qt.FramelessWindowHint, True)
-        dlg.setStyleSheet("QDialog { background:#081321; color:#f7fbff; border:2px solid #356e84; border-radius:18px; }")
-        dlg.resize(min(850, max(620, self.width() - 120)), min(690, max(460, self.height() - 90)))
+        dlg.setStyleSheet("""
+            QDialog {background:#0b1727; color:#f7fbff; border:2px solid #5099ad; border-radius:20px;}
+            QLabel {background:transparent; border:0; color:#f7fbff;}
+            QScrollArea {background:transparent; border:0;}
+            QScrollArea > QWidget > QWidget {background:transparent;}
+            QScrollBar:vertical {background:#18282f; width:12px; border-radius:6px;}
+            QScrollBar::handle:vertical {background:#55a9bb; min-height:40px; border-radius:6px;}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0;}
+        """)
+        dlg.resize(min(1180, max(640, self.width() - 64)), min(690, max(430, self.height() - 70)))
         layout = QVBoxLayout(dlg)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(10)
+        layout.setContentsMargins(22, 18, 22, 20)
+        layout.setSpacing(12)
         heading_row = QHBoxLayout()
-        heading = QLabel("Features")
-        heading.setFont(font(19, QFont.Black))
+        heading = QLabel(title)
+        heading.setFont(font(21, QFont.Black))
         heading_row.addWidget(heading, 1)
-        back = RoundButton("Back", active=True, min_h=38)
+        back = RoundButton("Back", active=True, min_h=42)
+        back.setMinimumWidth(110)
         back.clicked.connect(dlg.reject)
         heading_row.addWidget(back)
         layout.addLayout(heading_row)
-        hint = QLabel("Choose a feature to view its settings.")
-        hint.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
+        hint = QLabel(description + " Tap a setting to open it, or its circled i for help.")
+        hint.setWordWrap(True)
+        hint.setFont(font(11, QFont.Bold))
+        hint.setStyleSheet("color:#aebfd0;")
         layout.addWidget(hint)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -17773,63 +17871,63 @@ class SettingsDialog(QDialog):
         container = QWidget()
         container.setStyleSheet("background:transparent;")
         grid = QGridLayout(container)
-        grid.setSpacing(8)
-        grid.setContentsMargins(3, 3, 3, 3)
-        selected = []
-        for index, entry in enumerate(entries):
-            button = self.section_header_button(entry["title"])
-            def choose(checked=False, item=entry):
-                selected.append(item)
-                dlg.accept()
-            button.clicked.connect(choose)
-            grid.addWidget(button, index // 2, index % 2)
+        grid.setSpacing(10)
+        grid.setContentsMargins(2, 2, 2, 4)
+        for index, section_id in enumerate(section_ids):
+            entry = entries[section_id]
+            button = self.section_header_button(section_id)
+            button.clicked.connect(lambda checked=False, item=entry: self.open_section_dialog(item["title"], item["panel"], category=dlg))
+            tile = self.section_menu_tile(button, section_id)
+            # Expand a final unpaired tile across both columns.
+            span = 2 if index == len(section_ids) - 1 and index % 2 == 0 else 1
+            grid.addWidget(tile, index // 2, index % 2, 1, span)
         for col in range(2):
             grid.setColumnStretch(col, 1)
+        grid.setRowStretch((len(section_ids) + 1) // 2, 1)
         scroll.setWidget(container)
         layout.addWidget(scroll, 1)
+        QTimer.singleShot(0, lambda: self.center_settings_dialog(dlg))
         try:
             dlg.exec_()
         finally:
             self._active_section_dialog = None
             dlg.deleteLater()
-        if selected:
-            entry = selected[0]
-            self.open_section_dialog(entry["title"], entry["panel"])
 
     def finalize_section_index(self):
-        feature_titles = (
-            "Kid Mode", "Family Center Application", "Jarvis",
-            "Device Internet", "Alexa Lockout", "Intimacy Hold",
-        )
-        feature_entries = [entry for entry in self._section_entries if entry["title"] in feature_titles]
-        entries = [entry for entry in self._section_entries if entry["title"] not in feature_titles]
-        if feature_entries:
-            feature_entries.sort(key=lambda entry: feature_titles.index(entry["title"]))
-            feature_button = self.section_header_button("Features")
-            feature_button.clicked.connect(lambda checked=False, items=feature_entries: self.open_features_dialog(items))
-            entries.insert(0, {
-                "title": "Features", "row": -4, "col": 0,
-                "header": feature_button, "panel": None,
-            })
-        entries.sort(key=lambda item: (item["row"], item["col"], item["title"]))
-        # Present the section index as two balanced columns. The source row/column
-        # values still define the logical order, while the compact index avoids a
-        # long single-column list and normally fits without vertical scrolling.
-        for row in range(max(20, self.grid.rowCount() + len(entries) + 2)):
-            self.grid.setRowStretch(row, 0)
-        self.grid.setColumnStretch(0, 1)
-        self.grid.setColumnStretch(1, 1)
-        self.grid.setColumnStretch(2, 1)
-        self.grid.setColumnStretch(3, 1)
-        for index, entry in enumerate(entries):
-            grid_row = index // 2
-            grid_col = 0 if index % 2 == 0 else 2
-            self.grid.addWidget(entry["header"], grid_row, grid_col, 1, 2)
-        last_row = (len(entries) + 1) // 2
-        self.grid.setRowStretch(last_row, 1)
+        # Every original section appears once: in one category or as a direct
+        # item. Panels are still built exactly once; no config migration.
+        entries = {entry["title"]: entry for entry in self._section_entries}
+        tiles = []
+        for group, (title, description, section_ids) in SETTINGS_GROUPS.items():
+            key = "category:" + group
+            button = self.section_header_button(key, menu=True, display_title=title, description=description)
+            button.clicked.connect(lambda checked=False, name=group: self.open_category_dialog(name))
+            tiles.append(self.section_menu_tile(button, key, menu=True))
+        grouped = {section for _, _, ids in SETTINGS_GROUPS.values() for section in ids}
+        for name in ("Sync", "Audio Settings"):
+            entry = entries[name]
+            if name == "Audio Settings":
+                header = entry["header"]
+            else:
+                header = self.section_header_button(name, menu=True)
+                header.clicked.connect(lambda checked=False, item=entry: self.open_section_dialog(item["title"], item["panel"]))
+            tiles.append(self.section_menu_tile(header, name, menu=True))
+        # Do not accidentally hide a future section when a new setting is added.
+        for entry in self._section_entries:
+            if entry["title"] not in grouped and entry["title"] not in ("Sync", "Audio Settings"):
+                tiles.append(self.section_menu_tile(entry["header"], entry["title"], menu=True))
+        for entry in self._section_entries:
+            if entry["panel"] is not None:
+                # Simple sections no longer spread a few controls across the
+                # entire page. Large sections continue to scroll normally.
+                entry["panel"].layout().addStretch(1)
+        for index, tile in enumerate(tiles):
+            span = 4 if index == len(tiles) - 1 and index % 2 == 0 else 2
+            self.grid.addWidget(tile, index // 2, (index % 2) * 2, 1, span)
+        self.grid.setRowStretch((len(tiles) + 1) // 2, 1)
 
-    def open_section_dialog(self, title: str, panel: QFrame):
-        if self._active_section_dialog is not None:
+    def open_section_dialog(self, title: str, panel: QFrame, *, category: QDialog | None = None):
+        if self._active_section_dialog is not category:
             try:
                 self._active_section_dialog.raise_()
                 self._active_section_dialog.activateWindow()
@@ -17837,8 +17935,10 @@ class SettingsDialog(QDialog):
                 pass
             return
 
-        dlg = QDialog(self)
+        dlg = QDialog(category or self)
         self._active_section_dialog = dlg
+        dlg.setObjectName("settings-detail:" + title)
+        dlg.setWindowTitle(section_title(title))
         dlg.setModal(True)
         dlg.setWindowFlag(Qt.FramelessWindowHint, True)
         dlg.setStyleSheet("""
@@ -17888,15 +17988,21 @@ class SettingsDialog(QDialog):
 
         modal_header = QHBoxLayout()
         modal_header.setSpacing(10)
-        heading = QLabel(title)
-        heading.setFont(font(19, QFont.Black))
+        heading = QLabel(section_title(title))
+        heading.setFont(font(20, QFont.Black))
         heading.setStyleSheet("color:#ffffff; background:transparent; border:0;")
-        close_button = RoundButton("Done", active=True, min_h=36)
+        close_button = RoundButton("Back", active=True, min_h=42)
         close_button.setMinimumWidth(104)
         close_button.clicked.connect(dlg.accept)
         modal_header.addWidget(heading, 1)
+        modal_header.addWidget(self.setting_info_button(title, large=True))
         modal_header.addWidget(close_button)
         root.addLayout(modal_header)
+        description = QLabel(self.section_description(title))
+        description.setWordWrap(True)
+        description.setFont(font(11, QFont.Bold))
+        description.setStyleSheet("color:#afc5d4; background:transparent; border:0;")
+        root.addWidget(description)
 
         divider = QFrame()
         divider.setFixedHeight(1)
@@ -17911,7 +18017,7 @@ class SettingsDialog(QDialog):
         panel.show()
         root.addWidget(content_scroll, 1)
 
-        footer = QLabel("Changes made with plus/minus controls are applied when you tap Save Settings on the main page.")
+        footer = QLabel("Return to Comfort Setup and tap Save Settings to apply pending changes.")
         footer.setWordWrap(True)
         footer.setFont(font(8, QFont.Bold))
         footer.setStyleSheet("color:#8fa5c2; background:transparent; border:0; padding:2px 4px 0 4px;")
@@ -17944,7 +18050,7 @@ class SettingsDialog(QDialog):
             except Exception:
                 panel.hide()
                 panel.setParent(self._section_storage)
-            self._active_section_dialog = None
+            self._active_section_dialog = category
             dlg.deleteLater()
 
     def masked_code(self, value: str) -> str:
@@ -19155,7 +19261,7 @@ class SettingsDialog(QDialog):
             button = getattr(self, f"{kind}_source_choose_button", None)
             if button is not None:
                 button.setEnabled(True)
-                button.setText("Choose HA")
+                button.setText("Choose device")
 
         def open_picker(live_entities: list[dict], load_error: str = ""):
             restore_button()
@@ -19343,7 +19449,7 @@ class SettingsDialog(QDialog):
         offset_title = QLabel("Temperature offset")
         offset_title.setFont(font(7, QFont.Black))
         offset_title.setStyleSheet("color:#c4d0e5; background:transparent; border:0; margin-top:2px;")
-        layout.addWidget(offset_title)
+        layout.addWidget(self.with_setting_help(offset_title, "sensorOffset"))
         row = QHBoxLayout()
         row.setSpacing(6)
         minus = RoundButton("− 0.1", active=True, min_h=30)
@@ -19372,7 +19478,7 @@ class SettingsDialog(QDialog):
         label = QLabel(title)
         label.setFont(font(7, QFont.Black))
         label.setStyleSheet("color:#c4d0e5; background:transparent; border:0;")
-        layout.addWidget(label)
+        layout.addWidget(self.with_setting_help(label, key))
         row = QHBoxLayout()
         row.setSpacing(5)
         minus = RoundButton(f"− {step:g}", active=True, min_h=28)
@@ -19929,6 +20035,7 @@ class SettingsDialog(QDialog):
         minus.clicked.connect(lambda checked=False, k=key: self.adjust_screen_timeout(k, -1))
         plus.clicked.connect(lambda checked=False, k=key: self.adjust_screen_timeout(k, 1))
         lay.addWidget(checkbox, 1)
+        lay.addWidget(self.setting_info_button(key))
         lay.addWidget(minus)
         lay.addWidget(value)
         lay.addWidget(plus)
@@ -19959,6 +20066,7 @@ class SettingsDialog(QDialog):
         minus.clicked.connect(lambda checked=False, k=key: self.adjust_screen_brightness_setting(k, -1))
         plus.clicked.connect(lambda checked=False, k=key: self.adjust_screen_brightness_setting(k, 1))
         lay.addWidget(label, 1)
+        lay.addWidget(self.setting_info_button(key))
         lay.addWidget(minus)
         lay.addWidget(value)
         lay.addWidget(plus)
@@ -20380,8 +20488,8 @@ class SettingsDialog(QDialog):
 
         auto_home = self.add_section("Auto Away / Home", 0, 0, 1, 2)
         auto_grid = self.section_grid(auto_home, 2)
-        self.add_section_value(auto_grid, "awayHeat", "Heat Away", t.get("awayHeat", 55), 0, 0, 40, 75)
-        self.add_section_value(auto_grid, "awayCool", "Cool Away", t.get("awayCool", 85), 0, 1, 75, 100)
+        self.add_section_value(auto_grid, "awayHeat", "Away heating target", t.get("awayHeat", 55), 0, 0, 40, 75)
+        self.add_section_value(auto_grid, "awayCool", "Away cooling target", t.get("awayCool", 85), 0, 1, 75, 100)
         people_head = QHBoxLayout()
         people_head.setSpacing(6)
         self.people_summary = QLabel(self.auto_away_people_summary_text())
@@ -20392,36 +20500,40 @@ class SettingsDialog(QDialog):
         add_people.setMinimumWidth(156)
         add_people.clicked.connect(self.choose_auto_away_people)
         people_head.addWidget(self.people_summary, 1)
-        people_head.addWidget(add_people)
+        people_head.addWidget(self.with_setting_help(add_people, "awayUsers"))
         auto_home.layout().addLayout(people_head)
 
         ranges = self.add_section("Range", 0, 2, 1, 2)
         range_grid = self.section_grid(ranges, 2)
-        self.add_section_value(range_grid, "coolMin", "Cool Low", nested_get(t, "limits", "cool", "min", default=65), 0, 0, 50, 90)
-        self.add_section_value(range_grid, "coolMax", "Cool High", nested_get(t, "limits", "cool", "max", default=80), 0, 1, 50, 90)
-        self.add_section_value(range_grid, "heatMin", "Heat Low", nested_get(t, "limits", "heat", "min", default=60), 1, 0, 40, 80)
-        self.add_section_value(range_grid, "heatMax", "Heat High", nested_get(t, "limits", "heat", "max", default=78), 1, 1, 40, 85)
+        self.add_section_value(range_grid, "coolMin", "Lowest cooling target", nested_get(t, "limits", "cool", "min", default=65), 0, 0, 50, 90)
+        self.add_section_value(range_grid, "coolMax", "Highest cooling target", nested_get(t, "limits", "cool", "max", default=80), 0, 1, 50, 90)
+        self.add_section_value(range_grid, "heatMin", "Lowest heating target", nested_get(t, "limits", "heat", "min", default=60), 1, 0, 40, 80)
+        self.add_section_value(range_grid, "heatMax", "Highest heating target", nested_get(t, "limits", "heat", "max", default=78), 1, 1, 40, 85)
 
         safety = self.add_section("Safety / Mode Switches", 1, 0, 1, 2)
         safety_grid = self.section_grid(safety, 2)
-        self.add_section_value(safety_grid, "safetyLow", "Low Safety", t.get("safetyLow", 55), 0, 0, 40, 75)
-        self.add_section_value(safety_grid, "safetyHigh", "High Safety", t.get("safetyHigh", 85), 0, 1, 75, 100)
-        self.add_section_value(safety_grid, "autoCoolOutdoorTarget", "Cool Mode Switch", t.get("autoCoolOutdoorTarget", 70), 1, 0, 40, 100)
-        self.add_section_value(safety_grid, "autoHeatOutdoorTarget", "Heat Mode Switch", t.get("autoHeatOutdoorTarget", 65), 1, 1, 40, 100)
+        self.add_section_value(safety_grid, "safetyLow", "Low safety temperature", t.get("safetyLow", 55), 0, 0, 40, 75)
+        self.add_section_value(safety_grid, "safetyHigh", "High safety temperature", t.get("safetyHigh", 85), 0, 1, 75, 100)
+        self.add_section_value(safety_grid, "autoCoolOutdoorTarget", "Switch to cooling (room temp)", t.get("autoCoolOutdoorTarget", 70), 1, 0, 40, 100)
+        self.add_section_value(safety_grid, "autoHeatOutdoorTarget", "Switch to heating (room temp)", t.get("autoHeatOutdoorTarget", 65), 1, 1, 40, 100)
         self.heat_lockout_button = RoundButton(self.lockout_button_text("heat"), active=bool(t.get("heatLocked")), kind="danger", min_h=30)
         self.heat_lockout_button.clicked.connect(lambda checked=False: self.toggle_lockout("heat"))
         self.cool_lockout_button = RoundButton(self.lockout_button_text("cool"), active=bool(t.get("coolLocked")), kind="danger", min_h=30)
         self.cool_lockout_button.clicked.connect(lambda checked=False: self.toggle_lockout("cool"))
-        safety_grid.addWidget(self.heat_lockout_button, 2, 0)
-        safety_grid.addWidget(self.cool_lockout_button, 2, 1)
+        safety_grid.addWidget(self.with_setting_help(self.heat_lockout_button, "heatLockout"), 2, 0)
+        safety_grid.addWidget(self.with_setting_help(self.cool_lockout_button, "coolLockout"), 2, 1)
 
         changeover = self.add_section("Changeover / Fan", 1, 2, 1, 2)
         change_grid = self.section_grid(changeover, 2)
-        self.add_section_value(change_grid, "autoChangeoverLockoutMinutes", "Auto Delay", int(float(t.get("autoChangeoverLockoutMinutes", 120))/60), 0, 0, 0, 8, " hr")
-        self.add_section_value(change_grid, "manualChangeoverLockoutMinutes", "Manual Delay", t.get("manualChangeoverLockoutMinutes", 10), 0, 1, 0, 60, " min")
-        self.add_section_value(change_grid, "coolFanRemainOnMinutes", "Cool Fan", t.get("coolFanRemainOnMinutes", 2), 1, 0, 0, 15, " min", colspan=2)
+        self.add_section_value(change_grid, "autoChangeoverLockoutMinutes", "Automatic changeover delay", int(float(t.get("autoChangeoverLockoutMinutes", 120))/60), 0, 0, 0, 8, " hr")
+        self.add_section_value(change_grid, "manualChangeoverLockoutMinutes", "Manual changeover delay", t.get("manualChangeoverLockoutMinutes", 10), 0, 1, 0, 60, " min")
+        self.add_section_value(change_grid, "coolFanRemainOnMinutes", "Fan run-on after cooling", t.get("coolFanRemainOnMinutes", 2), 1, 0, 0, 15, " min", colspan=2)
         fan_row = QHBoxLayout()
         fan_row.setSpacing(6)
+        fan_label = QLabel("Fan operation")
+        fan_label.setFont(font(11, QFont.Bold))
+        fan_row.addWidget(fan_label)
+        fan_row.addWidget(self.setting_info_button("fanMode"))
         changeover.layout().addLayout(fan_row)
         for f in ["off", "on", "auto"]:
             b = RoundButton(f.capitalize(), active=(t.get("fan") or "auto") == f, min_h=28)
@@ -20430,7 +20542,7 @@ class SettingsDialog(QDialog):
 
         differential = self.add_section("Temperature Differential", 4, 0, 1, 2)
         differential_grid = self.section_grid(differential, 1)
-        self.add_section_value(differential_grid, "temperatureDifferential", "Differential", int(float(t.get("temperatureDifferential", 0) or 0)), 0, 0, 0, 5, "°")
+        self.add_section_value(differential_grid, "temperatureDifferential", "Start differential", int(float(t.get("temperatureDifferential", 0) or 0)), 0, 0, 0, 5, "°")
         differential_note = QLabel("Cooling restarts at setpoint + differential. Heating restarts at setpoint - differential. 0 keeps exact setpoint behavior.")
         differential_note.setWordWrap(True)
         differential_note.setFont(font(7, QFont.Black))
@@ -20439,8 +20551,8 @@ class SettingsDialog(QDialog):
 
         minimum_runtime = self.add_section("Minimum Runtime", 5, 2, 1, 2)
         runtime_grid = self.section_grid(minimum_runtime, 2)
-        self.add_section_value(runtime_grid, "heatMinimumRuntimeMinutes", "Heat", t.get("heatMinimumRuntimeMinutes", 2), 0, 0, 1, 30, " min")
-        self.add_section_value(runtime_grid, "coolMinimumRuntimeMinutes", "Cool", t.get("coolMinimumRuntimeMinutes", 2), 0, 1, 1, 30, " min")
+        self.add_section_value(runtime_grid, "heatMinimumRuntimeMinutes", "Heating minimum cycle", t.get("heatMinimumRuntimeMinutes", 2), 0, 0, 1, 30, " min")
+        self.add_section_value(runtime_grid, "coolMinimumRuntimeMinutes", "Cooling minimum cycle", t.get("coolMinimumRuntimeMinutes", 2), 0, 1, 1, 30, " min")
         runtime_note = QLabel("Same value is used for minimum ON time and minimum OFF time.")
         runtime_note.setWordWrap(True)
         runtime_note.setFont(font(7, QFont.Black))
@@ -20448,9 +20560,9 @@ class SettingsDialog(QDialog):
         minimum_runtime.layout().addWidget(runtime_note)
 
         source_control = self.add_section("Internal / External Sources", 2, 0, 1, 4)
-        source_note = QLabel("Choose each source independently. Internal uses onboard sensors/GPIO; External uses the selected Home Assistant entity.")
+        source_note = QLabel("Room temperature is an input. Heating, cooling and fan are outputs. Internal uses this panel’s own sensors or relays. External uses a selected Home Assistant device. Choose each independently.")
         source_note.setWordWrap(True)
-        source_note.setFont(font(7, QFont.Black))
+        source_note.setFont(font(10, QFont.Bold))
         source_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
         source_control.layout().addWidget(source_note)
         source_grid = self.section_grid(source_control, 4)
@@ -20458,21 +20570,27 @@ class SettingsDialog(QDialog):
         source_grid.setColumnStretch(1, 0)
         source_grid.setColumnStretch(2, 1)
         source_grid.setColumnStretch(3, 0)
-        for row, kind in enumerate(("room", "heat", "cool", "fan")):
-            title_label = QLabel(self.source_label(kind))
-            title_label.setFont(font(8, QFont.Black))
-            title_label.setMinimumWidth(86)
+        for col, text in enumerate(("Function", "Source", "Currently used", "Home Assistant")):
+            column_label = QLabel(text)
+            column_label.setFont(font(9, QFont.Black))
+            column_label.setStyleSheet("color:#8fdbe0; background:transparent; border:0;")
+            source_grid.addWidget(column_label, 0, col)
+        for row, kind in enumerate(("room", "heat", "cool", "fan"), 1):
+            title_label = QLabel({"room":"Room temperature", "heat":"Heating output", "cool":"Cooling output", "fan":"Fan output"}[kind])
+            title_label.setFont(font(10, QFont.Black))
+            title_label.setWordWrap(True)
+            title_label.setMinimumWidth(122)
             title_label.setStyleSheet("color:#ffffff; background:transparent; border:0;")
             mode_button = RoundButton(self.source_control_mode(kind).upper(), active=(self.source_control_mode(kind) == "external"), min_h=28)
             mode_button.setMinimumWidth(112)
             mode_button.clicked.connect(lambda checked=False, k=kind: self.toggle_source_control_mode(k))
             summary = QLabel(self.source_summary_text(kind))
             summary.setWordWrap(True)
-            summary.setFont(font(7, QFont.Black))
-            summary.setMinimumHeight(30)
+            summary.setFont(font(9, QFont.Bold))
+            summary.setMinimumHeight(42)
             summary.setStyleSheet("color:#dfe9ff; background:rgba(5,10,20,0.28); border:1px solid rgba(160,180,210,0.16); border-radius:8px; padding:3px 5px;")
-            choose_button = RoundButton("Choose HA", active=(self.source_control_mode(kind) == "external"), min_h=28)
-            choose_button.setMinimumWidth(112)
+            choose_button = RoundButton("Choose device", active=(self.source_control_mode(kind) == "external"), min_h=38)
+            choose_button.setMinimumWidth(142)
             if kind == "room":
                 choose_button.clicked.connect(self.choose_temp_sensor)
             else:
@@ -20480,7 +20598,7 @@ class SettingsDialog(QDialog):
             setattr(self, f"{kind}_source_mode_button", mode_button)
             setattr(self, f"{kind}_source_summary", summary)
             setattr(self, f"{kind}_source_choose_button", choose_button)
-            source_grid.addWidget(title_label, row, 0)
+            source_grid.addWidget(self.with_setting_help(title_label, "source:" + kind), row, 0)
             source_grid.addWidget(mode_button, row, 1)
             source_grid.addWidget(summary, row, 2)
             source_grid.addWidget(choose_button, row, 3)
@@ -20502,6 +20620,7 @@ class SettingsDialog(QDialog):
         self.source_temp_refresh_button.clicked.connect(lambda checked=False: self.refresh_source_temp_sensors(force=True))
         self.source_temp_save_button.clicked.connect(self.save_source_temp_sensors)
         sensor_header.addWidget(sensor_title, 1)
+        sensor_header.addWidget(self.setting_info_button("sensorTools"))
         sensor_header.addWidget(self.source_temp_defaults_button)
         sensor_header.addWidget(self.source_temp_refresh_button)
         sensor_header.addWidget(self.source_temp_save_button)
@@ -20530,6 +20649,7 @@ class SettingsDialog(QDialog):
         primary_text.addWidget(primary_title)
         primary_text.addWidget(self.source_temp_primary_summary)
         primary_layout.addLayout(primary_text, 1)
+        primary_layout.addWidget(self.setting_info_button("primarySensor"))
         for number in (1, 2):
             button = RoundButton(f"Sensor {number}", active=(number == self.source_temp_primary_sensor), min_h=32)
             button.setMinimumWidth(128)
@@ -20558,7 +20678,7 @@ class SettingsDialog(QDialog):
         self.source_temp_health_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
         source_control.layout().addWidget(self.source_temp_health_note)
         self.refresh_source_temp_primary_widgets()
-        self.source_temp_footer = QLabel("Sensor settings are stored under hardware.temperatureSensors without replacing other panel configuration.")
+        self.source_temp_footer = QLabel("Save Sensors applies the onboard calibration and sensor health settings only.")
         self.source_temp_footer.setWordWrap(True)
         self.source_temp_footer.setFont(font(7, QFont.Bold))
         self.source_temp_footer.setStyleSheet("color:#8fa5c2; background:transparent; border:0;")
@@ -20581,7 +20701,7 @@ class SettingsDialog(QDialog):
         choose_outdoor.setMinimumWidth(112)
         choose_outdoor.clicked.connect(self.choose_outdoor_temp_sensor)
         outdoor_source.layout().addWidget(self.outdoor_source_label)
-        outdoor_source.layout().addWidget(choose_outdoor)
+        outdoor_source.layout().addWidget(self.with_setting_help(choose_outdoor, "outdoorEntity"))
         sync_section = self.add_section("Sync", 3, 2, 1, 2)
         sync_intro = QLabel("Keep temporary thermostat control syncing separate from the one-time House Sync setup copy.")
         sync_intro.setWordWrap(True)
@@ -20702,12 +20822,12 @@ class SettingsDialog(QDialog):
         door_source.layout().addWidget(self.inside_door_label)
         pause = t.get("pauseFunction") if isinstance(t.get("pauseFunction"), dict) else {}
         door_grid = self.section_grid(door_source, 2)
-        self.add_section_value(door_grid, "doorPauseDurationMinutes", "Door Delay", int(float(pause.get("durationMinutes") or 5)), 0, 0, 1, 60, " min")
-        self.add_section_value(door_grid, "doorMaxResumesPerHour", "Resumes / Hour (0 = unlimited)", int(float(pause.get("maxResumesPerHour", 0))), 1, 0, 0, 100, "")
+        self.add_section_value(door_grid, "doorPauseDurationMinutes", "Door open delay", int(float(pause.get("durationMinutes") or 5)), 0, 0, 1, 60, " min")
+        self.add_section_value(door_grid, "doorMaxResumesPerHour", "Manual resumes per hour (0 = unlimited)", int(float(pause.get("maxResumesPerHour", 0))), 1, 0, 0, 100, "")
         choose_door = RoundButton("Add Entry", active=True, min_h=28)
         self.inside_door_choose_button = choose_door
         choose_door.clicked.connect(self.choose_inside_door_entry)
-        door_grid.addWidget(choose_door, 0, 1)
+        door_grid.addWidget(self.with_setting_help(choose_door, "doorEntries"), 0, 1)
         remove_door = RoundButton("Remove Last", active=False, min_h=28)
         remove_door.clicked.connect(self.remove_last_inside_door_entry)
         door_grid.addWidget(remove_door, 1, 1)
@@ -20730,8 +20850,8 @@ class SettingsDialog(QDialog):
         current_settings = str((self.s.config.get("security") or {}).get("settingsCode") or "")
         self.settings_code_field = self.code_field(current_settings, self.edit_settings_code)
         self.settings_code_field.setPlaceholderText("Settings access code")
-        code_grid.addWidget(alarm_lab, 0, 0)
-        code_grid.addWidget(settings_lab, 0, 1)
+        code_grid.addWidget(self.with_setting_help(alarm_lab, "alarmCode"), 0, 0)
+        code_grid.addWidget(self.with_setting_help(settings_lab, "settingsCode"), 0, 1)
         code_grid.addWidget(self.security_code_field, 1, 0)
         code_grid.addWidget(self.settings_code_field, 1, 1)
         code_grid.setColumnStretch(0, 1)
@@ -20742,7 +20862,7 @@ class SettingsDialog(QDialog):
         code_grid.addWidget(self.alarm_assignment_field, 3, 0)
         choose_alarm = RoundButton("Choose Entry", active=True, min_h=32)
         choose_alarm.clicked.connect(self.choose_alarm_entity)
-        code_grid.addWidget(choose_alarm, 3, 1)
+        code_grid.addWidget(self.with_setting_help(choose_alarm, "alarmEntity"), 3, 1)
 
         unit = self.add_section("Thermostat Unit", 6, 2, 1, 2)
         unit_row = QHBoxLayout()
@@ -20755,7 +20875,7 @@ class SettingsDialog(QDialog):
         edit_name.setMinimumWidth(126)
         edit_name.clicked.connect(self.edit_thermostat_name)
         unit_row.addWidget(self.thermostat_name_label, 1)
-        unit_row.addWidget(edit_name)
+        unit_row.addWidget(self.with_setting_help(edit_name, "unitName"))
         unit.layout().addLayout(unit_row)
 
         display = self.add_section("Screen Settings", 7, 0, 1, 4)
@@ -20772,13 +20892,13 @@ class SettingsDialog(QDialog):
         self.screen_theme_combo.addItem("Glassy", "glassy")
         self.screen_theme_combo.addItem("Original", "original")
         self.screen_theme_combo.currentIndexChanged.connect(self.set_screen_theme)
-        theme_row.addWidget(theme_label, 1)
+        theme_row.addWidget(self.with_setting_help(theme_label, "displayTheme"), 1)
         theme_row.addWidget(self.screen_theme_combo, 1)
         display.layout().addLayout(theme_row)
         rotation_title = QLabel("SCREEN ROTATION")
         rotation_title.setFont(font(9, QFont.Black))
         rotation_title.setStyleSheet("color:#46e8ff; letter-spacing:1px; background:transparent; border:0;")
-        display.layout().addWidget(rotation_title)
+        display.layout().addWidget(self.with_setting_help(rotation_title, "screenRotation"))
         display_row = QHBoxLayout()
         display_row.setSpacing(8)
         self.screen_orientation_label = QLabel(self.screen_orientation_summary_text())
@@ -20836,8 +20956,9 @@ class SettingsDialog(QDialog):
         self.screen_step_five_button = RoundButton("5 min", active=False, min_h=29)
         self.screen_step_one_button.clicked.connect(lambda checked=False: self.set_screen_timeout_step(1))
         self.screen_step_five_button.clicked.connect(lambda checked=False: self.set_screen_timeout_step(5))
-        auto_bottom.addWidget(self.screen_motion_wake_checkbox, 1)
+        auto_bottom.addWidget(self.with_setting_help(self.screen_motion_wake_checkbox, "motionWake"), 1)
         auto_bottom.addWidget(step_label)
+        auto_bottom.addWidget(self.setting_info_button("timeoutStep"))
         auto_bottom.addWidget(self.screen_step_one_button)
         auto_bottom.addWidget(self.screen_step_five_button)
         display.layout().addLayout(auto_bottom)
@@ -20869,7 +20990,7 @@ class SettingsDialog(QDialog):
         self.screen_brightness_time_checkbox = QCheckBox("Time-based brightness")
         self.screen_brightness_time_checkbox.setStyleSheet(self.screen_compact_checkbox_style())
         self.screen_brightness_time_checkbox.toggled.connect(lambda checked: self.toggle_screen_setting("brightnessTimeEnabled", checked))
-        time_lay.addWidget(self.screen_brightness_time_checkbox, 0, 0, 1, 2)
+        time_lay.addWidget(self.with_setting_help(self.screen_brightness_time_checkbox, "brightnessTimeEnabled"), 0, 0, 1, 2)
         start_label = QLabel("From")
         end_label = QLabel("Until")
         for label in (start_label, end_label):
@@ -20903,6 +21024,7 @@ class SettingsDialog(QDialog):
         self.screen_brightness_add_rule_button.setMinimumWidth(148)
         self.screen_brightness_add_rule_button.clicked.connect(self.add_brightness_entity_rule)
         rules_header.addWidget(rules_label, 1)
+        rules_header.addWidget(self.setting_info_button("brightnessRules"))
         rules_header.addWidget(self.screen_brightness_add_rule_button)
         display.layout().addLayout(rules_header)
 
@@ -21337,7 +21459,7 @@ class SettingsDialog(QDialog):
             button = getattr(self, "room_source_choose_button", None)
             if button is not None:
                 button.setEnabled(True)
-                button.setText("Choose HA")
+                button.setText("Choose device")
 
         def open_picker(live_entities: list[dict], load_error: str = ""):
             restore_button()

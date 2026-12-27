@@ -1,0 +1,21 @@
+Smart Thermostat v17.25 — Comfort Setup organization and help
+December 27, 2026
+
+Applies to v17.24. Changed-files-only patch.
+- Comfort Setup now has Thermostat Settings, Screen Settings, Features, Sync and Audio Settings.
+- Thermostat Settings groups Auto Away / Home, Range Settings, Safety & Mode Switching, Changeover & Fan, Temperature Differential, Minimum Runtime, Internal / External Sources, Doors / Comfort Pause and Outside Temperature.
+- Screen Settings groups Display & Brightness, Security Codes and Thermostat Unit (including the name editor).
+- Existing optional smart home and family settings are grouped under Features.
+- Plain-language descriptions and centered, touch-friendly circled-i help dialogs explain the menus and key controls.
+- Temperature-input and equipment-output source choices have clearer labels; the current device assignments and onboard sensor controls are preserved.
+- Guard delayed visual feedback if the settings dialog has already been closed.
+- Back returns to the appropriate category; existing Save Settings and Done actions remain in place.
+
+Compatibility:
+- No backend changes, JSON/config files, migrations, key renames, API changes, relay changes, or new dependencies.
+- Existing controls, save actions, and configured values are reused. Help is read-only.
+- New navigation regression tests included.
+- Tested using the offscreen native Qt application, not a physical thermostat.
+
+Installation:
+Back up the installed application, then extract the ZIP over the existing v17.24 application directory (where VERSION and native_app are located). Keep all existing data and configuration files in place. Restart smart-thermostat-native.service when convenient to load the new UI. No factory reset or configuration import is required.
