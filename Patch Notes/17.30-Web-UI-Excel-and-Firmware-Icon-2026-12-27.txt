@@ -1,0 +1,48 @@
+IHA Smart Thermostat — 17.30
+December 27, 2026
+Base: 17.29
+
+Web UI
+- Keeps the real native X11/Qt touchscreen mirror, all original pages,
+  settings, dialogs, themes, system summary and verified JSON Backup & Restore.
+- Toolbar order: contextual Download Excel / Upload Excel, Full Screen,
+  Backup & Restore, Shut Down Web UI. Clear Exit Full Screen button reserves
+  space outside the actual mirrored image.
+- The former Info icon on the main panel is now a vector download/update
+  symbol in the same 44 x 44 button, in both themes. Existing system info,
+  Settings PIN protection, version/update actions and signal are unchanged.
+
+Page-specific Excel
+- Blinds, Lights and Room each have a separate live-page-scoped .xlsx workbook.
+  Room headings include empty rooms, and device rows are indented underneath.
+  Entries and rooms can be added, renamed, deleted or reassigned.
+- Workbooks include existing references, an optional live HA entity dropdown
+  catalog, instructions, and a hidden version/page/panel/layout fingerprint.
+- Room has Keep/Set/Clear code action dropdowns, a four-digit code input
+  (leading zero support) and three protected-action dropdowns. Exports never
+  contain existing codes or integration credentials. New codes typed into a
+  workbook are sensitive and should be stored securely.
+- Upload requires unlocked/awake matching page and correct Settings PIN.
+  Full validation and an explicit preview/apply step; signed preview is bound
+  to the uploaded file and temporary browser session. Recheck saved layout,
+  settings PIN, live page and new assignments on apply. Reject invalid/unknown
+  references, orphan entries, duplicate rooms/entities, unsupported domains,
+  formulas, bad codes, invalid protected actions, wrong-panel/page and
+  stale files. Refuse excessive workbook sizes and invalid row counts.
+- One room must remain, with up to 50 rooms and native 6 blind / 12 light /
+  12 Room control entries per room.
+- Config writes preserve unrelated sections and existing item fields; use
+  existing atomic config backup and touchscreen reload. No HA device command
+  is sent by a workbook import. Files and validation are in memory, and
+  unchanged/invalid previews never write configuration.
+
+Deployment
+- Changed files only, relative to existing app root (no data/).
+- Normal safe native updater invokes install-native.sh, which now installs
+  python3-openpyxl when absent. For manual file deployment run
+  sudo ./scripts/install-native.sh from the application root.
+- Restart the backend and native services if using another deployment method.
+- Automated checks exercise workbook handling, live-page guards,
+  configuration write coordination, and existing UI/backend behavior.
+  Physical Pi, real Home Assistant and an interactive LAN browser were not
+  connected for this development test; verify on the wall panel.

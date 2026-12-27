@@ -419,7 +419,9 @@ class IconCircle(QAbstractButton):
         p.drawEllipse(rect)
         p.setPen(text)
         p.setFont(self.font())
-        if self.value in {"previous", "next", "play_pause"}:
+        if self.value == "info":
+            self._paint_update_symbol(p, rect, text)
+        elif self.value in {"previous", "next", "play_pause"}:
             # Draw transport symbols as vectors rather than emoji glyphs.
             p.setPen(Qt.NoPen)
             p.setBrush(text)
@@ -466,7 +468,26 @@ class IconCircle(QAbstractButton):
         p.drawEllipse(rect)
         p.setPen(text)
         p.setFont(self.font())
-        p.drawText(rect, Qt.AlignCenter, self.text)
+        if self.value == "info":
+            self._paint_update_symbol(p, rect, text)
+        else:
+            p.drawText(rect, Qt.AlignCenter, self.text)
+
+    @staticmethod
+    def _paint_update_symbol(p, rect, color):
+        # Download/update arrow and tray, drawn identically in both themes.
+        cx, cy = rect.center().x(), rect.center().y()
+        d = rect.width() * .23
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(color, max(1.5, d * .21), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(QPointF(cx, cy-d), QPointF(cx, cy+d*.18))
+        p.drawLine(QPointF(cx-d*.52, cy-d*.33), QPointF(cx, cy+d*.18))
+        p.drawLine(QPointF(cx+d*.52, cy-d*.33), QPointF(cx, cy+d*.18))
+        tray = QPainterPath(QPointF(cx-d, cy+d*.15))
+        tray.lineTo(QPointF(cx-d, cy+d*.8))
+        tray.lineTo(QPointF(cx+d, cy+d*.8))
+        tray.lineTo(QPointF(cx+d, cy+d*.15))
+        p.drawPath(tray)
 
     def mousePressEvent(self, event):
         self._relaxed_press_active = bool(

@@ -139,6 +139,7 @@ fi
 REQUIRED_PACKAGES=(
   python3
   python3-pyqt5
+  python3-openpyxl
   avahi-daemon
   xserver-xorg
   xinit

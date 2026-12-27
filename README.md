@@ -37,7 +37,7 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Live Web UI (17.29)
+## Live Web UI (17.30)
 
 The temporary Web UI now mirrors the actual native touchscreen, rather than
 recreating its controls in HTML. Enable **Web UI** in Home Assistant or through
@@ -58,6 +58,33 @@ you can dismiss them from the browser.
   JSON backup and transactional restore are retained. Restore requires an
   awake, unlocked panel with no open settings dialog or in-flight action;
   the native app temporarily blocks input until the settings reload.
+- **Full Screen** sits directly to the left of **Backup & Restore**. The
+  fullscreen mirror retains a dedicated **Exit Full Screen** button; the wall
+  panel's update/download icon replaces its former Info symbol, with the same
+  existing PIN-protected system-information and update dialog.
+- On the unlocked **Blinds**, **Lights**, or **Room** main page, **Download Excel**
+  and **Upload Excel** appear in the browser toolbar. Each workbook contains
+  only that page's rooms, including empty rooms, with indented device entries.
+  The Entities sheet provides a Home Assistant dropdown catalog; the
+  Instructions sheet explains add, rename and delete operations. Keep the
+  existing reference cells, and leave references blank on new rows.
+- Upload the edited .xlsx on that same page, enter the Settings PIN, select
+  **Validate Excel**, review the add/remove/change summary and select
+  **Apply Changes**. Invalid, stale, wrong-panel or wrong-page files cannot be
+  applied. New/reassigned entities must be found in live Home Assistant;
+  unchanged existing entries can be edited/deleted if HA is offline. Only the
+  selected section is saved, never unrelated pages or HA device commands.
+  Keep at least one room; the existing 6 blinds / 12 lights / 12 controls per
+  room limits apply (up to 50 rooms per workbook).
+- Room workbooks include **Keep / Set / Clear** code-policy dropdowns, a text
+  field for a new four-digit code (including leading zeros), and protected
+  action dropdowns (e.g. Lock/Unlock). Existing code values and HA credentials
+  are never exported. A workbook containing newly typed codes is sensitive.
+- Excel workbooks are created and validated in memory. The regular installer
+  and safe self-update install the Debian/Raspberry Pi OS
+  `python3-openpyxl` dependency if missing. Only an explicitly confirmed,
+  changed configuration is written; the ordinary known-good backup and native
+  reload process remain in use.
 - The advanced legacy web configuration forms (including web-only JARVIS
   setup) remain accessible from Backup & Restore. Use the live screen for
   ordinary settings. Close the Web UI when finished with legacy forms so

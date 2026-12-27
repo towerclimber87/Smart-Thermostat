@@ -8,6 +8,9 @@ so the browser does not get blocked by CORS when loading entities.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import hmac
 import atexit
 from difflib import SequenceMatcher
 import html
@@ -31,6 +34,7 @@ from pathlib import Path
 from urllib import request, error
 from urllib.parse import parse_qs, urlparse, urlunparse
 import web_mirror
+import excel_config
 
 ROOT = Path(__file__).resolve().parent
 PUBLIC = ROOT / "public"
@@ -142,6 +146,7 @@ _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT = 0.0
 _CONFIG_WEB_PORTAL_TOKEN = ""
 _WEB_MIRROR_FRAME_LOCK = threading.Lock()
 _WEB_MIRROR_RESTORE_LOCK = threading.Lock()
+_EXCEL_PREVIEW_KEY = secrets.token_bytes(32)
 _FAMILY_CENTER_CACHE_LOCK = threading.RLock()
 _FAMILY_CENTER_CACHE: tuple[float, tuple[str, str], dict] | None = None
 _FAMILY_CENTER_FETCH_LOCK = threading.Lock()
@@ -5566,12 +5571,178 @@ def _config_transfer_html(server_port=None) -> str:
     return web_mirror.render(initial, ROOT / "web_ui" / "panel.html")
 
 
+def _excel_native_context(page):
+    if not isinstance(page, str) or page not in excel_config.PROFILES:
+        raise excel_config.WorkbookError("Choose Blinds, Lights or Room on the live touchscreen.")
+    meta, _ = web_mirror.native_request({"op": "excel-context"})
+    if not meta.get("ok") or meta.get("excelSection") != page:
+        raise excel_config.WorkbookError("Return the unlocked, awake touchscreen to the matching main page and close any open settings.")
+
+
+def _excel_credentials(config):
+    ha = ((config.get("integrations") or {}).get("homeAssistant") or {})
+    return str(ha.get("url") or "").strip(), str(ha.get("token") or "").strip()
+
+
+def _excel_catalog(config, page):
+    url, token = _excel_credentials(config)
+    if not url or not token:
+        raise excel_config.WorkbookError("Home Assistant is not configured. New entity assignments require a live catalog.")
+    try:
+        return _fetch_ha_entities(url, token, sorted(excel_config.PROFILES[page][4]))
+    except Exception:
+        raise excel_config.WorkbookError("Home Assistant is unavailable. New or changed entity assignments cannot be validated right now.") from None
+
+
+def _excel_saved_config():
+    config = _read_panel_config_record().get("config")
+    if not isinstance(config, dict):
+        raise excel_config.WorkbookError("Saved panel configuration is unavailable. Complete panel setup first.")
+    return config
+
+
+def _excel_preview_token(handler, page, raw):
+    identity = json.dumps([page, hashlib.sha256(raw).hexdigest(),
+                           handler.headers.get("X-Panel-Client", ""),
+                           handler.headers.get("X-Thermostat-Portal", "")], separators=(",", ":"))
+    return hmac.new(_EXCEL_PREVIEW_KEY, identity.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _web_excel_download(handler):
+    page = handler.headers.get("X-Panel-Section")
+    try:
+        _excel_native_context(page)
+        config = _excel_saved_config()
+        try:
+            catalog = _excel_catalog(config, page)
+            available = True
+        except excel_config.WorkbookError:
+            catalog, available = [], False
+        data = excel_config.export_workbook(config, page, _stable_panel_serial(), catalog, available)
+        _excel_native_context(page)
+    except (excel_config.WorkbookError, RuntimeError) as exc:
+        return _json(handler, 400, {"ok": False, "error": str(exc)})
+    except Exception:
+        return _json(handler, 500, {"ok": False, "error": "Unable to create the Excel workbook."})
+    if not _mirror_authorized(handler, touch=True):
+        return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    handler.send_header("Content-Disposition", f'attachment; filename="smart-thermostat-{page.lower()}.xlsx"')
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.close_connection = True
+    try:
+        handler.wfile.write(data)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
+def _web_excel_post(handler, apply):
+    result = None
+    acquired = started = False
+    restore_id = secrets.token_urlsafe(18)
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+        limit = ((excel_config.MAX_BYTES + 2) // 3) * 4 + 8192
+        if handler.headers.get_content_type() != "application/json" or not 0 < length <= limit:
+            raise excel_config.WorkbookError("Invalid request or workbook exceeds 4 MB.")
+        handler.connection.settimeout(30)
+        body = handler.rfile.read(length)
+        if len(body) != length:
+            raise excel_config.WorkbookError("Incomplete upload.")
+        payload = json.loads(body)
+        if not isinstance(payload, dict):
+            raise excel_config.WorkbookError("Invalid upload.")
+        page = payload.get("section")
+        _excel_native_context(page)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{12,80}", handler.headers.get("X-Panel-Client", "")):
+            raise excel_config.WorkbookError("Invalid browser session.")
+        if not _verify_settings_pin(payload).get("valid"):
+            raise excel_config.WorkbookError("Incorrect Settings PIN.")
+        try:
+            raw = base64.b64decode(payload.get("workbook", ""), validate=True)
+        except (ValueError, TypeError):
+            raise excel_config.WorkbookError("Invalid Excel file encoding.") from None
+        base, rows = excel_config.parse_workbook(raw, page, _stable_panel_serial())
+        signature = _excel_preview_token(handler, page, raw)
+        if apply:
+            supplied = payload.get("previewToken")
+            if not isinstance(supplied, str) or not re.fullmatch(r"[0-9a-f]{64}", supplied) or not secrets.compare_digest(supplied, signature):
+                raise excel_config.WorkbookError("Validate this exact workbook before applying changes.")
+        config = _excel_saved_config()
+        credentials = _excel_credentials(config)
+        catalog = None
+
+        def lookup(eid):
+            nonlocal catalog
+            if catalog is None:
+                catalog = {item["entityId"]: item for item in _excel_catalog(config, page) if item.get("entityId")}
+            return catalog.get(eid)
+
+        section, preview = excel_config.plan_import(config, page, base, rows, lookup)
+        _excel_native_context(page)
+        if not _mirror_authorized(handler, touch=True):
+            return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
+        if not apply:
+            return _json(handler, 200, {"ok": True, "preview": preview, "previewToken": signature})
+        if not preview["changed"]:
+            return _json(handler, 200, {"ok": True, "message": "No changes to save."})
+        acquired = _WEB_MIRROR_RESTORE_LOCK.acquire(blocking=False)
+        if not acquired:
+            return _json(handler, 409, {"ok": False, "error": "Another configuration update is in progress."})
+        with _CONFIG_WEB_PORTAL_LOCK:
+            if not _mirror_authorized(handler, touch=True):
+                return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
+            begin, _ = web_mirror.native_request({"op": "restore-begin", "restoreId": restore_id, "section": page})
+            if not begin.get("ok"):
+                raise excel_config.WorkbookError(begin.get("error", "Touchscreen is busy. Retry shortly."))
+            started = True
+        with _PANEL_CONFIG_LOCK:
+            if not _verify_settings_pin(payload).get("valid"):
+                raise excel_config.WorkbookError("Settings PIN changed. Validate the workbook again.")
+            latest = _excel_saved_config()
+            if _excel_credentials(latest) != credentials:
+                raise excel_config.WorkbookError("Home Assistant configuration changed. Validate the workbook again.")
+            section, preview = excel_config.plan_import(latest, page, base, rows, lookup)
+            if preview["changed"]:
+                candidate = dict(latest)
+                candidate[excel_config.PROFILES[page][0]] = section
+                _write_panel_config_record(candidate)
+            result = {"ok": True, "message": f"{page} configuration verified and saved."}
+    except excel_config.WorkbookError as exc:
+        result = {"ok": False, "error": str(exc)}
+    except (ValueError, TypeError, OSError):
+        result = {"ok": False, "error": "Invalid or incomplete Excel upload. No Excel changes were applied."}
+    except Exception:
+        result = {"ok": False, "error": "Excel operation could not be completed. Check the panel before retrying."}
+    finally:
+        if started:
+            try:
+                done, _ = web_mirror.native_request({"op": "restore-finish", "restoreId": restore_id})
+                requested = bool(done.get("ok"))
+            except Exception:
+                requested = False
+            if result and result.get("ok"):
+                result["panelReloadRequested"] = requested
+                result["message"] += (" The touchscreen is reloading." if requested else
+                                      " The touchscreen could not be notified; restart the native service before editing.")
+        if acquired:
+            _WEB_MIRROR_RESTORE_LOCK.release()
+    return _json(handler, 200 if result.get("ok") else 400, result)
+
+
 def _web_mirror_get(handler, path):
     if not _mirror_authorized(handler):
         return _json(handler, 403, {"ok": False, "error": "Web UI is closed or this session has expired."})
     port = getattr(handler.server, "server_address", (None, None))[1]
     if path == "/api/web-mirror/status":
         return _json(handler, 200, {"ok": True, **_mirror_summary(port)})
+    if path == "/api/web-mirror/excel/download":
+        return _web_excel_download(handler)
     if path == "/api/web-mirror/backup":
         if not _mirror_authorized(handler, touch=True):
             return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
@@ -5603,6 +5774,9 @@ def _web_mirror_get(handler, path):
     handler.send_header("X-Panel-Width", str(meta["width"]))
     handler.send_header("X-Panel-Height", str(meta["height"]))
     handler.send_header("X-Panel-Interactive", "1" if meta.get("interactive") else "0")
+    section = meta.get("excelSection")
+    if isinstance(section, str) and section in excel_config.PROFILES:
+        handler.send_header("X-Panel-Excel-Section", section)
     handler.send_header("Connection", "close")
     handler.end_headers()
     handler.close_connection = True
@@ -5654,6 +5828,8 @@ def _web_mirror_restore(handler, payload):
 def _web_mirror_post(handler, path):
     if not _mirror_authorized(handler):
         return _json(handler, 403, {"ok": False, "error": "Web UI is closed or this session has expired."})
+    if path in {"/api/web-mirror/excel/preview", "/api/web-mirror/excel/apply"}:
+        return _web_excel_post(handler, path.endswith("/apply"))
     if path not in {"/api/web-mirror/pointer", "/api/web-mirror/restore", "/api/web-mirror/close"}:
         return _json(handler, 404, {"ok": False})
     try:

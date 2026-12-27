@@ -173,6 +173,18 @@ class NativePanelMirror(QObject):
             raise RuntimeError("The touchscreen is not in kiosk fullscreen mode")
         return screen, geo
 
+    def _excel_section(self):
+        w = self.window
+        page = getattr(w, "current_name", "")
+        if (page not in {"Blinds", "Lights", "Room"} or self.restore_id
+                or any(getattr(w, flag, False) for flag in (
+                    "navigation_locked", "_display_sleeping", "_thermal_protection_active",
+                    "_settings_dialog_open", "_info_dialog_open", "_web_restore_in_progress"))
+                or QApplication.activeModalWidget() is not None
+                or QApplication.activePopupWidget() is not None):
+            return ""
+        return page
+
     def _capture(self):
         screen, geo = self._geometry()
         now = self.clock()
@@ -201,6 +213,7 @@ class NativePanelMirror(QObject):
         return {
             "ok": True, "width": width, "height": height,
             "interactive": self.pointer is not None and not thermal and not self.restore_id,
+            "excelSection": self._excel_section(),
         }, body
 
     def _release(self):
@@ -241,10 +254,17 @@ class NativePanelMirror(QObject):
             if not isinstance(result, dict) or not isinstance(result.get("config"), dict) or not isinstance(result.get("thermostat"), dict):
                 self.window.toast.show_message("Configuration reload was incomplete; restart the UI before editing settings.", 6500)
 
-    def _begin_restore(self, restore_id):
+    def _begin_restore(self, restore_id, section=None):
         if not isinstance(restore_id, str) or not 1 <= len(restore_id) <= 100:
             raise ValueError("Invalid restore request")
         w = self.window
+        if section is not None and self._excel_section() != section:
+            raise ValueError("Return the touchscreen to the matching main page before applying Excel changes.")
+        lights = getattr(w, "pages", {}).get("Lights")
+        if any(getattr(lights, name, None) for name in (
+                "_light_pending", "_light_color_pending", "_light_power_pending",
+                "_light_inflight", "_light_color_inflight")):
+            raise ValueError("Wait for the pending light adjustments to complete.")
         # Avoid racing an already-dispatched native save or device action.
         pending_page = any(getattr(page, "_async_jobs", {}) for page in getattr(w, "pages", {}).values())
         pending_main = any(not key.startswith(("screen-lock-command-", "screen-lock-state-"))
@@ -289,8 +309,10 @@ class NativePanelMirror(QObject):
         if op == "cancel-all":
             self._release()
             return {"ok": True}, b""
+        if op == "excel-context":
+            return {"ok": True, "excelSection": self._excel_section()}, b""
         if op == "restore-begin":
-            self._begin_restore(message.get("restoreId"))
+            self._begin_restore(message.get("restoreId"), message.get("section"))
             return {"ok": True}, b""
         if op == "restore-finish":
             self._finish_restore(message.get("restoreId"))

@@ -158,6 +158,24 @@ class NativeMirrorTests(unittest.TestCase):
         self.window.reloadAllCompleted.emit({"config":{},"thermostat":{}})
         self.assertFalse(self.window._web_restore_in_progress)
 
+    def test_excel_section_matches_visible_page_and_respects_guards(self):
+        self.window.current_name = "Thermostat"
+        self.assertEqual(self.bridge.handle({"op": "excel-context"})[0]["excelSection"], "")
+        for name in ("Blinds", "Lights", "Room"):
+            self.window.current_name = name
+            self.assertEqual(self.bridge.handle({"op": "excel-context"})[0]["excelSection"], name)
+        for flag in ("navigation_locked", "_display_sleeping", "_settings_dialog_open", "_thermal_protection_active"):
+            setattr(self.window, flag, True)
+            self.assertEqual(self.bridge.handle({"op": "excel-context"})[0]["excelSection"], "")
+            setattr(self.window, flag, False)
+        with self.assertRaises(ValueError):
+            self.bridge.handle({"op": "restore-begin", "restoreId": "excel", "section": "Blinds"})
+        self.bridge.handle({"op": "restore-begin", "restoreId": "excel", "section": "Room"})
+        self.assertEqual(self.bridge.handle({"op": "excel-context"})[0]["excelSection"], "")
+        self.bridge.handle({"op": "restore-finish", "restoreId": "excel"})
+        self.window.reloadAllCompleted.emit({"config": {}, "thermostat": {}})
+        self.assertEqual(self.bridge.handle({"op": "excel-context"})[0]["excelSection"], "Room")
+
     def test_abandoned_restore_reloads_then_unblocks(self):
         self.bridge.handle({"op":"restore-begin","restoreId":"abc"})
         self.now+=121
@@ -272,6 +290,10 @@ class PortalTests(unittest.TestCase):
         page=web_mirror.render({"summary":{"name":"</script><script>bad()</script>"}},template)
         self.assertNotIn("</script><script>bad()",page)
         self.assertIn(r"\u003c/script",page)
+        self.assertLess(page.index('id="fullscreen"'),page.index('id="backup-restore"'))
         self.assertLess(page.index('id="backup-restore"'),page.index('id="shutdown-web-ui"'))
+        self.assertIn('id="exit-fullscreen"',page)
+        self.assertIn('id="download-excel"',page)
+        self.assertIn('id="upload-excel"',page)
         self.assertIn('id="panel-image"',page)
         self.assertNotIn("__PANEL_BOOTSTRAP__",page)

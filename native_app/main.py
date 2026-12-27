@@ -2859,7 +2859,9 @@ class Header(QWidget):
         self.time_pill.setMinimumWidth(78)
         self.time_pill.setFixedHeight(34)
         themed_stylesheet(self.time_pill, "background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(200,222,220,0.18),stop:1 rgba(34,53,58,0.67)); color:#f6f8ff; border:1px solid rgba(200,225,225,0.30); border-radius:16px; padding:4px 10px;", "background:rgba(65,73,92,0.52); color:#f6f8ff; border:1px solid rgba(155,174,208,0.22); border-radius:16px; padding:4px 10px;")
-        self.info = IconCircle("i", "info", 44, active=False)
+        self.info = IconCircle("↻", "info", 44, active=False)
+        self.info.setToolTip("System information & firmware update")
+        self.info.setAccessibleName("System information & firmware update")
         self.info.setFont(font(20, QFont.Black))
         self.gear = IconCircle("⚙", "settings", 44, active=False)
         self.gear.setFont(font(16, QFont.Black))
@@ -23160,6 +23162,8 @@ class MainWindow(Background):
         self.pages["House"].populate(peers)
 
     def check_auto_navigation(self):
+        if getattr(self, "_web_restore_in_progress", False):
+            return
         if self.current_name == "House":
             return
         try:
@@ -23961,6 +23965,8 @@ class MainWindow(Background):
             p.sync(self.s.config, self.s.thermostat)
 
     def poll(self):
+        if getattr(self, "_web_restore_in_progress", False):
+            return
         try:
             if getattr(self, "_thermal_protection_active", False):
                 return

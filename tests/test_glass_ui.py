@@ -60,6 +60,18 @@ class GlassUiTests(unittest.TestCase):
         QTest.mouseClick(header.nav.buttons["Audio"], Qt.LeftButton)
         self.assertEqual(len(spy), 6)
 
+    def test_update_icon_has_same_footprint_and_opens_existing_info_action(self):
+        header = self.show(self.native.Header(), 1280, 102)
+        header.clock.stop()
+        spy = QSignalSpy(header.infoClicked)
+        self.assertEqual((header.info.width(), header.info.height()), (44, 44))
+        self.assertIn("firmware update", header.info.accessibleName())
+        for original in (True, False):
+            with patch.object(self.widgets, "original_theme", return_value=original):
+                self.assertFalse(header.info.grab().isNull())
+        QTest.mouseClick(header.info, Qt.LeftButton)
+        self.assertEqual(len(spy), 1)
+
     def test_mode_arch_tracks_confirmed_state_and_preserves_touch(self):
         rail = self.widgets.GlassModeRail()
         buttons = [rail.add_mode(name.lower(), name, 94 if name == "Arriving" else 76)
