@@ -484,6 +484,132 @@ class CameraQtTests(unittest.TestCase):
                 QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
                 self.app.processEvents()
 
+    def test_gallery_presentation_resumes_after_jarvis_and_camera(self):
+        import photo_frame
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            store=photo_frame.PhotoStore(root)
+            store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True,shuffle=False,
+                                     intervalSeconds=10,durationMinutes=2,replaceAutoSleep=True,autoSleepGallery="artwork"))
+            for gallery in (store,store.artwork):
+                gallery.add("one.jpg",jpeg(80,50))
+                gallery.add("two.jpg",jpeg(80,50,"blue"))
+            stack.enter_context(patch.object(main,"PHOTO_STORE",store))
+            for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state","poll_visible_page_now",
+                        "refresh_alarm_state","update_sync_button_state","_ui_stall_watchdog","run_async","_run_display_power_command"):
+                stack.enter_context(patch.object(main.MainWindow,name,lambda *a,**k:None))
+            stack.enter_context(patch.object(main.MainWindow,"read_screen_brightness_percent",return_value=100))
+            stack.enter_context(patch.object(main.Page,"run_async",lambda *a,**k:None))
+            stack.enter_context(patch.object(CameraController,"tick",lambda *a:None))
+            stack.enter_context(patch.object(CameraScreen,"poll",lambda *a:None))
+            window=main.MainWindow()
+            try:
+                for timer in window.findChildren(QTimer):timer.stop()
+                window.resize(1280,800);window.show();self.app.processEvents()
+                window.s.config["camera"]={**config(),"triggerCameras":[entry(50)]}
+                window.refresh_camera_feature()
+                ctrl=window.camera_controller
+                frame=window.photo_frame_overlay
+                assistant=window.assistant_overlay
+                def status(request,stage):
+                    window._handle_assistant_status_completed({"data":{"assistant":{"active":stage!="idle",
+                        "stage":stage,"requestId":request,"spokenResponse":"Announcement","speechPlayed":True}}})
+                    self.app.processEvents()
+                def verify_resumed(gallery,photo_id,order,pos):
+                    self.assertTrue(frame.active())
+                    self.assertFalse(frame.paused())
+                    self.assertTrue(frame.isVisible())
+                    self.assertEqual(window._active_gallery,gallery)
+                    self.assertEqual(frame._previous,photo_id)
+                    self.assertEqual(frame._order,order)
+                    self.assertEqual(frame._position,pos)
+                    self.assertTrue(frame._slide_timer.isActive())
+                    self.assertTrue(frame._duration_timer.isActive())
+                    self.assertEqual(window._screen_brightness_pct,35)
+
+                for i,gallery in enumerate(("photos","artwork")):
+                    self.assertTrue(window.open_photo_frame(automatic=gallery=="artwork",gallery=gallery))
+                    frame._advance()
+                    photo_id,order,pos=frame._previous,list(frame._order),frame._position
+                    # Preserve both remaining timers and the exact slide.
+                    frame._slide_timer.start(6000)
+                    frame._duration_timer.start(45000)
+                    status(200+i*10,"speaking")
+                    self.assertTrue(assistant.isVisible())
+                    self.assertTrue(frame.active())
+                    self.assertTrue(frame.paused())
+                    self.assertFalse(frame.isVisible())
+                    self.assertFalse(frame._slide_timer.isActive())
+                    self.assertFalse(frame._duration_timer.isActive())
+                    self.assertEqual(window._screen_brightness_pct,100)
+                    # Stale timer callbacks cannot advance or end a paused gallery.
+                    frame._slide_timer.timeout.emit()
+                    frame._duration_timer.timeout.emit()
+                    self.assertEqual(frame._previous,photo_id)
+                    self.assertTrue(frame.active())
+                    status(200+i*10,"idle")
+                    verify_resumed(gallery,photo_id,order,pos)
+                    self.assertGreater(frame._slide_timer.remainingTime(),4800)
+                    self.assertLessEqual(frame._slide_timer.remainingTime(),6500)
+                    self.assertGreater(frame._duration_timer.remainingTime(),42000)
+                    self.assertLessEqual(frame._duration_timer.remainingTime(),46000)
+
+                    # The trigger monitor must establish an edge while artwork
+                    # is on screen; camera overrides the gallery and JARVIS.
+                    ctrl.reset_edges()
+                    self.assertTrue(ctrl.allowed())
+                    ctrl.apply_states((ctrl._generation,{"binary_sensor.door":"off","event.doorbell":"old"}))
+                    status(201+i*10,"processing")
+                    ctrl.apply_states((ctrl._generation,{"binary_sensor.door":"on","event.doorbell":"old"}))
+                    self.app.processEvents()
+                    self.assertEqual(window.current_name,"Camera")
+                    self.assertTrue(frame.paused())
+                    self.assertFalse(assistant.isVisible())
+                    self.assertTrue(window.pages["Camera"].timer.isActive())
+                    status(201+i*10,"speaking")
+                    status(202+i*10,"speaking")
+                    self.assertFalse(assistant.isVisible())
+                    self.assertFalse(frame.isVisible())
+                    # A second camera event extends the same interruption.
+                    ctrl.apply_states((ctrl._generation,{"binary_sensor.door":"on","event.doorbell":"fresh"}))
+                    self.assertTrue(ctrl.timeout.isActive())
+                    if gallery=="photos":
+                        ctrl.timeout.timeout.emit()
+                    else:
+                        window._display_wake_block_until=0
+                        QTest.mouseClick(window.pages["Camera"].tiles[entry(50)["entityId"]],Qt.LeftButton)
+                    self.app.processEvents()
+                    self.assertEqual(window.current_name,"Thermostat")
+                    verify_resumed(gallery,photo_id,order,pos)
+                    status(202+i*10,"speaking")
+                    self.assertFalse(assistant.isVisible())
+                    status(202+i*10,"idle")
+                    verify_resumed(gallery,photo_id,order,pos)
+                    window.close_photo_frame()
+
+                # A manually selected camera likewise ignores announcements.
+                window.set_page("Camera")
+                status(300,"speaking")
+                self.assertFalse(assistant.isVisible())
+                self.assertTrue(window.pages["Camera"].timer.isActive())
+                window.set_page("Thermostat")
+                status(300,"idle")
+
+                # Explicit sleep during an interruption cancels the saved
+                # gallery instead of resurrecting it after JARVIS ends.
+                window.open_photo_frame(gallery="artwork")
+                status(301,"processing")
+                self.assertTrue(frame.paused())
+                window.enter_display_sleep(manual=True)
+                self.assertFalse(frame.active())
+                status(301,"idle")
+                self.assertFalse(frame.active())
+                self.assertTrue(window._display_sleeping)
+            finally:
+                self.app.removeEventFilter(window)
+                window.close();window.deleteLater()
+                QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+                self.app.processEvents()
+
     def test_main_navigation_trigger_timeout_and_disable(self):
         with ExitStack() as stack:
             for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state","poll_visible_page_now",

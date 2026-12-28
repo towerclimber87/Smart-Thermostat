@@ -37,7 +37,7 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Camera (17.51)
+## Camera (17.52)
 
 **Comfort Setup → Features → Camera** enables an optional top navigation tab.
 Choose the Home Assistant camera entities (up to 30), assign their numbered
@@ -95,10 +95,12 @@ dismisses that animation and displays the configured camera(s) for their full
 timeout. Assistant status updates cannot obscure the triggered view, and an
 overlapping request is not replayed after the camera closes. Assistant backend
 commands and spoken audio continue unchanged; new requests after the trigger
-operate normally. Manual camera browsing retains the existing assistant behavior.
+operate normally. Manually selected camera views also retain visual priority
+over JARVIS notifications. A configured camera trigger can interrupt either
+gallery and restores its exact slideshow session when the camera ends.
 Images and trigger polling are suspended when screen protection, sleep, alarm,
-a photo frame or a settings modal takes priority; temporary views do not wake
-an explicitly sleeping panel.
+or a settings modal takes priority; temporary views do not wake an explicitly
+sleeping panel.
 Manual/HA sleep is always honored. No new service, streaming decoder, or
 package is required. Saved camera assignments are device-local panel
 configuration and survive the standard safe firmware update/JSON backup.
@@ -172,7 +174,7 @@ peers whose update start could not be confirmed. A launch
 acknowledgement is not a guarantee that installation has finished successfully.
 Each panel retains its own update checks, configuration, and rollback safeguards.
 
-## Photo Frame (17.50)
+## Photo Frame (17.52)
 
 Photo Frame is optional. In **Comfort Setup → Features → Photo Frame**, check
 **Enable Frame** and save. The modern Photos button appears to the right of the sleep
@@ -193,6 +195,14 @@ exit. With one photo no navigation strips are shown. Manual navigation resets
 only the seconds-per-photo timer, not the total slideshow duration. HVAC continues
 running; explicit HA sleep, thermal protection, alarm and panel-lock behavior
 take priority. Uploads/deletions can update the active slideshow.
+JARVIS presentations and configured camera triggers temporarily pause manual
+or automatic photo/artwork playback, including its slide and duration timers.
+The same image (if still available), gallery and shuffle history resume as soon
+as the higher-priority view ends. Camera takes precedence over simultaneous
+JARVIS presentation without stopping speech. Normal screen brightness is
+restored during the interruption and the gallery cap is reapplied on return.
+Explicit sleep, lock, alarms, thermal protection, or deliberate navigation
+away cancel the suspended gallery instead of reopening it later.
 
 **Replace Auto Sleep** is an additional optional checkbox,
 disabled by default. When both Photo Frame and this option are enabled, the
@@ -202,7 +212,7 @@ Home Assistant entity rule configured to sleep the screen still turn the
 display completely off, even when a slideshow is already active. A tap outside
 the navigation strips exits the automatic frame without passing the touch to the thermostat controls.
 If Motion auto on is enabled, a new motion detection also exits an automatic
-frame. The configured total photo duration applies: 0 runs continuously;
+frame while the gallery is visible (not while temporarily interrupted). The configured total photo duration applies: 0 runs continuously;
 a finite duration ends in actual screen sleep (manual photo playback still
 returns to the thermostat). If the photo library is empty or unreadable,
 the inactivity timeout falls back to ordinary screen sleep. This option

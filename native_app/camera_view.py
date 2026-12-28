@@ -544,6 +544,7 @@ class CameraController(QObject):
         if self.prior is None:
             self.prior = self.window.current_name
             self.window.suppress_assistant_for_camera()
+            self.window.pause_photo_frame_for_interruption()
             self.page.set_temporary(True)
             self.window.set_page("Camera", force=True, camera_internal=True)
         self.timeout.start(self.settings["timeoutSeconds"] * 1000)
@@ -578,3 +579,4 @@ class CameraController(QObject):
                 # policy to resume normally instead of bouncing immediately.
                 self.window._last_auto_nav_at = time.monotonic()
                 self.window.set_page(prior, force=True, camera_internal=True)
+        self.window.position_sleep_controls()

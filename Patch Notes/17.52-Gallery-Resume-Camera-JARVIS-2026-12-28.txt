@@ -1,0 +1,26 @@
+IHA Smart Thermostat 17.52
+December 28, 2026
+
+Camera and gallery presentation continuity
+- Both manually selected camera views and automatic camera events retain visual
+  priority over JARVIS notifications; voice audio and backend commands continue.
+- Photos and Artwork are now suspended rather than closed for a JARVIS
+  presentation or a configured camera event. Resume the same gallery, current
+  image (if still present), shuffle history and remaining slide/duration timers.
+- A camera event may interrupt either gallery directly, or preempt a JARVIS
+  presentation already interrupting a gallery. Camera dismissal/timeout
+  returns to the gallery, without replaying suppressed JARVIS animations.
+- Restore regular brightness during interruptions and reapply the existing
+  slideshow brightness cap when playback resumes. Timers stop while suspended.
+- Manual/HA sleep, screen lock, alarm, thermal protection, disabled/invalid
+  galleries, and deliberate navigation away still cancel playback. Motion wake
+  no longer discards a suspended auto-sleep gallery during a camera/JARVIS event.
+- Existing network sharing, automatic peer sync, artwork, camera timeout and
+  configuration are unchanged.
+
+Validation: 260 unittest cases: 249 passed, 11 skipped (optional openpyxl
+dependency absent), no failures. Offscreen Qt coverage verifies manual and
+automatic gallery sessions, preserved image/order/timers, simultaneous
+camera/JARVIS priority, timeout and touch dismissal, manual camera voice
+notifications, stale paused timer callbacks and explicit sleep cancellation.
+Physical panel and live notifications remain to be verified.

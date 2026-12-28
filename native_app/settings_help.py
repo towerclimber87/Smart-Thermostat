@@ -37,12 +37,12 @@ SECTIONS = {
         "One assigned camera is fullscreen; tap it to return. With multiple cameras, tap a tile to expand it and tap again to restore the same grid. Auto-Navigate uses three times the usual inactivity delay for Camera. "
         "Visible snapshots refresh once a second when available. Optional trigger entries use new state changes; "
         "any matching entry opens the selected one or two cameras for the configured timeout (one camera uses the full screen), then returns to the previous tab. "
-        "Camera viewing and triggers remain available in Kid Mode. Configured camera triggers take visual priority over JARVIS; overlapping assistant animations are ignored without stopping voice audio. Sleep, screen lock, alarms and thermal protection still take priority. Automatic triggers pause during Web UI maintenance. Save Camera Settings to apply."
+        "Camera viewing and triggers remain available in Kid Mode. Camera views take visual priority over JARVIS without stopping voice audio. Configured triggers temporarily interrupt Photos or Artwork and resume the same gallery afterward. Sleep, screen lock, alarms and thermal protection still take priority. Automatic triggers pause during Web UI maintenance. Save Camera Settings to apply."
     ),
     "Photo Frame": (
         "Photo Frame", "Display photos or artwork as an edge-to-edge slideshow.",
         "Enable Frame to show Photos beside the sleep moon; Artwork appears when artwork exists. Each gallery holds up to 60 images. "
-        "Set seconds per image, total duration and shuffle. Playback is capped at 35% brightness. Tap the overlaid side arrows to navigate and elsewhere to exit. "
+        "Set seconds per image, total duration and shuffle. Playback is capped at 35% brightness. Tap the overlaid side arrows to navigate and elsewhere to exit. Camera triggers and JARVIS temporarily pause the gallery and resume the same image and timers afterward. "
         "Replace Auto Sleep substitutes your selected Photos or Artwork gallery for inactivity and no-motion timeouts. A finite automatic slideshow ends in real sleep; the moon and HA sleep still turn off the screen. "
         "Network Photo Sharing provides separate Photos and Artwork Samba shares using the Settings PIN; find addresses in Photo Frame Link. Delete a managed image to remove it from its gallery and opted-in synced panels. Enable Sync galleries on each participating panel. No new key or pairing is required. "
         "Sync is independent of Home Assistant and SMB. Kid Mode allows both galleries. Sleep, alarm, thermal protection and screen lock take priority."

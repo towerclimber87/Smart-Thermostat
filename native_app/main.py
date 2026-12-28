@@ -21311,8 +21311,26 @@ class MainWindow(Background):
         alarm = str(self.s.live_alarm_entity().get("state") or "").lower()
         return (self.navigation_locked or self._display_sleeping or self._thermal_protection_active
                 or getattr(self, "_web_restore_in_progress", False)
-                or self.assistant_overlay.is_active() or safety in {"heat", "cool"}
+                or safety in {"heat", "cool"}
                 or alarm in {"pending", "triggered"} or self.modal_interaction_active())
+
+    def pause_photo_frame_for_interruption(self):
+        """Keep the gallery session while another view owns the display."""
+        if not self.photo_frame_active() or not self.photo_frame_overlay.pause():
+            return
+        target = getattr(self,"_screen_brightness_automation_target",None)
+        restore = target if target is not None else getattr(self,"_photo_frame_previous_brightness",None)
+        if restore is not None and restore != self._screen_brightness_pct:
+            self.set_screen_brightness_percent(restore)
+
+    def resume_photo_frame_after_interruption(self):
+        if not self.photo_frame_active() or not self.photo_frame_overlay.paused():
+            return
+        # Save the current regular brightness so changes made while the
+        # camera or assistant was visible are retained after slideshow exit.
+        self._photo_frame_previous_brightness = self._screen_brightness_pct
+        if self.photo_frame_overlay.resume() and self._screen_brightness_pct > PHOTO_FRAME_BRIGHTNESS_CAP:
+            self.set_screen_brightness_percent(PHOTO_FRAME_BRIGHTNESS_CAP)
 
     def refresh_photo_frame(self):
         if not hasattr(self, "photo_frame_overlay"):
@@ -21347,7 +21365,8 @@ class MainWindow(Background):
         if self.photo_frame_active():
             return True
         settings = self._photo_snapshot["settings"]
-        if self.photo_frame_interrupted() or not settings["enabled"]:
+        if (self.photo_frame_interrupted() or self.assistant_overlay.is_active()
+                or self.camera_trigger_active() or not settings["enabled"]):
             return False
         if automatic and not settings["replaceAutoSleep"]:
             return False
@@ -21414,6 +21433,9 @@ class MainWindow(Background):
         """Finite or unreadable automatic playback ends in real sleep, not a loop."""
         if not self.photo_frame_active():
             return
+        if self.photo_frame_overlay.paused():
+            self.close_photo_frame()  # never sleep over a higher-priority view
+            return
         if getattr(self, "_photo_frame_auto_sleep", False) and not self.photo_frame_interrupted():
             # Direct call deliberately bypasses the inactivity replacement.
             self.enter_display_sleep(manual=False)
@@ -21439,7 +21461,7 @@ class MainWindow(Background):
 
     def position_sleep_controls(self):
         try:
-            if self.camera_trigger_active():
+            if self.camera_presentation_active():
                 self.suppress_assistant_for_camera()
             assistant_active = bool(
                 hasattr(self, "assistant_overlay")
@@ -21460,8 +21482,13 @@ class MainWindow(Background):
                 # Photo playback is read-only: Kid Mode does not hide the shortcut.
                 show_photo = (photo_enabled and self.current_name == "Thermostat" and not assistant_active
                               and not self._display_sleeping and not self._thermal_protection_active)
-                if self.photo_frame_active() and self.photo_frame_interrupted():
-                    self.close_photo_frame()
+                if self.photo_frame_active():
+                    if self.photo_frame_interrupted():
+                        self.close_photo_frame()
+                    elif assistant_active or self.camera_trigger_active():
+                        self.pause_photo_frame_for_interruption()
+                    else:
+                        self.resume_photo_frame_after_interruption()
                 self.photo_frame_overlay.setGeometry(self.rect())
                 show_art = show_photo and bool(self._artwork_snapshot["photos"])
                 self.artwork_button.move(sleep_x, sleep_y)
@@ -21536,7 +21563,8 @@ class MainWindow(Background):
             elif hasattr(self, "sleep_button") and not getattr(self, "_display_sleeping", False):
                 self.sleep_button.raise_()
 
-            if self.photo_frame_active() and not assistant_active and not self._display_sleeping:
+            if (self.photo_frame_active() and not self.photo_frame_overlay.paused()
+                    and not assistant_active and not self._display_sleeping):
                 self.photo_frame_overlay.raise_()
             if getattr(self, "_thermal_protection_active", False) and hasattr(self, "thermal_overlay"):
                 if hasattr(self, "sleep_button"):
@@ -22470,7 +22498,7 @@ class MainWindow(Background):
     def set_screen_brightness_percent(self, percent: int, show_feedback: bool = False):
         pct = int(clamp(percent, SCREEN_BRIGHTNESS_MIN_PERCENT, SCREEN_BRIGHTNESS_MAX_PERCENT))
         overlay = getattr(self,"photo_frame_overlay",None)
-        if overlay is not None and overlay.active():
+        if overlay is not None and overlay.active() and not overlay.paused():
             pct = min(PHOTO_FRAME_BRIGHTNESS_CAP,pct)
         self._screen_brightness_pct = pct
         self._screen_brightness_pending_pct = pct
@@ -22783,7 +22811,7 @@ class MainWindow(Background):
         if self._display_sleeping and self._manual_sleep_touch_only:
             return
         overlay = getattr(self,"photo_frame_overlay",None)
-        effective_target = min(50,target) if overlay is not None and overlay.active() else target
+        effective_target = min(50,target) if overlay is not None and overlay.active() and not overlay.paused() else target
         if int(getattr(self, "_screen_brightness_pct", effective_target)) != effective_target:
             self.set_screen_brightness_percent(effective_target, show_feedback=False)
 
@@ -22904,7 +22932,8 @@ class MainWindow(Background):
         if motion:
             self._last_motion_activity_at = now
             if (bool(settings.get("motionAutoWakeEnabled")) and not was_motion_active
-                    and getattr(self, "_photo_frame_auto_sleep", False) and self.photo_frame_active()):
+                    and getattr(self, "_photo_frame_auto_sleep", False) and self.photo_frame_active()
+                    and not self.photo_frame_overlay.paused()):
                 self.close_photo_frame()
                 return
             if (
@@ -23121,6 +23150,12 @@ class MainWindow(Background):
         # even during the page transition, and for its entire configured timeout.
         return controller is not None and controller.prior is not None
 
+    def camera_presentation_active(self):
+        # An idle slideshow can cover a manually selected Camera tab. In
+        # that case the gallery, not its underlying page, owns presentation.
+        return self.camera_trigger_active() or (
+            getattr(self, "current_name", None) == "Camera" and not self.photo_frame_active())
+
     def suppress_assistant_for_camera(self):
         """Dismiss visual JARVIS only; never stop backend commands or audio."""
         overlay = getattr(self, "assistant_overlay", None)
@@ -23134,8 +23169,9 @@ class MainWindow(Background):
         # and priority/safety conditions below still apply.
         if (getattr(self, "_display_sleeping", False) or getattr(self, "navigation_locked", False)
                 or getattr(self, "_thermal_protection_active", False) or getattr(self, "_web_restore_in_progress", False)
-                or self.photo_frame_active() or self.modal_interaction_active()
-                or (not (for_trigger or self.camera_trigger_active())
+                or (self.photo_frame_active() and not (for_trigger or self.camera_trigger_active()))
+                or self.modal_interaction_active()
+                or (not (for_trigger or self.camera_presentation_active())
                     and hasattr(self, "assistant_overlay") and self.assistant_overlay.is_active())):
             return False
         t = self.s.thermostat or {}
@@ -23189,9 +23225,10 @@ class MainWindow(Background):
             self.header.set_page(self.current_name)
             return
         controller = getattr(self, "camera_controller", None)
-        if controller is not None and not camera_internal and controller.prior is not None:
+        cancelled_camera = controller is not None and not camera_internal and controller.prior is not None
+        if cancelled_camera:
             controller.cancel()
-        if self.photo_frame_active() and name != self.current_name:
+        if self.photo_frame_active() and not camera_internal and (name != self.current_name or cancelled_camera):
             self.close_photo_frame()
         if name == "House" and self.current_name == "House" and not self.navigation_locked:
             self.pages["House"].show_list()
@@ -23227,6 +23264,8 @@ class MainWindow(Background):
         elif name != "Audio":
             self._audio_page_inactive_since = 0.0
         self.current_name = name
+        if name == "Camera" and self.camera_presentation_active():
+            self.suppress_assistant_for_camera()
         self._last_page_change_at = now
         # Touchscreens can emit a ghost release after a nav tap. Do not let
         # that release open the nearby info button while the page is changing.
@@ -23656,7 +23695,7 @@ class MainWindow(Background):
             request_id = int(assistant.get("requestId") or 0)
         except (TypeError, ValueError, OverflowError):
             request_id = 0
-        if self.camera_trigger_active():
+        if self.camera_presentation_active():
             self.suppress_assistant_for_camera()
             self._camera_ignored_assistant_request = request_id if active else None
             return

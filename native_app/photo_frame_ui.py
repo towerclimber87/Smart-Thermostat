@@ -170,6 +170,9 @@ class PhotoFrameOverlay(QAbstractButton):
         self._pixmap = QPixmap()
         self._settings = {}
         self._revision = None
+        self._paused = False
+        self._paused_slide_ms = None
+        self._paused_duration_ms = None
         # A bounded timeline remembers actual shuffled playback in both
         # directions, including across automatic cycle boundaries.
         self._order = []
@@ -185,12 +188,45 @@ class PhotoFrameOverlay(QAbstractButton):
         self._slide_timer.timeout.connect(self._auto_advance)
         self._duration_timer = QTimer(self)
         self._duration_timer.setSingleShot(True)
-        self._duration_timer.timeout.connect(self.playbackEnded)
+        self._duration_timer.timeout.connect(self._duration_expired)
         self.clicked.connect(self.finished)
         self.hide()
 
     def active(self):
         return self._revision is not None
+
+    def paused(self):
+        return self._paused
+
+    def pause(self):
+        """Suspend the presentation, not the gallery, history or decoded frame."""
+        if not self.active() or self._paused:
+            return False
+        self._paused = True
+        self._paused_slide_ms = max(1, self._slide_timer.remainingTime()) if self._slide_timer.isActive() else None
+        self._paused_duration_ms = max(1, self._duration_timer.remainingTime()) if self._duration_timer.isActive() else None
+        self._slide_timer.stop()
+        self._duration_timer.stop()
+        self.setDown(False)
+        self._previous_button.setDown(False)
+        self._next_button.setDown(False)
+        self.hide()
+        return True
+
+    def resume(self):
+        if not self.active() or not self._paused:
+            return False
+        slide, duration = self._paused_slide_ms, self._paused_duration_ms
+        self._paused = False
+        self._paused_slide_ms = self._paused_duration_ms = None
+        self._layout_navigation()
+        self.show()
+        self.raise_()
+        if len(self._ids) > 1:
+            self._slide_timer.start(slide if slide is not None else self._settings["intervalSeconds"] * 1000)
+        if duration is not None:
+            self._duration_timer.start(duration)
+        return True
 
     def start(self, snapshot):
         self.stop()
@@ -265,14 +301,21 @@ class PhotoFrameOverlay(QAbstractButton):
                 return True
         return False
 
+    def _duration_expired(self):
+        if self.active() and not self._paused:
+            self.playbackEnded.emit()
+
     def _restart_slide_timer(self):
+        if self._paused:
+            self._paused_slide_ms = self._settings["intervalSeconds"] * 1000 if len(self._ids) > 1 else None
+            return
         if len(self._ids) > 1:
             self._slide_timer.start(self._settings["intervalSeconds"] * 1000)
         else:
             self._slide_timer.stop()
 
     def _navigate(self, direction):
-        if not self.active() or len(self._ids) < 2:
+        if not self.active() or self._paused or len(self._ids) < 2:
             return
         if not self._load_step(direction):
             self.playbackEnded.emit()
@@ -282,7 +325,7 @@ class PhotoFrameOverlay(QAbstractButton):
         self._restart_slide_timer()
 
     def _auto_advance(self):
-        if not self.active() or len(self._ids)<2:
+        if not self.active() or self._paused or len(self._ids)<2:
             return
         # Do not move the touch target while a finger is pressed against it.
         if self.isDown() or self._previous_button.isDown() or self._next_button.isDown():
@@ -330,7 +373,7 @@ class PhotoFrameOverlay(QAbstractButton):
             self._restart_slide_timer()
         else:
             self._position = before
-            if len(ids)==1 or not self._slide_timer.isActive():
+            if len(ids)==1 or (self._paused_slide_ms is None if self._paused else not self._slide_timer.isActive()):
                 self._restart_slide_timer()
         self._layout_navigation()
         self.update()
@@ -340,6 +383,8 @@ class PhotoFrameOverlay(QAbstractButton):
         return self._revision == snapshot["revision"] and snapshot["settings"]["enabled"]
 
     def stop(self):
+        self._paused = False
+        self._paused_slide_ms = self._paused_duration_ms = None
         self._slide_timer.stop()
         self._duration_timer.stop()
         self._revision = None
@@ -370,7 +415,7 @@ class PhotoFrameOverlay(QAbstractButton):
                      size.width(), size.height())
 
     def _layout_navigation(self):
-        show = self.active() and len(self._ids)>1 and not self._pixmap.isNull()
+        show = self.active() and not self._paused and len(self._ids)>1 and not self._pixmap.isNull()
         if show:
             width = self._navigation_width()
             self._previous_button.setGeometry(0, 0, width, self.height())
