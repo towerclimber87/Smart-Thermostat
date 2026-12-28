@@ -198,11 +198,12 @@ class PhotoUiTests(unittest.TestCase):
                 self.app.processEvents()
                 image=overlay._photo_rect()
                 left,right=overlay._previous_button,overlay._next_button
-                # Full-width landscapes reserve enough black space to keep
-                # both controls off the image, even on small displays.
-                self.assertGreaterEqual(image.left(),overlay._navigation_width())
-                self.assertEqual(left.geometry().right()+1,image.left())
-                self.assertEqual(right.geometry().left(),image.right()+1)
+                # Landscape fills the entire overlay; controls sit above it.
+                self.assertEqual(image,overlay.rect())
+                self.assertEqual(left.geometry().left(),0)
+                self.assertEqual(right.geometry().right(),overlay.width()-1)
+                self.assertEqual(left.height(),overlay.height())
+                self.assertEqual(right.height(),overlay.height())
                 self.assertTrue(left.isVisible() and right.isVisible())
                 self.assertIs(overlay.childAt(left.geometry().center()),left)
                 self.assertIs(overlay.childAt(right.geometry().center()),right)
@@ -217,10 +218,12 @@ class PhotoUiTests(unittest.TestCase):
                 self.assertTrue(overlay.active())
                 self.assertGreater(overlay._slide_timer.remainingTime(),4500)
                 self.assertLessEqual(overlay._duration_timer.remainingTime(),46000)
-                # Portrait image leaves wider black margins; only the strip
-                # immediately alongside the image navigates.
-                self.assertGreater(left.geometry().left(),100)
-                self.assertIsNone(overlay.childAt(QPoint(10,400)))
+                # Portrait is center-cropped to cover the screen, not letterboxed.
+                self.assertTrue(overlay._photo_rect().contains(overlay.rect()))
+                self.assertEqual(overlay._photo_rect().width(),overlay.width())
+                self.assertGreater(overlay._photo_rect().height(),overlay.height())
+                self.assertIs(overlay.childAt(QPoint(10,400)),left)
+                self.assertIsNone(overlay.childAt(QPoint(640,400)))
                 QTest.mouseClick(left,Qt.LeftButton)
                 self.assertEqual(overlay._previous,ids[0])
                 QTest.mouseClick(left,Qt.LeftButton)  # wrap backwards
@@ -228,13 +231,14 @@ class PhotoUiTests(unittest.TestCase):
                 QTest.mouseClick(right,Qt.LeftButton)  # wrap forwards
                 self.assertEqual(overlay._previous,ids[0])
                 overlay.resize(1024,600);self.app.processEvents()
-                self.assertEqual(right.geometry().left(),overlay._photo_rect().right()+1)
+                self.assertEqual(right.geometry().right(),overlay.width()-1)
+                self.assertTrue(overlay._photo_rect().contains(overlay.rect()))
                 QTest.mouseClick(overlay,Qt.LeftButton,pos=overlay._photo_rect().center())
                 self.assertFalse(overlay.active())
                 self.assertTrue(overlay.start(record));overlay._advance()
-                QTest.mouseClick(overlay,Qt.LeftButton,pos=QPoint(10,300))
+                QTest.mouseClick(overlay,Qt.LeftButton,pos=QPoint(overlay.width()//2,300))
                 self.assertFalse(overlay.active())
-                # A lone photo has no navigation zones or reserved gutters.
+                # A lone photo fills the screen without navigation zones.
                 record=store.remove(ids[1])
                 self.assertTrue(overlay.start(record))
                 self.assertFalse(left.isVisible() or right.isVisible())
@@ -450,8 +454,8 @@ class PhotoUiTests(unittest.TestCase):
                 QTest.mouseClick(left,Qt.LeftButton)
                 self.assertEqual(overlay._previous,previous_id)
                 self.assertEqual(window._screen_brightness_pct,35)
-                # Leftmost black area is outside the gutter here; it must wake,
-                # not engage the thermostat's edge brightness gesture.
+                # With a single photo, an edge tap must wake rather than
+                # engage the thermostat's edge brightness gesture.
                 from PyQt5.QtCore import QPoint
                 store.remove(next(p["id"] for p in store.snapshot()["photos"] if p["name"]=="b.jpg"))
                 window.refresh_photo_frame()

@@ -1,0 +1,9 @@
+IHA Smart Thermostat 17.49
+December 28, 2026
+
+Photo Frame — edge-to-edge artwork
+- Remove reserved navigation gutters; center-crop images to fill the display without distortion.
+- Overlay previous/next touch zones at the screen edges with subtle translucent chevrons.
+- Preserve slideshow timing, history, synchronization, sleep and brightness behavior.
+- Update regression assertions for landscape, portrait and resized overlays.
+Validation: Python syntax checked; Qt runtime unavailable in the build environment. Physical panel verification recommended.

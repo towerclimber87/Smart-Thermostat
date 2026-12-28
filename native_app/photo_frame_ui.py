@@ -108,7 +108,7 @@ class PhotoFrameButton(QAbstractButton):
 
 
 class PhotoNavigationButton(QAbstractButton):
-    """A low-contrast chevron with a full-height black-margin touch target."""
+    """A subtle overlaid chevron with a full-height edge touch target."""
     def __init__(self, direction, parent):
         super().__init__(parent)
         self.direction = direction
@@ -120,9 +120,12 @@ class PhotoNavigationButton(QAbstractButton):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(180, 180, 180) if self.isDown() else QColor(100, 100, 100),
-                      2.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         center = QRectF(self.rect()).center()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 125 if self.isDown() else 65))
+        p.drawEllipse(center, 17, 17)
+        p.setPen(QPen(QColor(255, 255, 255, 235 if self.isDown() else 175),
+                      2.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         span = min(9.0, self.width()/5.0, self.height()/5.0)
         x, y = center.x(), center.y()
         p.drawPolyline(QPolygonF([QPointF(x-self.direction*span/2, y-span),
@@ -336,20 +339,18 @@ class PhotoFrameOverlay(QAbstractButton):
     def _photo_rect(self):
         if self._pixmap.isNull():
             return QRect()
-        gutter = self._navigation_width() if len(self._ids)>1 else 0
-        available = QSize(max(1, self.width()-2*gutter), max(1, self.height()))
+        available = QSize(max(1, self.width()), max(1, self.height()))
         size = self._pixmap.size()
-        size.scale(available, Qt.KeepAspectRatio)
+        size.scale(available, Qt.KeepAspectRatioByExpanding)
         return QRect((self.width()-size.width())//2, (self.height()-size.height())//2,
                      size.width(), size.height())
 
     def _layout_navigation(self):
         show = self.active() and len(self._ids)>1 and not self._pixmap.isNull()
         if show:
-            target = self._photo_rect()
             width = self._navigation_width()
-            self._previous_button.setGeometry(target.x()-width, target.y(), width, target.height())
-            self._next_button.setGeometry(target.x()+target.width(), target.y(), width, target.height())
+            self._previous_button.setGeometry(0, 0, width, self.height())
+            self._next_button.setGeometry(self.width()-width, 0, width, self.height())
         self._previous_button.setVisible(show)
         self._next_button.setVisible(show)
 
