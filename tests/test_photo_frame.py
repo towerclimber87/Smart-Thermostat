@@ -74,6 +74,15 @@ class PhotoStorageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.save_settings(dict(old,replaceAutoSleep=1))
 
+    def test_persistent_setting_is_optional_local_and_boolean(self):
+        legacy = {k:v for k,v in photo_frame.DEFAULT_SETTINGS.items() if k!="persistentGallery"}
+        self.assertFalse(self.store.save_settings(legacy)["settings"]["persistentGallery"])
+        self.store.save_settings(dict(legacy,persistentGallery=True,autoSleepGallery="artwork"))
+        self.assertTrue(self.store.save_settings(dict(legacy,shuffle=False))["settings"]["persistentGallery"])
+        self.assertTrue(self.store.artwork.snapshot()["settings"]["persistentGallery"])
+        with self.assertRaises(ValueError):
+            self.store.save_settings(dict(legacy,persistentGallery=1))
+
     def test_compression_cap_and_path_safety(self):
         record = self.store.add("../../holiday.jpg", jpeg(1600,1000))
         photo = record["photos"][0]
@@ -222,6 +231,55 @@ class PhotoUiTests(unittest.TestCase):
             self.assertFalse(overlay._slide_timer.isActive())
             self.assertFalse(overlay._duration_timer.isActive())
             parent.close()
+
+    def test_persistent_toggle_and_automatic_page_peel(self):
+        import time
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtTest import QTest
+        from photo_frame_ui import PhotoFrameOverlay, PersistentGalleryToggle
+        switch = PersistentGalleryToggle()
+        switch.resize(360,54); switch.show()
+        self.assertEqual(switch.accessibleName(),"Persistent Photo")
+        switch.set_gallery(True)
+        self.assertEqual(switch.text(),"Persistent Artwork")
+        QTest.mouseClick(switch,Qt.LeftButton)
+        self.assertTrue(switch.isChecked())
+        self.assertFalse(switch.grab().isNull())
+        switch.close()
+        with tempfile.TemporaryDirectory() as root:
+            store=photo_frame.PhotoStore(root)
+            store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True,shuffle=False,durationMinutes=1))
+            store.add("red.jpg",jpeg(1280,800,"red"))
+            record=store.add("blue.jpg",jpeg(1280,800,"blue"))
+            overlay=PhotoFrameOverlay(store);overlay.resize(1280,800)
+            try:
+                self.assertTrue(overlay.start(record,continuous=True))
+                self.assertFalse(overlay._duration_timer.isActive())
+                overlay._auto_advance()
+                self.assertTrue(overlay._transition_timer.isActive())
+                self.assertFalse(overlay._outgoing.isNull())
+                overlay._transition_started=time.monotonic()-0.22
+                image=overlay.grab().toImage()
+                self.assertGreater(image.pixelColor(100,400).red(),200)
+                self.assertGreater(image.pixelColor(1100,400).blue(),200)
+                overlay._transition_started=time.monotonic()-1
+                overlay._transition_tick()
+                self.assertTrue(overlay._outgoing.isNull())
+                self.assertFalse(overlay._transition_timer.isActive())
+                overlay._rewind()
+                self.assertFalse(overlay._transition_timer.isActive())
+                overlay._auto_advance()
+                self.assertTrue(overlay.pause())
+                self.assertTrue(overlay._outgoing.isNull())
+                self.assertFalse(overlay._transition_timer.isActive())
+                self.assertTrue(overlay.resume())
+                self.assertFalse(overlay._duration_timer.isActive())
+                overlay._auto_advance()
+                overlay.stop()
+                self.assertFalse(overlay._transition_timer.isActive())
+                self.assertTrue(overlay._outgoing.isNull())
+            finally:
+                overlay.stop(); overlay.close()
 
     def test_photo_side_navigation_and_non_navigation_taps(self):
         from PyQt5.QtCore import QPoint, Qt
@@ -580,6 +638,53 @@ class PhotoUiTests(unittest.TestCase):
                 window.photo_frame_overlay._duration_timer.timeout.emit()
                 self.assertFalse(window._display_sleeping)
                 self.assertFalse(window.photo_frame_active())
+                # Persistent playback is independent of ordinary sleep and
+                # overrides finite duration, but never owns manual/HA sleep.
+                window.s.config["display"]["inactivityAutoOffEnabled"]=False
+                store.artwork.add("painting.jpg",jpeg(90,60,"green"))
+                settings(enabled=True,persistentGallery=True,autoSleepGallery="artwork",durationMinutes=1)
+                window._last_user_activity_at=time.monotonic()-29
+                window.check_display_sleep_idle()
+                self.assertFalse(window.photo_frame_active())
+                window._last_user_activity_at=time.monotonic()-31
+                with patch.object(window,"background_interaction_busy",return_value=True):
+                    window.check_display_sleep_idle()
+                self.assertFalse(window.photo_frame_active())
+                window._last_user_activity_at=time.monotonic()-31
+                window.check_display_sleep_idle()
+                self.assertTrue(window.photo_frame_active())
+                self.assertTrue(window._photo_frame_persistent)
+                self.assertEqual(window._active_gallery,"artwork")
+                self.assertFalse(window.photo_frame_overlay._duration_timer.isActive())
+                window.photo_frame_overlay._duration_timer.timeout.emit()
+                self.assertTrue(window.photo_frame_active())
+                window.handle_screen_motion_completed({"result":{"available":True,"motion":True}})
+                self.assertTrue(window.photo_frame_active())
+                with patch.object(window,"audio_page_is_music_playing",return_value=True):
+                    window.photo_frame_overlay.click()
+                self.assertEqual(window.current_name,"Audio")
+                self.assertFalse(window.photo_frame_active())
+                window.check_display_sleep_idle()
+                self.assertFalse(window.photo_frame_active())
+                window._last_user_activity_at=time.monotonic()-31
+                window.check_display_sleep_idle()
+                self.assertTrue(window.photo_frame_active())
+                with patch.object(window,"audio_page_is_music_playing",return_value=False):
+                    window.photo_frame_overlay.click()
+                self.assertEqual(window.current_name,"Thermostat")
+                settings(enabled=True,persistentGallery=True,autoSleepGallery="photos")
+                window._last_user_activity_at=time.monotonic()-31
+                window.check_display_sleep_idle()
+                self.assertTrue(window.photo_frame_active())
+                self.assertEqual(window._active_gallery,"photos")
+                window.enter_display_sleep(manual=True)
+                window._last_user_activity_at=time.monotonic()-31
+                window.check_display_sleep_idle()
+                self.assertTrue(window._display_sleeping)
+                self.assertFalse(window.photo_frame_active())
+                wake()
+                settings(enabled=True,replaceAutoSleep=True)
+                window.s.config["display"]["inactivityAutoOffEnabled"]=True
                 # No stored images => auto-off, not a black/empty photo frame.
                 store.remove(store.snapshot()["photos"][0]["id"])
                 idle()

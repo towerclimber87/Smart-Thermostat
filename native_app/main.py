@@ -150,7 +150,7 @@ from pin_signal import PinSignalEdit, RoundedPinDialog
 from peer_updates import discovered_update_peers, fetch_peer_updates
 from update_dialog import FetchUpdateDialog
 import camera_config
-from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, photo_share_connection_text, photo_share_platform_rows
+from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, PersistentGalleryToggle, photo_share_connection_text, photo_share_platform_rows
 
 PHOTO_STORE = PhotoStore(ROOT_DIR / "data" / "photo-frame")
 
@@ -16981,6 +16981,8 @@ class SettingsDialog(QDialog):
             self.photo_frame_sync.setChecked(settings["syncEnabled"])
             self.photo_frame_auto_sleep.setChecked(settings["replaceAutoSleep"])
             self.photo_frame_gallery.setValue(int(settings["autoSleepGallery"]=="artwork"))
+            self.photo_frame_persistent.set_gallery(self.photo_frame_gallery.value())
+            self.photo_frame_persistent.setChecked(settings["persistentGallery"])
             self.photo_frame_interval.setValue(settings["intervalSeconds"])
             self.photo_frame_duration.setValue(settings["durationMinutes"])
             self.photo_frame_count.setText(f'{len(data["photos"])} / 60 photos · {len(PHOTO_STORE.artwork.snapshot()["photos"])} / 60 artworks. Manage both galleries in Web UI or Samba.')
@@ -17023,6 +17025,7 @@ class SettingsDialog(QDialog):
                     "syncEnabled": self.photo_frame_sync.isChecked(),
                     "replaceAutoSleep": self.photo_frame_auto_sleep.isChecked(),
                     "autoSleepGallery": "artwork" if self.photo_frame_gallery.value() else "photos",
+                    "persistentGallery": self.photo_frame_persistent.isChecked(),
                     "intervalSeconds": self.photo_frame_interval.value(),
                     "durationMinutes": self.photo_frame_duration.value()}
         self.photo_frame_save.setEnabled(False)
@@ -19084,7 +19087,7 @@ class SettingsDialog(QDialog):
         photo.layout().addLayout(toggles)
         photo.layout().addWidget(self.photo_frame_network_share)
         source = QHBoxLayout()
-        source.addWidget(QLabel("Auto sleep source:"))
+        source.addWidget(QLabel("Display gallery:"))
         source.addWidget(QLabel("Photos"))
         self.photo_frame_gallery = TouchFriendlySlider(Qt.Horizontal)
         self.photo_frame_gallery.setRange(0,1)
@@ -19094,7 +19097,14 @@ class SettingsDialog(QDialog):
         source.addWidget(self.photo_frame_gallery,1)
         source.addWidget(QLabel("Artwork"))
         photo.layout().addLayout(source)
-        notice = QLabel("Photo playback is limited to 35% brightness. Replace Auto Sleep applies to inactivity and no-motion timeouts only; manual and HA device sleep always turn the display off. A finite photo duration then turns the screen off. Sharing and sync require Photo Frame to be enabled on each panel. Photo sync automatically discovers other enabled panels on the private LAN, using the existing Settings PIN with no separate setup. Home Assistant and SMB are not required.")
+        self.photo_frame_persistent = PersistentGalleryToggle()
+        self.photo_frame_gallery.valueChanged.connect(self.photo_frame_persistent.set_gallery)
+        photo.layout().addWidget(self.photo_frame_persistent)
+        persistent_hint = QLabel("Tap the gallery for climate or audio controls. It returns after 30 seconds without touch. Persistent mode ignores the total slideshow duration.")
+        persistent_hint.setWordWrap(True)
+        persistent_hint.setStyleSheet("color:#acc2d8; background:transparent; border:0;")
+        photo.layout().addWidget(persistent_hint)
+        notice = QLabel("Photo playback is limited to 35% brightness. Replace Auto Sleep applies to inactivity and no-motion timeouts only; manual and HA device sleep always turn the display off. A finite photo duration then turns the screen off unless Persistent mode is enabled. Sharing and sync require Photo Frame to be enabled on each panel. Photo sync automatically discovers other enabled panels on the private LAN, using the existing Settings PIN with no separate setup. Home Assistant and SMB are not required.")
         notice.setWordWrap(True)
         notice.setStyleSheet("color:#acc2d8; background:transparent; border:0;")
         photo.layout().addWidget(notice)
@@ -20970,9 +20980,11 @@ class MainWindow(Background):
         self._artwork_snapshot = {"photos": [], "revision": ""}
         self._active_gallery = "photos"
         self.photo_frame_overlay = PhotoFrameOverlay(PHOTO_STORE, self)
-        self.photo_frame_overlay.finished.connect(self.close_photo_frame)
+        self.photo_frame_overlay.finished.connect(self.dismiss_photo_frame)
         self.photo_frame_overlay.playbackEnded.connect(self.finish_photo_frame_playback)
         self._photo_frame_auto_sleep = False
+        self._photo_frame_persistent = False
+        self._persistent_gallery_retry_at = 0.0
         self._photo_snapshot = {"settings": dict(DEFAULT_SETTINGS), "photos": [], "revision": ""}
         self.sleep_button.clicked.connect(lambda: self.enter_display_sleep(manual=True))
         self.sync_button = SyncButton(self)
@@ -21161,7 +21173,7 @@ class MainWindow(Background):
         self.auto_nav_timer.start(1000)
         self.screen_sleep_timer = QTimer(self)
         self.screen_sleep_timer.timeout.connect(self.check_display_sleep_idle)
-        self.screen_sleep_timer.start(5000)
+        self.screen_sleep_timer.start(1000)
         self.screen_motion_timer = QTimer(self)
         self.screen_motion_timer.timeout.connect(self.refresh_screen_motion_status)
         self.screen_motion_timer.start(SCREEN_MOTION_AWAKE_INTERVAL_MS)
@@ -21344,8 +21356,14 @@ class MainWindow(Background):
         changed = data != self._photo_snapshot or art != self._artwork_snapshot
         self._photo_snapshot = data
         self._artwork_snapshot = art
+        if changed:
+            self._persistent_gallery_retry_at = 0.0
         if self.photo_frame_active():
             if self.photo_frame_interrupted():
+                self.close_photo_frame()
+            elif (getattr(self, "_photo_frame_persistent", False) and
+                  (not data["settings"]["persistentGallery"] or
+                   self._active_gallery != data["settings"]["autoSleepGallery"])):
                 self.close_photo_frame()
             elif (getattr(self, "_photo_frame_auto_sleep", False)
                   and not data["settings"]["replaceAutoSleep"]):
@@ -21360,7 +21378,7 @@ class MainWindow(Background):
             self._photo_layout_kid_mode = kid_mode
             self.position_sleep_controls()
 
-    def open_photo_frame(self, *, automatic=False, gallery="photos"):
+    def open_photo_frame(self, *, automatic=False, gallery="photos", persistent=False):
         self.refresh_photo_frame()
         if self.photo_frame_active():
             return True
@@ -21368,10 +21386,13 @@ class MainWindow(Background):
         if (self.photo_frame_interrupted() or self.assistant_overlay.is_active()
                 or self.camera_trigger_active() or not settings["enabled"]):
             return False
-        if automatic and not settings["replaceAutoSleep"]:
+        if persistent and not settings["persistentGallery"]:
             return False
-        if automatic:
+        if automatic and not (settings["replaceAutoSleep"] or persistent):
+            return False
+        if automatic or persistent:
             gallery = settings["autoSleepGallery"]
+        persistent = settings["persistentGallery"] and gallery == settings["autoSleepGallery"]
         snapshot = self._artwork_snapshot if gallery == "artwork" else self._photo_snapshot
         if not snapshot["photos"]:
             if not automatic:
@@ -21393,17 +21414,56 @@ class MainWindow(Background):
         self.photo_frame_overlay.setGeometry(self.rect())
         self._active_gallery = gallery
         self.photo_frame_overlay.store = PHOTO_STORE.gallery(gallery)
-        if not self.photo_frame_overlay.start(snapshot):
+        if not self.photo_frame_overlay.start(snapshot, continuous=persistent):
             if not automatic:
                 self.toast.show_message("No readable photos. Check the photo library.")
             return False
-        self._photo_frame_auto_sleep = bool(automatic)
+        self._photo_frame_persistent = persistent
+        self._photo_frame_auto_sleep = bool(automatic and not persistent)
         self._photo_frame_previous_brightness = int(getattr(self,"_screen_brightness_pct",SCREEN_BRIGHTNESS_DEFAULT_PERCENT))
         if self._photo_frame_previous_brightness > PHOTO_FRAME_BRIGHTNESS_CAP:
             self.set_screen_brightness_percent(PHOTO_FRAME_BRIGHTNESS_CAP)
         self.toast.hide()
         self.position_sleep_controls()
         return self.photo_frame_active()
+
+    def persistent_gallery_available(self):
+        settings = getattr(self, "_photo_snapshot", {}).get("settings", {})
+        if not (settings.get("enabled") and settings.get("persistentGallery")):
+            return False
+        snapshot = self._artwork_snapshot if settings["autoSleepGallery"] == "artwork" else self._photo_snapshot
+        return bool(snapshot["photos"])
+
+    def check_persistent_gallery(self):
+        """True means persistent mode owns the local idle policy."""
+        if not self.persistent_gallery_available():
+            return False
+        now = time.monotonic()
+        if (self.background_interaction_busy() or QApplication.mouseButtons() != Qt.NoButton
+                or self.photo_frame_interrupted() or self.assistant_overlay.is_active()
+                or self.camera_trigger_active()
+                or getattr(self.s, "ha_actions_paused", False)):
+            # Give controls a full idle window once the higher-priority
+            # presentation, modal, or held touch is finished.
+            self._last_user_activity_at = now
+            return True
+        if now - self._last_user_activity_at < 30:
+            return True
+        if now < getattr(self, "_persistent_gallery_retry_at", 0.0):
+            return False
+        if self.open_photo_frame(automatic=True, persistent=True):
+            return True
+        # Corrupt/unreadable library: do not decode it repeatedly on every tick.
+        self._persistent_gallery_retry_at = now + 30
+        return False
+
+    def dismiss_photo_frame(self):
+        persistent = getattr(self, "_photo_frame_persistent", False)
+        self.close_photo_frame()
+        if persistent and not self.photo_frame_interrupted() and not self.camera_trigger_active():
+            target = "Audio" if self.audio_page_is_music_playing() else "Thermostat"
+            if self.current_name != target:
+                self.set_page(target, force=True)
 
     def enter_automatic_display_sleep(self):
         """Only local timeout callers may substitute a slideshow for sleep."""
@@ -21413,6 +21473,8 @@ class MainWindow(Background):
         if controller is not None and controller.prior is not None:
             # The event view owns its configured timeout; explicit manual/HA
             # sleep still uses enter_display_sleep directly and takes priority.
+            return
+        if self.check_persistent_gallery():
             return
         # Avoid reading the photo library or attempting playback during a touch,
         # protected screen, modal, or assistant interaction.
@@ -21447,6 +21509,7 @@ class MainWindow(Background):
             return
         self.photo_frame_overlay.stop()
         self._photo_frame_auto_sleep = False
+        self._photo_frame_persistent = False
         previous = getattr(self,"_photo_frame_previous_brightness",None)
         self._photo_frame_previous_brightness = None
         target = getattr(self,"_screen_brightness_automation_target",None)
@@ -22403,7 +22466,9 @@ class MainWindow(Background):
                     return True
                 if now < getattr(self, "_modal_touch_block_until", 0.0):
                     return True
-                if event_type in self.display_activity_event_types():
+                if (event_type in self.display_activity_event_types() or
+                    (self.persistent_gallery_available() and event_type in {
+                        QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.MouseButtonRelease})):
                     if getattr(self, "current_name", "") == "House":
                         self.pages["House"].idle.start()
                     self._last_user_activity_at = now
@@ -22962,9 +23027,11 @@ class MainWindow(Background):
         try:
             if self.photo_frame_active():
                 return
-            if getattr(self, "_web_restore_in_progress", False):
-                return
             if getattr(self, "_display_sleeping", False):
+                return
+            if self.check_persistent_gallery():
+                return
+            if getattr(self, "_web_restore_in_progress", False):
                 return
             if hasattr(self, "assistant_overlay") and self.assistant_overlay.is_active():
                 return
@@ -23084,6 +23151,11 @@ class MainWindow(Background):
 
     def check_auto_navigation(self):
         if self.photo_frame_active():
+            # Keep audio status current behind a persistent gallery so a tap
+            # routes straight to Audio even if playback began while hidden.
+            if (getattr(self, "_photo_frame_persistent", False) and
+                not getattr(self.s, "ha_actions_paused", False)):
+                self.poll_audio_for_auto_navigation(time.monotonic())
             return
         # The trigger has its own configured timeout and must not be cut
         # short by the general idle-navigation timer.

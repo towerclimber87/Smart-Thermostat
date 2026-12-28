@@ -523,16 +523,21 @@ class CameraQtTests(unittest.TestCase):
                     self.assertEqual(frame._order,order)
                     self.assertEqual(frame._position,pos)
                     self.assertTrue(frame._slide_timer.isActive())
-                    self.assertTrue(frame._duration_timer.isActive())
+                    self.assertEqual(frame._duration_timer.isActive(),not window._photo_frame_persistent)
                     self.assertEqual(window._screen_brightness_pct,35)
 
-                for i,gallery in enumerate(("photos","artwork")):
+                for i,(gallery,persistent) in enumerate((("photos",False),("artwork",False),("artwork",True))):
+                    if persistent:
+                        store.save_settings(dict(store.snapshot()["settings"],persistentGallery=True))
+                        window.refresh_photo_frame()
                     self.assertTrue(window.open_photo_frame(automatic=gallery=="artwork",gallery=gallery))
+                    self.assertEqual(window._photo_frame_persistent,persistent)
                     frame._advance()
                     photo_id,order,pos=frame._previous,list(frame._order),frame._position
                     # Preserve both remaining timers and the exact slide.
                     frame._slide_timer.start(6000)
-                    frame._duration_timer.start(45000)
+                    if not persistent:
+                        frame._duration_timer.start(45000)
                     status(200+i*10,"speaking")
                     self.assertTrue(assistant.isVisible())
                     self.assertTrue(frame.active())
@@ -550,8 +555,11 @@ class CameraQtTests(unittest.TestCase):
                     verify_resumed(gallery,photo_id,order,pos)
                     self.assertGreater(frame._slide_timer.remainingTime(),4800)
                     self.assertLessEqual(frame._slide_timer.remainingTime(),6500)
-                    self.assertGreater(frame._duration_timer.remainingTime(),42000)
-                    self.assertLessEqual(frame._duration_timer.remainingTime(),46000)
+                    if not persistent:
+                        self.assertGreater(frame._duration_timer.remainingTime(),42000)
+                        self.assertLessEqual(frame._duration_timer.remainingTime(),46000)
+                    else:
+                        self.assertEqual(frame._duration_timer.remainingTime(),-1)
 
                     # The trigger monitor must establish an edge while artwork
                     # is on screen; camera overrides the gallery and JARVIS.

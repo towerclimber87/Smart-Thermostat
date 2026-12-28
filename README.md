@@ -174,7 +174,7 @@ peers whose update start could not be confirmed. A launch
 acknowledgement is not a guarantee that installation has finished successfully.
 Each panel retains its own update checks, configuration, and rollback safeguards.
 
-## Photo Frame (17.52)
+## Photo Frame (17.53)
 
 Photo Frame is optional. In **Comfort Setup → Features → Photo Frame**, check
 **Enable Frame** and save. The modern Photos button appears to the right of the sleep
@@ -203,6 +203,19 @@ JARVIS presentation without stopping speech. Normal screen brightness is
 restored during the interruption and the gallery cap is reapplied on return.
 Explicit sleep, lock, alarms, thermal protection, or deliberate navigation
 away cancel the suspended gallery instead of reopening it later.
+
+**Persistent Photo / Persistent Artwork** is an independent, off-by-default
+switch below the gallery selector. With Enable Frame on and a readable selected
+gallery, the panel shows that gallery after 30 seconds without touch, even if
+ordinary auto sleep is disabled. Tap the center to open Audio when music is
+playing, otherwise Thermostat; edge arrows still navigate. Touches and held
+controls reset the idle window, and open dialogs and active camera/JARVIS
+presentations take priority. The persistent session ignores total duration and
+does not exit on motion. Manual/HA sleep, safety, lock and thermal protection
+still take priority. Empty or unreadable galleries fall back to normal sleep
+behavior. Automatic image changes use a short page-peel transition; manual
+arrows remain instant. The transition timer and second decoded pixmap are
+released immediately when the animation ends or is interrupted.
 
 **Replace Auto Sleep** is an additional optional checkbox,
 disabled by default. When both Photo Frame and this option are enabled, the

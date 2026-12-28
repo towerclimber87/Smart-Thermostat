@@ -22,8 +22,8 @@ MAX_IMPORT = 16 * 1024 * 1024
 MAX_STORED = 400 * 1024
 MAX_SYNC_TOMBSTONES = 20000
 DEFAULT_SETTINGS = {"enabled": False, "intervalSeconds": 15, "durationMinutes": 0, "shuffle": True,
-                    "networkShareEnabled": False, "syncEnabled": False, "replaceAutoSleep": False, "autoSleepGallery": "photos"}
-OPTIONAL_SETTINGS = {"networkShareEnabled", "syncEnabled", "replaceAutoSleep", "autoSleepGallery"}
+                    "networkShareEnabled": False, "syncEnabled": False, "replaceAutoSleep": False, "autoSleepGallery": "photos", "persistentGallery": False}
+OPTIONAL_SETTINGS = {"networkShareEnabled", "syncEnabled", "replaceAutoSleep", "autoSleepGallery", "persistentGallery"}
 ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 
 
@@ -31,7 +31,7 @@ def validate_settings(value):
     if not isinstance(value, dict) or set(value) - set(DEFAULT_SETTINGS) or set(DEFAULT_SETTINGS) - OPTIONAL_SETTINGS - set(value):
         raise ValueError("Invalid photo frame settings")
     result = {**DEFAULT_SETTINGS, **value}
-    for key in ("enabled", "shuffle", "networkShareEnabled", "syncEnabled", "replaceAutoSleep"):
+    for key in ("enabled", "shuffle", "networkShareEnabled", "syncEnabled", "replaceAutoSleep", "persistentGallery"):
         if type(result[key]) is not bool:
             raise ValueError("Invalid " + key)
     if result["autoSleepGallery"] not in ("photos", "artwork"):

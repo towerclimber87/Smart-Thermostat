@@ -1,0 +1,7 @@
+Smart Thermostat 17.53 — Persistent Photo / Artwork
+- New modern switch, dynamically labeled by the existing Photos / Artwork selector.
+- Persistent playback starts after 30 seconds without touch, independent of normal auto sleep and finite slideshow duration.
+- Touch gallery center to return to Audio if music is playing, otherwise Thermostat. Existing side arrows remain manual navigation.
+- Protected displays, manual/HA sleep, configured camera triggers and JARVIS retain priority. Paused galleries resume the same image.
+- Automatic rotations use a 440 ms page-peel transition, 25 fps only during animation, with at most one extra decoded pixmap.
+- Existing installations default to persistent mode disabled; galleries, synchronization and SMB settings are retained.

@@ -1,6 +1,7 @@
-"""Touchscreen photo frame. One decoded image, two inactive-when-closed timers."""
+"""Touchscreen photo frame with a bounded, temporary page-peel animation."""
+import time
 from PyQt5.QtCore import QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF, QFont, QPainterPath
+from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF, QFont, QPainterPath, QLinearGradient
 from PyQt5.QtCore import QPointF
 from PyQt5.QtWidgets import QAbstractButton, QCheckBox, QSizePolicy
 from photo_frame import MAX_PHOTOS, shuffled_cycle
@@ -91,6 +92,37 @@ class PhotoOptionCheckBox(QCheckBox):
         p.drawText(QRectF(48,0,max(0,self.width()-54),self.height()),Qt.AlignVCenter|Qt.AlignLeft|Qt.TextWordWrap,self.text())
 
 
+class PersistentGalleryToggle(PhotoOptionCheckBox):
+    """Full-row touch target with a modern track and thumb."""
+    def __init__(self, parent=None):
+        super().__init__("Persistent Photo", parent)
+        self.setMinimumHeight(54)
+        self.setAccessibleDescription("Return to the selected gallery after 30 seconds without touch")
+
+    def set_gallery(self, artwork):
+        label = "Persistent Artwork" if artwork else "Persistent Photo"
+        self.setText(label)
+        self.setAccessibleName(label)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        active, enabled = self.isChecked(), self.isEnabled()
+        p.setPen(QPen(QColor(116,226,197,185) if active else QColor(133,166,185,105), 1.3))
+        p.setBrush(QColor(24,48,58) if active else QColor(14,29,43))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1,1,-1,-1),12,12)
+        track = QRectF(14,(self.height()-30)/2,54,30)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(61,190,158) if active and enabled else QColor(72,95,112))
+        p.drawRoundedRect(track,15,15)
+        p.setBrush(QColor(245,251,255) if enabled else QColor(153,169,182))
+        p.drawEllipse(QPointF(track.right()-15 if active else track.left()+15,track.center().y()),11,11)
+        p.setFont(QFont("Arial",14,QFont.Bold))
+        p.setPen(QColor(247,251,255) if enabled else QColor(140,160,170))
+        p.drawText(QRectF(82,0,max(0,self.width()-90),self.height()),Qt.AlignLeft|Qt.AlignVCenter,self.text())
+
+
 class PhotoFrameButton(QAbstractButton):
     def __init__(self, parent=None, *, artwork=False):
         super().__init__(parent)
@@ -168,6 +200,12 @@ class PhotoFrameOverlay(QAbstractButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self._pixmap = QPixmap()
+        self._outgoing = QPixmap()
+        self._transition_started = 0.0
+        self._transition_timer = QTimer(self)
+        self._transition_timer.setInterval(40)  # 25 fps, only while peeling
+        self._transition_timer.timeout.connect(self._transition_tick)
+        self._continuous = False
         self._settings = {}
         self._revision = None
         self._paused = False
@@ -202,6 +240,7 @@ class PhotoFrameOverlay(QAbstractButton):
         """Suspend the presentation, not the gallery, history or decoded frame."""
         if not self.active() or self._paused:
             return False
+        self._finish_transition()
         self._paused = True
         self._paused_slide_ms = max(1, self._slide_timer.remainingTime()) if self._slide_timer.isActive() else None
         self._paused_duration_ms = max(1, self._duration_timer.remainingTime()) if self._duration_timer.isActive() else None
@@ -228,8 +267,9 @@ class PhotoFrameOverlay(QAbstractButton):
             self._duration_timer.start(duration)
         return True
 
-    def start(self, snapshot):
+    def start(self, snapshot, *, continuous=False):
         self.stop()
+        self._continuous = bool(continuous)
         self._settings = snapshot["settings"]
         self._ids = [p["id"] for p in snapshot["photos"]]
         if not self._settings["enabled"] or not self._ids:
@@ -242,7 +282,7 @@ class PhotoFrameOverlay(QAbstractButton):
         self.show()
         self.raise_()
         self._restart_slide_timer()
-        if self._settings["durationMinutes"]:
+        if self._settings["durationMinutes"] and not self._continuous:
             self._duration_timer.start(self._settings["durationMinutes"] * 60000)
         return True
 
@@ -302,7 +342,7 @@ class PhotoFrameOverlay(QAbstractButton):
         return False
 
     def _duration_expired(self):
-        if self.active() and not self._paused:
+        if self.active() and not self._paused and not self._continuous:
             self.playbackEnded.emit()
 
     def _restart_slide_timer(self):
@@ -314,12 +354,19 @@ class PhotoFrameOverlay(QAbstractButton):
         else:
             self._slide_timer.stop()
 
-    def _navigate(self, direction):
+    def _navigate(self, direction, *, animate=False):
         if not self.active() or self._paused or len(self._ids) < 2:
             return
+        self._finish_transition()
+        previous_id = self._previous
+        outgoing = self._pixmap if animate else QPixmap()
         if not self._load_step(direction):
             self.playbackEnded.emit()
             return
+        if animate and self._previous != previous_id and not outgoing.isNull():
+            self._outgoing = outgoing
+            self._transition_started = time.monotonic()
+            self._transition_timer.start()
         # Manual navigation starts a fresh interval; the overall duration
         # continues running so auto-sleep behavior remains unchanged.
         self._restart_slide_timer()
@@ -331,7 +378,7 @@ class PhotoFrameOverlay(QAbstractButton):
         if self.isDown() or self._previous_button.isDown() or self._next_button.isDown():
             self._slide_timer.start(200)
         else:
-            self._advance()
+            self._navigate(1, animate=True)
 
     def _advance(self):
         self._navigate(1)
@@ -345,7 +392,8 @@ class PhotoFrameOverlay(QAbstractButton):
             return False
         # Playback settings take effect when the slideshow is restarted, but
         # share/sync preference changes do not interrupt the current frame.
-        if any(settings[k] != self._settings[k] for k in ("shuffle","intervalSeconds","durationMinutes")):
+        keys = ("shuffle","intervalSeconds") if self._continuous else ("shuffle","intervalSeconds","durationMinutes")
+        if any(settings[k] != self._settings[k] for k in keys):
             return False
         if self._revision == snapshot["revision"]:
             return True
@@ -367,6 +415,7 @@ class PhotoFrameOverlay(QAbstractButton):
         self._ids = ids
         self._revision = snapshot["revision"]
         if self._previous not in ids:
+            self._finish_transition()
             self._position = before-1
             if not self._load_step(1):
                 return False
@@ -383,6 +432,8 @@ class PhotoFrameOverlay(QAbstractButton):
         return self._revision == snapshot["revision"] and snapshot["settings"]["enabled"]
 
     def stop(self):
+        self._finish_transition()
+        self._continuous = False
         self._paused = False
         self._paused_slide_ms = self._paused_duration_ms = None
         self._slide_timer.stop()
@@ -405,11 +456,12 @@ class PhotoFrameOverlay(QAbstractButton):
         # clamp inaccurate firmware/EDID reports to a usable touch width.
         return min(self.width()//4, max(40, min(96, round(self.physicalDpiX()/2))))
 
-    def _photo_rect(self):
-        if self._pixmap.isNull():
+    def _photo_rect(self, pixmap=None):
+        pixmap = self._pixmap if pixmap is None else pixmap
+        if pixmap.isNull():
             return QRect()
         available = QSize(max(1, self.width()), max(1, self.height()))
-        size = self._pixmap.size()
+        size = pixmap.size()
         size.scale(available, Qt.KeepAspectRatioByExpanding)
         return QRect((self.width()-size.width())//2, (self.height()-size.height())//2,
                      size.width(), size.height())
@@ -427,9 +479,45 @@ class PhotoFrameOverlay(QAbstractButton):
         super().resizeEvent(event)
         self._layout_navigation()
 
+    def _finish_transition(self):
+        self._transition_timer.stop()
+        if not self._outgoing.isNull():
+            self._outgoing = QPixmap()
+            self.update()
+
+    def _transition_tick(self):
+        if not self.active() or self._paused or time.monotonic()-self._transition_started >= 0.44:
+            self._finish_transition()
+        else:
+            self.update()
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.fillRect(self.rect(), Qt.black)
         if not self._pixmap.isNull():
             p.setRenderHint(QPainter.SmoothPixmapTransform)
             p.drawPixmap(QRectF(self._photo_rect()), self._pixmap, QRectF(self._pixmap.rect()))
+        if not self._outgoing.isNull():
+            # Paint the new image beneath a retreating sheet. A curved edge and
+            # narrow gradient suggest the folded paper, without mesh rendering.
+            t = min(1.0, max(0.0, (time.monotonic()-self._transition_started)/0.44))
+            t = t*t*(3-2*t)
+            w, h = self.width(), self.height()
+            edge = w*(1-t)
+            fold = min(w*0.075, edge, w-edge)
+            path = QPainterPath(QPointF(0,0))
+            path.lineTo(edge+fold*0.35,0)
+            path.cubicTo(edge-fold*0.65,h*0.30,edge+fold*0.65,h*0.72,edge-fold*0.35,h)
+            path.lineTo(0,h)
+            path.closeSubpath()
+            p.save()
+            p.setClipPath(path)
+            p.drawPixmap(QRectF(self._photo_rect(self._outgoing)),self._outgoing,QRectF(self._outgoing.rect()))
+            if fold > 1:
+                shade = QLinearGradient(edge-fold,0,edge+fold,0)
+                shade.setColorAt(0,QColor(0,0,0,0))
+                shade.setColorAt(0.55,QColor(0,0,0,105))
+                shade.setColorAt(0.82,QColor(240,234,220,155))
+                shade.setColorAt(1,QColor(255,255,255,25))
+                p.fillRect(QRectF(edge-fold,0,fold*2,h),shade)
+            p.restore()
