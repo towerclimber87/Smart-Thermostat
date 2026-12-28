@@ -25,12 +25,19 @@ GROUPS = {
     "features": (
         "Features",
         "Optional smart-home and family features.",
-        ("Kid Mode", "Family Center Application", "Jarvis", "Intimacy Hold", "Volume Lock", "Photo Frame"),
+        ("Kid Mode", "Family Center Application", "Jarvis", "Intimacy Hold", "Volume Lock", "Photo Frame", "Camera"),
     ),
 }
 
 # UI title, short description, and explanatory popup. Stable IDs are unchanged.
 SECTIONS = {
+    "Camera": (
+        "Camera", "View assigned Home Assistant cameras and optional trigger views.",
+        "Enable Camera, select the cameras you want and choose 2, 4, 6, 8 or 10 per page. "
+        "Visible snapshots refresh once a second when available. Optional trigger entries use new state changes; "
+        "any matching entry opens the selected one or two cameras for the configured timeout, then returns to the previous tab. "
+        "Sleep, screen lock, alarms, thermal protection and JARVIS take priority. Save Camera Settings to apply."
+    ),
     "Photo Frame": (
         "Photo Frame", "Display your photos as a fullscreen slideshow.",
         "Enable the feature to show a photo icon beside the sleep moon and Photo Frame Upload in the Web UI. "

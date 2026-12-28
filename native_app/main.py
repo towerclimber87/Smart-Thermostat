@@ -142,6 +142,9 @@ from PyQt5.QtWidgets import (
 from api import ApiClient, ApiError
 from jarvis_overlay import AssistantOverlay
 from photo_frame import PhotoStore, DEFAULT_SETTINGS, PHOTO_FRAME_BRIGHTNESS_CAP
+from camera_view import CameraScreen, CameraController
+from camera_settings import CameraSettingsEditor
+import camera_config
 from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, photo_share_connection_text, photo_share_platform_rows
 
 PHOTO_STORE = PhotoStore(ROOT_DIR / "data" / "photo-frame")
@@ -2320,7 +2323,8 @@ class Header(QWidget):
         self.lock_button = ScreenLockButton()
         self.current_pill = TopPill("--", "Current")
         self.set_pill = TopPill("--", "Set", active=True)
-        self.nav = NavBar(["Blinds", "Audio", "Thermostat", "Lights", "Room", "House"])
+        self.nav = NavBar(["Blinds", "Audio", "Thermostat", "Lights", "Room", "House", "Camera"])
+        self.nav.buttons["Camera"].hide()
         self.time_pill = QLabel("--:--")
         self.time_pill.setAlignment(Qt.AlignCenter)
         self.time_pill.setFont(font(10, QFont.Black))
@@ -2369,8 +2373,24 @@ class Header(QWidget):
         self.maintenance_notice.setVisible(bool(active))
         self.maintenance_notice.raise_()
 
+    def set_camera_visible(self, enabled):
+        button = self.nav.buttons["Camera"]
+        if button.isHidden() != (not enabled):
+            button.setVisible(enabled)
+            self.layout().setContentsMargins(16 if enabled else 42, 15, 16 if enabled else 42, 15)
+            self.layout().setSpacing(8 if enabled else 14)
+        self._fit_camera_nav()
+
+    def _fit_camera_nav(self):
+        enabled = not self.nav.buttons["Camera"].isHidden()
+        width = 102 if not enabled else max(66, min(102, (self.width()-470)//7))
+        for button in self.nav.buttons.values():
+            if button.minimumWidth() != width:
+                button.setMinimumWidth(width)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._fit_camera_nav()
         if hasattr(self, "maintenance_notice"):
             self.maintenance_notice.setGeometry(0, 0, self.width(), 15)
 
@@ -2405,7 +2425,7 @@ class Header(QWidget):
         # The thermostat page already has the large center dial, so the small
         # Current/Set pills are redundant there. Keep them visible on Blinds,
         # Audio, Lights, and Room where they provide useful context.
-        show_temp_pills = name not in {"Thermostat", "House"}
+        show_temp_pills = name not in {"Thermostat", "House", "Camera"}
         self.lock_button.setVisible(name == "Thermostat")
         self.current_pill.setVisible(show_temp_pills)
         self.set_pill.setVisible(show_temp_pills)
@@ -16827,7 +16847,7 @@ class SettingsDialog(QDialog):
         panel.show()
         root.addWidget(content_scroll, 1)
 
-        footer = QLabel("Use Save Photo Frame Settings above to apply changes." if title == "Photo Frame" else "Return to Comfort Setup and tap Save Settings to apply pending changes.")
+        footer = QLabel("Use Save " + title + " Settings above to apply changes." if title in {"Photo Frame", "Camera"} else "Return to Comfort Setup and tap Save Settings to apply pending changes.")
         footer.setWordWrap(True)
         footer.setFont(font(8, QFont.Bold))
         footer.setStyleSheet("color:#8fa5c2; background:transparent; border:0; padding:2px 4px 0 4px;")
@@ -16842,6 +16862,8 @@ class SettingsDialog(QDialog):
             except Exception:
                 pass
 
+        if title == "Camera":
+            self.camera_settings_editor.refresh()
         if title == "Photo Frame":
             self.refresh_photo_frame_settings()
             self.refresh_photo_frame_status()
@@ -19151,6 +19173,10 @@ class SettingsDialog(QDialog):
         volume_feature.layout().addWidget(self.volume_feature_settings)
         self.refresh_volume_lock_feature()
 
+        camera = self.add_section("Camera", -1, 0, 1, 4)
+        self.camera_settings_editor = CameraSettingsEditor(self)
+        camera.layout().addWidget(self.camera_settings_editor)
+
         photo = self.add_section("Photo Frame", -1, 0, 1, 4)
         self.photo_frame_enabled = PhotoOptionCheckBox("Enable Photo Frame")
         self.photo_frame_shuffle = PhotoOptionCheckBox("Random photo order")
@@ -21064,6 +21090,7 @@ class MainWindow(Background):
             "Lights": LightsScreen(self.s),
             "Room": RoomScreen(self.s),
             "House": HouseScreen(self.s),
+            "Camera": CameraScreen(self.s),
         }
         self.header.nav.buttons["House"].hide()
         self.house_misses = 0
@@ -21093,6 +21120,7 @@ class MainWindow(Background):
         self.header.set_page(self.current_name)
         self.header.set_locked(self.navigation_locked, self.security_lock_active)
         self.stack.setCurrentWidget(self.pages[self.current_name])
+        self.camera_controller = CameraController(self, self.pages["Camera"])
 
         self._brightness_drag_active = False
         self._brightness_drag_start_y = 0.0
@@ -21432,6 +21460,11 @@ class MainWindow(Background):
         """Only local timeout callers may substitute a slideshow for sleep."""
         if self._display_sleeping or self.photo_frame_active():
             return
+        controller = getattr(self, "camera_controller", None)
+        if controller is not None and controller.prior is not None:
+            # The event view owns its configured timeout; explicit manual/HA
+            # sleep still uses enter_display_sleep directly and takes priority.
+            return
         # Avoid reading the photo library or attempting playback during a touch,
         # protected screen, modal, or assistant interaction.
         if self.background_interaction_busy() or self._thermal_protection_active:
@@ -21578,6 +21611,9 @@ class MainWindow(Background):
                     self.sleep_overlay.hide()
                 self.thermal_overlay.show()
                 self.thermal_overlay.raise_()
+            controller = getattr(self, "camera_controller", None)
+            if controller is not None:
+                controller.reconcile()
         except Exception:
             pass
 
@@ -23022,7 +23058,7 @@ class MainWindow(Background):
             if (
                 is_playing
                 and not was_playing
-                and self.current_name not in {"Audio", "House"}
+                and self.current_name not in {"Audio", "House", "Camera"}
                 and not self.photo_frame_active()
                 and audio_auto_navigate_enabled(self.s.config)
                 and not getattr(self, "navigation_locked", False)
@@ -23062,7 +23098,7 @@ class MainWindow(Background):
         self.pages["House"].populate(peers)
 
     def check_auto_navigation(self):
-        if self.photo_frame_active():
+        if self.current_name == "Camera" or self.photo_frame_active():
             return
         if getattr(self, "_web_restore_in_progress", False) or getattr(self.s, "ha_actions_paused", False):
             return
@@ -23115,9 +23151,38 @@ class MainWindow(Background):
         except Exception:
             pass
 
-    def set_page(self, name: str, force: bool = False):
+    def camera_view_allowed(self):
+        if (getattr(self, "_display_sleeping", False) or getattr(self, "navigation_locked", False)
+                or getattr(self, "_thermal_protection_active", False) or getattr(self, "_web_restore_in_progress", False)
+                or self.photo_frame_active() or self.modal_interaction_active()
+                or (hasattr(self, "assistant_overlay") and self.assistant_overlay.is_active())):
+            return False
+        t = self.s.thermostat or {}
+        safety = str(t.get("safetyMode") or (t.get("outputs") or {}).get("safetyMode") or "").lower()
+        alarm = str(self.s.live_alarm_entity().get("state") or "").lower()
+        return safety not in {"heat", "cool"} and alarm not in {"pending", "triggered"}
+
+    def refresh_camera_feature(self):
+        controller = getattr(self, "camera_controller", None)
+        if controller is None:
+            return
+        enabled = camera_config.get(self.s.config)["enabled"]
+        self.header.set_camera_visible(enabled)
+        controller.configure(self.s.config)
+        t = self.s.thermostat or {}
+        safety = str(t.get("safetyMode") or (t.get("outputs") or {}).get("safetyMode") or "").lower()
+        if self.current_name == "Camera" and (not enabled or safety in {"heat", "cool"}):
+            self.set_page("Thermostat", force=True)
+
+    def set_page(self, name: str, force: bool = False, camera_internal: bool = False):
         if name not in self.pages:
             return
+        if name == "Camera" and not camera_config.get(self.s.config)["enabled"]:
+            self.header.set_page(self.current_name)
+            return
+        controller = getattr(self, "camera_controller", None)
+        if controller is not None and not camera_internal and controller.prior is not None:
+            controller.cancel()
         if self.photo_frame_active() and name != self.current_name:
             self.close_photo_frame()
         if name == "House" and self.current_name == "House" and not self.navigation_locked:
@@ -23154,6 +23219,8 @@ class MainWindow(Background):
         self._ignore_info_until = now + 1.25
         self.stack.setCurrentWidget(self.pages[name])
         self.header.set_page(name)
+        if controller is not None:
+            controller.reconcile()
         # Show the page immediately, then kick a fresh active-page poll so it does not
         # sit on saved config for several seconds after navigation.
         QTimer.singleShot(60, lambda n=name: self.sync_visible_page(n))
@@ -23521,6 +23588,8 @@ class MainWindow(Background):
             return
         if str(fresh.get("state") or "").lower() in {"pending", "triggered"}:
             self.close_photo_frame()
+            if self.current_name == "Camera":
+                self.set_page("Thermostat", force=True)
         if self.background_interaction_busy():
             self._interaction_runtime_sync_pending = True
             return
@@ -23838,6 +23907,7 @@ class MainWindow(Background):
                     self.sync_runtime_only()
 
     def sync_runtime_only(self):
+        self.refresh_camera_feature()
         t = self.s.thermostat or {}
         self.header.update_values(t.get("currentTemp"), t.get("targetTemp"))
         self.sync_visible_page()
@@ -23926,6 +23996,7 @@ class MainWindow(Background):
                 trace_runtime(f"UI stall trace failed: {exc}")
 
     def sync_all(self):
+        self.refresh_camera_feature()
         t = self.s.thermostat or {}
         self.header.update_values(t.get("currentTemp"), t.get("targetTemp"))
         for p in self.pages.values():
@@ -23933,6 +24004,7 @@ class MainWindow(Background):
 
     def poll(self):
         self.refresh_photo_frame()
+        self.refresh_camera_feature()
         if getattr(self, "_web_restore_in_progress", False):
             return
         try:
@@ -24151,7 +24223,7 @@ class MainWindow(Background):
             if not self.prompt_settings_code(self, "Settings Locked"):
                 self._settings_reopen_block_until = time.monotonic() + 1.5
                 return
-            if self.current_name == "Thermostat":
+            if self.current_name in {"Thermostat", "Camera"}:
                 started = time.monotonic()
                 trace_runtime("settings unlock accepted; constructing thermostat settings dialog")
                 dlg = SettingsDialog(self.s, self)

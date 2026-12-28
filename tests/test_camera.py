@@ -1,0 +1,310 @@
+"""Camera configuration, protected snapshot route, bounded playback and trigger navigation."""
+import copy
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import ExitStack
+from unittest.mock import Mock, patch
+
+import camera_config as cc
+import camera_backend
+import server
+from test_web_mirror import handler
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "native_app"))
+from PyQt5.QtCore import QTimer, QCoreApplication, QEvent
+from PyQt5.QtGui import QImage
+from PyQt5.QtWidgets import QApplication, QDialog
+import main
+from camera_view import CameraScreen, CameraController, download_frame
+from test_photo_frame import jpeg
+
+
+def entry(n):
+    return {"entityId":f"camera.camera_{n}", "name":f"Camera {n}"}
+
+
+def config(count=8, size=4, trigger=True):
+    return cc.validate({"enabled":True, "cameras":[entry(n) for n in range(count)], "pageSize":size,
+                        "triggerEnabled":trigger, "triggers":[{"entityId":"binary_sensor.door","name":"Door","state":"on"},
+                             {"entityId":"event.doorbell","name":"Doorbell","state":"*"}],
+                        "triggerCameras":[entry(50),entry(51)], "timeoutSeconds":30})
+
+
+class CameraConfigTests(unittest.TestCase):
+    def test_defaults_validation_and_pagination(self):
+        self.assertFalse(cc.get({})["enabled"])
+        self.assertEqual(cc.page_count(8,4),2)
+        self.assertEqual([x["entityId"] for x in cc.page_entries(config()["cameras"],4,1)],
+                         [entry(n)["entityId"] for n in range(4,8)])
+        for n, shape in ((2,(1,2)),(4,(2,2)),(6,(2,3)),(8,(2,4)),(10,(3,4))):
+            self.assertEqual(cc.grid_shape(n),shape)
+        for bad in (dict(pageSize=3),dict(pageSize=True),dict(cameras=[]),dict(triggerCameras=[entry(0),entry(1),entry(2)]),
+                    dict(triggers=[]),dict(timeoutSeconds=0),dict(cameras=[{"entityId":"http://bad","name":"bad"}])):
+            with self.assertRaises(ValueError):
+                cc.validate({**config(),**bad})
+        self.assertIn("camera.camera_50",cc.allowed_ids(config()))
+        self.assertNotIn("camera.camera_50",cc.allowed_ids(config(trigger=False)))
+        self.assertEqual(cc.allowed_ids({"enabled":False}),set())
+
+    def test_trigger_any_entry_edge_no_startup_or_reconnect_false_trigger(self):
+        rules=config()["triggers"]
+        e=cc.TriggerEdges()
+        self.assertEqual(e.update(rules,{"binary_sensor.door":"on","event.doorbell":"first"}),[])
+        self.assertEqual(e.update(rules,{"binary_sensor.door":"on","event.doorbell":"first"}),[])
+        self.assertFalse(e.update(rules,{"binary_sensor.door":"off","event.doorbell":"first"}))
+        self.assertEqual(e.update(rules,{"binary_sensor.door":"on","event.doorbell":"second"}),
+                         ["binary_sensor.door","event.doorbell"])
+        self.assertFalse(e.update(rules,{"binary_sensor.door":"unavailable","event.doorbell":"unknown"}))
+        self.assertFalse(e.update(rules,{"binary_sensor.door":"on","event.doorbell":"third"}))
+        e.reset()
+        self.assertFalse(e.update(rules,{"binary_sensor.door":"on"}))
+
+    def test_stale_config_does_not_erase_camera_feature(self):
+        original={"camera":config()}
+        stale={"camera":cc.get({})}
+        server._preserve_panel_settings(stale,original)
+        self.assertEqual(stale["camera"],original["camera"])
+        explicit={"camera":cc.get({})}
+        server._preserve_panel_settings(explicit, original, camera_settings=True)
+        self.assertFalse(explicit["camera"]["enabled"])
+        with patch.object(server,"_read_panel_config_record",return_value={"config":{"security":{"settingsCode":"1234"}}}), \
+             patch.object(server,"_write_panel_config_record",side_effect=lambda x,**kwargs:{"config":x}) as write:
+            out=server._save_panel_feature_config({"camera":config()})
+            self.assertEqual(out["config"]["camera"],config())
+            self.assertEqual(out["config"]["security"]["settingsCode"],"1234")
+            self.assertTrue(write.call_args.kwargs["allow_camera_settings"])
+
+    def test_snapshot_local_only_and_assignment_allowlist(self):
+        with patch.object(server,"_camera_context",return_value=(config(),"http://ha.local:8123","secret")), \
+             patch.object(camera_backend,"snapshot",return_value=(b"fake-image","image/jpeg")) as fetch:
+            remote=handler(client="192.168.1.20")
+            server._serve_camera_image(remote,{"entity_id":["camera.camera_0"]})
+            remote.send_response.assert_called_once_with(403)
+            unassigned=handler(client="127.0.0.1")
+            server._serve_camera_image(unassigned,{"entity_id":["camera.other"]})
+            unassigned.send_response.assert_called_once_with(403)
+            fetch.assert_not_called()
+            local=handler(client="127.0.0.1")
+            server._serve_camera_image(local,{"entity_id":["camera.camera_50"]})
+            local.send_response.assert_called_once_with(200)
+            self.assertEqual(local.wfile.getvalue(),b"fake-image")
+            fetch.assert_called_once_with("http://ha.local:8123","secret","camera.camera_50")
+        with patch.object(server,"_camera_context",return_value=(cc.get({}),"","")), patch.object(camera_backend,"snapshot") as fetch:
+            local=handler(client="127.0.0.1")
+            server._serve_camera_image(local,{"entity_id":["camera.camera_0"]})
+            local.send_response.assert_called_once_with(403)
+            fetch.assert_not_called()
+
+    def test_one_batched_trigger_query_and_no_disabled_traffic(self):
+        states={"binary_sensor.door":"on","event.doorbell":"2026-12-28"}
+        with patch.object(server,"_ha_json_request",return_value=states) as ha:
+            self.assertEqual(server._camera_trigger_states(cc.get({}),"",""),{})
+            ha.assert_not_called()
+            self.assertEqual(server._camera_trigger_states(config(),"http://ha","secret"),states)
+            ha.assert_called_once()
+            self.assertEqual(ha.call_args.args[2:4],("POST","/api/template"))
+            self.assertIn("binary_sensor.door",ha.call_args.args[4]["template"])
+
+    def test_snapshot_transport_uses_ha_proxy_bounded_response_and_no_redirect(self):
+        resp=Mock()
+        resp.headers.get_content_type.return_value="image/jpeg"
+        resp.read.return_value=b"jpeg"
+        ctx=Mock()
+        ctx.__enter__=Mock(return_value=resp)
+        ctx.__exit__=Mock(return_value=False)
+        opener=Mock()
+        opener.open.return_value=ctx
+        with patch.object(camera_backend.request,"build_opener",return_value=opener) as build:
+            self.assertEqual(camera_backend.snapshot("http://ha:8123","abc","camera.front"),(b"jpeg","image/jpeg"))
+            req=opener.open.call_args.args[0]
+            self.assertEqual(req.full_url,"http://ha:8123/api/camera_proxy/camera.front")
+            self.assertEqual(req.headers["Authorization"],"Bearer abc")
+            resp.read.assert_called_with(camera_backend.MAX_IMAGE_BYTES+1)
+            self.assertTrue(any(isinstance(a,camera_backend.NoRedirect) for a in build.call_args.args))
+            resp.headers.get_content_type.return_value="text/html"
+            with self.assertRaises(ValueError):
+                camera_backend.snapshot("http://ha:8123","abc","camera.front")
+
+    def test_config_context_cache_invalidates_on_atomic_settings_change(self):
+        with tempfile.TemporaryDirectory() as root:
+            primary=Path(root)/"config.json"
+            backup=Path(root)/"backup.json"
+            primary.write_text("{}")
+            with patch.multiple(server, PANEL_CONFIG_FILE=primary,PANEL_CONFIG_BACKUP_FILE=backup,
+                                _CAMERA_CONTEXT_SIGNATURE=None,_CAMERA_CONTEXT_CACHE=None), \
+                 patch.object(server,"_read_panel_config_record",return_value={"config":{"camera":config()}}) as read:
+                self.assertEqual(server._camera_context()[0],config())
+                server._camera_context()
+                self.assertEqual(read.call_count,1)
+                new=Path(root)/"new"
+                new.write_text("{}"); new.replace(primary)
+                read.return_value={"config":{"camera":cc.get({})}}
+                self.assertFalse(server._camera_context()[0]["enabled"])
+                self.assertEqual(read.call_count,2)
+
+
+class CameraQtTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app=QApplication.instance() or QApplication([])
+
+    def test_snapshot_decodes_to_small_tile_without_distortion(self):
+        raw=jpeg(1280,720)
+        resp=Mock()
+        resp.read.return_value=raw
+        ctx=Mock()
+        ctx.__enter__=Mock(return_value=resp)
+        ctx.__exit__=Mock(return_value=False)
+        with patch("camera_view.urlopen",return_value=ctx) as open_url:
+            result=download_frame("http://127.0.0.1:8080","camera.front",(320,240))
+            self.assertFalse(result.isNull())
+            self.assertEqual((result.width(),result.height()),(320,180))
+            self.assertIn("camera.front",open_url.call_args.args[0].full_url)
+
+    def test_page_arrows_layout_only_visible_requests_and_stale_results(self):
+        state=main.AppState(Mock(base_url="http://127.0.0.1:8080"))
+        page=CameraScreen(state)
+        page.resize(1024,600)
+        # Fake a bounded, non-running pool for deterministic scheduling.
+        pool=Mock()
+        page.guard=lambda: True
+        try:
+            page.sync({"camera":config()})
+            page._pool=pool
+            page.show(); self.app.processEvents()
+            self.assertEqual(len(page.tiles),4)
+            self.assertTrue(page.previous.isHidden())
+            self.assertFalse(page.next.isHidden())
+            self.assertEqual(set(page._busy),{entry(n)["entityId"] for n in range(4)})
+            self.assertEqual(pool.submit.call_count,4)
+            page.poll()
+            self.assertEqual(pool.submit.call_count,4)
+            old_epoch=page._generation
+            token=page._busy[entry(0)["entityId"]]
+            page.next.click(); self.app.processEvents()
+            self.assertEqual(page.page_index,1)
+            self.assertFalse(page.previous.isHidden())
+            self.assertTrue(page.next.isHidden())
+            self.assertEqual(set(page.tiles),{entry(n)["entityId"] for n in range(4,8)})
+            self.assertTrue(all(tile.width()>100 and tile.height()>100 for tile in page.tiles.values()))
+            page._apply_frame((entry(0)["entityId"],token,old_epoch,QImage(20,20,QImage.Format_RGB32)))
+            self.assertNotIn(entry(0)["entityId"],page.tiles)
+            for eid, serial in list(page._busy.items()):
+                page._apply_frame((eid,serial,old_epoch,None))
+            page.poll()
+            self.assertEqual(set(page._busy),set(page.tiles))
+            self.assertEqual(len(page._busy),4)
+            before=pool.submit.call_count
+            page.hide(); self.app.processEvents()
+            self.assertFalse(page.timer.isActive())
+            page.poll()
+            self.assertEqual(pool.submit.call_count,before)
+            self.assertTrue(all(tile.image.isNull() for tile in page.tiles.values()))
+        finally:
+            page.close();page.deleteLater()
+            QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+            self.app.processEvents()
+
+    def test_ten_camera_grid_limits_requests_and_sizes_all_tiles(self):
+        state=main.AppState(Mock(base_url="http://127.0.0.1:8080"))
+        page=CameraScreen(state)
+        page.resize(1024,600)
+        try:
+            page.sync({"camera":config(12,10)})
+            page._pool=Mock()
+            page.show();self.app.processEvents()
+            self.assertEqual(len(page.tiles),10)
+            self.assertLessEqual(len(page._busy),4)
+            self.assertTrue(all(t.width()>80 and t.height()>100 for t in page.tiles.values()))
+            now=time.monotonic()
+            # Complete every first batch; previously unrequested feeds are
+            # favored while due times prevent faster-than-1Hz refresh.
+            fetched=set()
+            for _ in range(3):
+                for eid,serial in list(page._busy.items()):
+                    fetched.add(eid)
+                    page._apply_frame((eid,serial,page._generation,None))
+                page.poll()
+            self.assertEqual(fetched,set(page.tiles))
+            self.assertTrue(all(deadline>=now for deadline in page._due.values()))
+            page.navigate(1);self.app.processEvents()
+            self.assertEqual(len(page.tiles),2)
+            self.assertTrue(page.next.isHidden())
+        finally:
+            page.hide();page.deleteLater()
+            QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+
+    def test_main_navigation_trigger_timeout_and_disable(self):
+        with ExitStack() as stack:
+            for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state","poll_visible_page_now",
+                         "refresh_alarm_state","update_sync_button_state","_ui_stall_watchdog","run_async"):
+                stack.enter_context(patch.object(main.MainWindow,name,lambda *a,**k:None))
+            stack.enter_context(patch.object(main.MainWindow,"read_screen_brightness_percent",return_value=100))
+            stack.enter_context(patch.object(main.Page,"run_async",lambda *a,**k:None))
+            stack.enter_context(patch.object(CameraController,"tick",lambda *a:None))
+            stack.enter_context(patch.object(CameraScreen,"poll",lambda *a:None))
+            window=main.MainWindow()
+            try:
+                for timer in window.findChildren(QTimer):timer.stop()
+                window.resize(1024,620);window.show();self.app.processEvents()
+                self.assertTrue(window.header.nav.buttons["Camera"].isHidden())
+                window.s.config["camera"]=config()
+                window.refresh_camera_feature()
+                self.assertFalse(window.header.nav.buttons["Camera"].isHidden())
+                window.header.nav.buttons["House"].show()
+                window.set_page("Audio")
+                self.app.processEvents()
+                self.assertLessEqual(window.header.gear.geometry().right(),window.header.width())
+                self.assertLess(window.header.nav.geometry().right(),window.header.time_pill.geometry().left())
+                camera=window.pages["Camera"]
+                ctrl=window.camera_controller
+                ctrl.apply_states((ctrl._generation,{"binary_sensor.door":"off","event.doorbell":"old"}))
+                self.assertEqual(window.current_name,"Audio")
+                ctrl.apply_states((ctrl._generation,{"binary_sensor.door":"on","event.doorbell":"old"}))
+                self.assertEqual(window.current_name,"Camera")
+                self.assertTrue(camera.temporary)
+                self.assertEqual(set(camera.tiles),{"camera.camera_50","camera.camera_51"})
+                self.assertTrue(camera.previous.isHidden() and camera.next.isHidden())
+                self.assertEqual(ctrl.timeout.interval(),30000)
+                ctrl.apply_states((ctrl._generation,{"binary_sensor.door":"on","event.doorbell":"new"}))
+                self.assertEqual(ctrl.prior,"Audio")
+                ctrl.timeout.timeout.emit()
+                self.assertEqual(window.current_name,"Audio")
+                self.assertFalse(camera.temporary)
+                self.assertFalse(camera.timer.isActive())
+                window.set_page("Camera");self.app.processEvents()
+                camera.navigate(1)
+                ctrl.show_trigger()
+                ctrl.finish()
+                self.assertEqual(window.current_name,"Camera")
+                self.assertEqual(camera.page_index,1)
+                ctrl.show_trigger()
+                window.set_page("Lights")
+                self.assertIsNone(ctrl.prior)
+                self.assertFalse(ctrl.timeout.isActive())
+                self.assertEqual(window.current_name,"Lights")
+                window.navigation_locked=True
+                ctrl.show_trigger()
+                self.assertEqual(window.current_name,"Lights")
+                window.navigation_locked=False
+                window.set_page("Camera")
+                window.s.config["camera"]={**config(),"enabled":False}
+                window.refresh_camera_feature()
+                self.assertEqual(window.current_name,"Thermostat")
+                self.assertTrue(window.header.nav.buttons["Camera"].isHidden())
+                self.assertFalse(camera.timer.isActive())
+                self.assertFalse(ctrl.monitor.isActive())
+                self.assertFalse(ctrl.timeout.isActive())
+            finally:
+                self.app.removeEventFilter(window)
+                window.close();window.deleteLater()
+                QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+                self.app.processEvents()

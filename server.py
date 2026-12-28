@@ -38,6 +38,8 @@ import excel_config
 import photo_frame
 import photo_share
 import photo_sync
+import camera_config
+import camera_backend
 
 ROOT = Path(__file__).resolve().parent
 PUBLIC = ROOT / "public"
@@ -56,6 +58,9 @@ _PHOTO_SYNC_WAKE = threading.Event()
 _PHOTO_SYNC_STOP = threading.Event()
 _PHOTO_SYNC_STATUS = "Photo sync is disabled"
 _PHOTO_SYNC_REQUEST_LOCK = threading.Lock()
+_CAMERA_CONTEXT_LOCK = threading.Lock()
+_CAMERA_CONTEXT_SIGNATURE = None
+_CAMERA_CONTEXT_CACHE = None
 _DEFAULT_UPDATE_RUNTIME_DIR = Path("/dev/shm/smart-thermostat-self-update") if Path("/dev/shm").is_dir() else (RUNTIME_DIR / "self-update")
 UPDATE_RUNTIME_DIR = Path(os.environ.get("SMART_THERMOSTAT_UPDATE_RUNTIME_DIR", str(_DEFAULT_UPDATE_RUNTIME_DIR))).expanduser()
 UPDATE_STATUS_FILE = UPDATE_RUNTIME_DIR / "update-status.json"
@@ -617,6 +622,8 @@ def _migrate_panel_config(config: object) -> dict | None:
         return None
 
     migrated = _deepcopy_json(config)
+    if "camera" in migrated:
+        migrated["camera"] = camera_config.get(migrated)
 
     if isinstance(migrated.get("thermostat"), dict):
         thermostat = _merge_thermostat_state(migrated["thermostat"])
@@ -2579,11 +2586,13 @@ def _preserve_newer_room_code_policies(candidate: dict, existing_config: dict) -
                     incoming_control.pop(field, None)
 
 
-def _preserve_panel_settings(candidate: dict, existing: dict, *, alarm_selection=False, alarm_code=False, feature_settings=False):
+def _preserve_panel_settings(candidate: dict, existing: dict, *, alarm_selection=False, alarm_code=False, feature_settings=False, camera_settings=False):
     """Keep omitted sections and explicitly owned alarm fields on ordinary saves."""
     for key, value in existing.items():
         if key not in candidate or (isinstance(value, dict) and not isinstance(candidate.get(key), dict)):
             candidate[key] = _deepcopy_json(value)
+    if not camera_settings and "camera" in existing:
+        candidate["camera"] = _deepcopy_json(existing["camera"])
     old_display = existing.get("display")
     new_display = candidate.get("display")
     if isinstance(old_display, dict) and isinstance(new_display, dict):
@@ -2631,7 +2640,7 @@ def _preserve_panel_settings(candidate: dict, existing: dict, *, alarm_selection
 
 def _write_panel_config_record(config: dict, *, allow_external_air_source_change: bool = False,
                                allow_alarm_selection: bool = False, allow_alarm_code: bool = False,
-                               full_restore: bool = False, allow_feature_settings: bool = False) -> dict:
+                               full_restore: bool = False, allow_feature_settings: bool = False, allow_camera_settings: bool = False) -> dict:
     with _PANEL_CONFIG_LOCK:
         primary = _panel_config_record_from_path(PANEL_CONFIG_FILE)
         backup = _panel_config_record_from_path(PANEL_CONFIG_BACKUP_FILE)
@@ -2649,7 +2658,7 @@ def _write_panel_config_record(config: dict, *, allow_external_air_source_change
         existing_config = existing.get("config") if isinstance(existing.get("config"), dict) else {}
 
         if not full_restore:
-            _preserve_panel_settings(candidate, existing_config, alarm_selection=allow_alarm_selection, alarm_code=allow_alarm_code, feature_settings=allow_feature_settings)
+            _preserve_panel_settings(candidate, existing_config, alarm_selection=allow_alarm_selection, alarm_code=allow_alarm_code, feature_settings=allow_feature_settings, camera_settings=allow_camera_settings)
 
         # Kid Mode is owned by the live thermostat record. A Settings dialog or
         # browser page can hold an older panel-config snapshot and save it after
@@ -5812,6 +5821,68 @@ def _web_excel_post(handler, apply):
         if acquired:
             _WEB_MIRROR_RESTORE_LOCK.release()
     return _json(handler, 200 if result.get("ok") else 400, result)
+
+
+def _camera_context():
+    """Read saved assignments/credentials once per atomic config revision.
+    Avoid parsing the full panel JSON for every 1 Hz camera request.
+    """
+    global _CAMERA_CONTEXT_SIGNATURE, _CAMERA_CONTEXT_CACHE
+    def signature(path):
+        try:
+            stat = path.stat()
+            return (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return (str(path), None)
+    with _CAMERA_CONTEXT_LOCK:
+        revision = (signature(PANEL_CONFIG_FILE), signature(PANEL_CONFIG_BACKUP_FILE))
+        if revision != _CAMERA_CONTEXT_SIGNATURE or _CAMERA_CONTEXT_CACHE is None:
+            config = _read_panel_config_record().get("config") or {}
+            ha = (config.get("integrations") or {}).get("homeAssistant") or {}
+            _CAMERA_CONTEXT_CACHE = (camera_config.get(config), str(ha.get("url") or "").strip(), str(ha.get("token") or "").strip())
+            _CAMERA_CONTEXT_SIGNATURE = revision
+        return _CAMERA_CONTEXT_CACHE
+
+
+
+def _camera_trigger_states(settings, url, token):
+    if not (settings["enabled"] and settings["triggerEnabled"]):
+        return {}
+    ids = [x["entityId"] for x in settings["triggers"]]
+    if not ids:
+        return {}
+    # A single small read-only HA template request for every configured entry.
+    # IDs are validated by camera_config; no user-authored template is executed.
+    template = ("{% set ns = namespace(result=[]) %}{% for eid in " + json.dumps(ids)
+                + " %}{% set ns.result = ns.result + [[eid, states(eid)]] %}{% endfor %}{{ dict(ns.result) | to_json }}")
+    result = _ha_json_request(url, token, "POST", "/api/template", {"template": template}, timeout=3)
+    if not isinstance(result, dict) or any(eid not in result for eid in ids):
+        raise RuntimeError("Camera trigger states unavailable.")
+    return {eid: str(result[eid])[:100] for eid in ids}
+
+
+def _serve_camera_image(handler, query):
+    if not _request_client_is_loopback(handler):
+        return _json(handler, 403, {"ok": False})
+    eid = (query.get("entity_id") or [""])[0]
+    settings, url, token = _camera_context()
+    if eid not in camera_config.allowed_ids(settings):
+        return _json(handler, 403, {"ok": False, "error": "Camera not assigned or disabled."})
+    try:
+        raw, kind = camera_backend.snapshot(_normalize_ha_url(url), token, eid)
+    except Exception:
+        return _json(handler, 502, {"ok": False, "error": "Camera unavailable; retrying."})
+    handler.send_response(200)
+    handler.send_header("Content-Type", kind)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Length", str(len(raw)))
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.close_connection = True
+    try:
+        handler.wfile.write(raw)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
 
 
 def _photo_feature_settings():
@@ -16977,6 +17048,12 @@ def _save_panel_feature_config(payload: dict) -> dict:
         raise ValueError("Feature settings must be an object")
     with _PANEL_CONFIG_LOCK:
         config = _deepcopy_json(_read_panel_config_record().get("config") or {})
+        if "camera" in payload:
+            if set(payload) != {"camera"}:
+                raise ValueError("Save Camera settings separately.")
+            config["camera"] = camera_config.validate(payload["camera"])
+            record = _write_panel_config_record(config, allow_camera_settings=True)
+            return {"ok": True, **record}
         if "deviceLockout" in payload:
             entries = payload["deviceLockout"]
             if not isinstance(entries, list):
@@ -17801,6 +17878,15 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                 return _json(self, 503, {"ok": False})
         if path == "/api/health":
             return _json(self, 200, {"ok": True})
+        if path == "/api/ha/camera-image":
+            return _serve_camera_image(self, query)
+        if path == "/api/ha/camera-trigger-states":
+            if not _request_client_is_loopback(self):
+                return _json(self, 403, {"ok": False})
+            try:
+                return _json(self, 200, {"ok": True, "states": _camera_trigger_states(*_camera_context())})
+            except Exception:
+                return _json(self, 503, {"ok": False, "error": "Camera trigger states unavailable."})
         if path == "/api/photo-frame/status":
             if not _request_client_is_loopback(self):
                 return _json(self, 403, {"ok": False})

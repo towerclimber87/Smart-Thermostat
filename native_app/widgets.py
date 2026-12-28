@@ -754,6 +754,12 @@ class GlassNavButton(RoundButton):
             p.drawPath(path)
             line(8, 20, 16, 20)
             line(10, 23, 14, 23)
+        elif name == "Camera":
+            p.drawRoundedRect(QRectF(2, 6, 16, 13), 3, 3)
+            p.drawEllipse(QPointF(10, 12.5), 3.5, 3.5)
+            line(18, 10, 23, 7)
+            line(23, 7, 23, 18)
+            line(23, 18, 18, 15)
         elif name == "House":
             for x, y in ((2, 4), (13, 4), (2, 15), (13, 15)):
                 p.drawRoundedRect(QRectF(x, y, 8, 7), 2, 2)

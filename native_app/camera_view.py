@@ -1,0 +1,425 @@
+"""Lightweight paged HA snapshot view. All I/O and image decoding off Qt's UI thread."""
+from concurrent.futures import ThreadPoolExecutor
+import time
+import threading
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+from PyQt5.QtCore import QObject, QTimer, Qt, QRectF, QSize, QBuffer, QByteArray, QIODevice, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QImage, QImageReader, QPainter, QPen, QFontMetrics
+from PyQt5.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QLabel, QSizePolicy
+from widgets import RoundButton
+from theme import font
+import camera_config as cc
+from camera_backend import MAX_IMAGE_BYTES, MAX_INFLIGHT
+
+
+def download_frame(base_url, eid, size):
+    # The native backend alone holds the HA credentials.
+    req = Request(base_url.rstrip("/") + "/api/ha/camera-image?entity_id=" + quote(eid, safe=""),
+                  headers={"Accept": "image/*", "Cache-Control": "no-cache"})
+    with urlopen(req, timeout=6) as response:
+        raw = response.read(MAX_IMAGE_BYTES + 1)
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        return QImage()
+    buf = QBuffer()
+    buf.setData(QByteArray(raw))
+    buf.open(QIODevice.ReadOnly)
+    reader = QImageReader(buf)
+    source = reader.size()
+    if not source.isValid() or source.width() * source.height() > 16_000_000:
+        return QImage()
+    # Decode to the actual tile size (JPEG scaled decoding avoids full-size
+    # frame allocation). Only a tile-sized QImage reaches the GUI thread.
+    target = source.scaled(QSize(max(1, min(1280, size[0])), max(1, min(800, size[1]))),
+                           Qt.KeepAspectRatio)
+    if target.width() < source.width() or target.height() < source.height():
+        reader.setScaledSize(target)
+    return reader.read()
+
+
+class CameraTile(QWidget):
+    def __init__(self, entry, parent=None):
+        super().__init__(parent)
+        self.entry = entry
+        self.image = QImage()
+        self.message = "Waiting for image…"
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.setMinimumSize(0, 0)
+        self.setAccessibleName(entry["name"])
+
+    def clear_frame(self, message="Waiting for image…"):
+        self.image = QImage()
+        self.message = message
+        self.update()
+
+    def set_frame(self, image):
+        if image is None or image.isNull():
+            self.clear_frame("Unavailable · retrying")
+        else:
+            self.image = image
+            self.message = ""
+            self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        p.setPen(QPen(QColor(169, 225, 221, 100), 1))
+        p.setBrush(QColor("#0b151c"))
+        p.drawRoundedRect(r, 12, 12)
+        image_area = r.adjusted(6, 6, -6, -30)
+        if not self.image.isNull() and image_area.width() > 0 and image_area.height() > 0:
+            size = self.image.size().scaled(image_area.size().toSize(), Qt.KeepAspectRatio)
+            target = QRectF(image_area.center().x()-size.width()/2, image_area.center().y()-size.height()/2,
+                            size.width(), size.height())
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawImage(target, self.image)
+        else:
+            p.setPen(QColor("#9fbac5"))
+            p.setFont(font(9))
+            p.drawText(image_area, Qt.AlignCenter | Qt.TextWordWrap, self.message)
+        p.setPen(QColor("#edf8fb"))
+        p.setFont(font(10))
+        name = QFontMetrics(p.font()).elidedText(self.entry["name"], Qt.ElideRight, max(0, int(r.width()-18)))
+        p.drawText(QRectF(r.x()+9, r.bottom()-27, r.width()-18, 24), Qt.AlignCenter, name)
+
+
+class CameraScreen(QWidget):
+    requestToast = pyqtSignal(str)
+    requestAssign = pyqtSignal(str, object, str)
+    configChanged = pyqtSignal()
+    frameCompleted = pyqtSignal(object)
+
+    def __init__(self, state, parent=None):
+        super().__init__(parent)
+        self.s = state
+        self.settings = cc.get({})
+        self.page_index = 0
+        self.temporary = False
+        self.tiles = {}
+        self._generation = 0
+        self._due = {}
+        self._busy = {}
+        self._serial = 0
+        self._active = False
+        self.guard = lambda: True
+        self._pool = None
+        self.frameCompleted.connect(self._apply_frame)
+        self.timer = QTimer(self)
+        self.timer.setInterval(100)
+        self.timer.setTimerType(Qt.PreciseTimer)
+        self.timer.timeout.connect(self.poll)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 8, 18, 8)
+        outer.setSpacing(6)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.previous = RoundButton("‹", min_h=66)
+        self.next = RoundButton("›", min_h=66)
+        for button, label, step in ((self.previous, "Previous camera page", -1), (self.next, "Next camera page", 1)):
+            button.setFixedWidth(48)
+            button.setFont(font(28, QFont.Black))
+            button.setAccessibleName(label)
+            button.setToolTip(label)
+            policy = button.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            button.setSizePolicy(policy)
+            button.clicked.connect(lambda _=False, d=step: self.navigate(d))
+        row.addWidget(self.previous, 0, Qt.AlignVCenter)
+        self.grid_host = QWidget()
+        self.grid = QGridLayout(self.grid_host)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(8)
+        row.addWidget(self.grid_host, 1)
+        row.addWidget(self.next, 0, Qt.AlignVCenter)
+        outer.addLayout(row, 1)
+        self.footer = QLabel()
+        self.footer.setAlignment(Qt.AlignCenter)
+        self.footer.setStyleSheet("color:#d7e9ed; font-weight:700; font-size:14px; background:transparent;")
+        self.footer.setFixedHeight(54)  # keep the global sleep button clear
+        outer.addWidget(self.footer)
+        self._rebuild()
+
+    def sync(self, config, thermostat=None):
+        settings = cc.get(config)
+        if settings == self.settings:
+            return
+        self.settings = settings
+        self.page_index = min(self.page_index, cc.page_count(len(settings["cameras"]), settings["pageSize"])-1)
+        if not settings["enabled"] or not settings["triggerEnabled"]:
+            self.temporary = False
+        self._rebuild()
+
+    def _entries(self):
+        if self.temporary:
+            return self.settings["triggerCameras"]
+        return cc.page_entries(self.settings["cameras"], self.settings["pageSize"], self.page_index)
+
+    def navigate(self, delta):
+        if self.temporary:
+            return
+        page = min(max(0, self.page_index+delta), cc.page_count(len(self.settings["cameras"]), self.settings["pageSize"])-1)
+        if page != self.page_index:
+            self.page_index = page
+            self._rebuild()
+
+    def set_temporary(self, active):
+        if self.temporary != bool(active):
+            self.temporary = bool(active)
+            self._rebuild()
+
+    def _invalidate(self):
+        self._generation += 1
+        self._due.clear()
+        for tile in self.tiles.values():
+            tile.clear_frame()
+
+    def _rebuild(self):
+        self._invalidate()
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().setParent(None)
+                item.widget().deleteLater()
+        for i in range(5):
+            self.grid.setColumnStretch(i, 0)
+        for i in range(3):
+            self.grid.setRowStretch(i, 0)
+        self.tiles.clear()
+        entries = self._entries() if self.settings["enabled"] else []
+        rows, cols = cc.grid_shape(len(entries))
+        for i in range(cols):
+            self.grid.setColumnStretch(i, 1)
+        for i in range(rows):
+            self.grid.setRowStretch(i, 1)
+        for index, entry in enumerate(entries):
+            tile = CameraTile(entry, self.grid_host)
+            self.tiles[entry["entityId"]] = tile
+            row, col = divmod(index, cols)
+            # Center a short final row when possible (e.g. 10 = 4+4+2).
+            if row == rows-1:
+                remaining = len(entries)-row*cols
+                col += (cols-remaining)//2
+            self.grid.addWidget(tile, row, col)
+        total = cc.page_count(len(self.settings["cameras"]), self.settings["pageSize"])
+        self.previous.setVisible(not self.temporary and self.page_index > 0)
+        self.next.setVisible(not self.temporary and self.page_index < total-1)
+        self.footer.setText("Triggered camera view" if self.temporary else
+                            f"Page {self.page_index+1} of {total}" if entries else "No cameras configured")
+        self.reconcile()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.reconcile()
+
+    def hideEvent(self, event):
+        self.stop()
+        super().hideEvent(event)
+
+    def stop(self):
+        if self._active or self.timer.isActive():
+            self._active = False
+            self.timer.stop()
+            self._invalidate()
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+
+    def reconcile(self):
+        active = bool(self.settings["enabled"] and self.tiles and self.isVisible() and self.guard())
+        if not active:
+            self.stop()
+            return
+        if not self._active or not self.timer.isActive():
+            self._active = True
+            self.timer.start()
+            self.poll()
+
+    def poll(self):
+        if not (self._active and self.isVisible() and self.guard()):
+            self.stop()
+            return
+        now = time.monotonic()
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=MAX_INFLIGHT, thread_name_prefix="camera")
+        # Schedule oldest due first. Never enqueue behind the worker limit;
+        # the next tick tries again. Busy old-page requests occupy the same
+        # global slots until they finish.
+        for eid in sorted(self.tiles, key=lambda e: self._due.get(e, 0)):
+            if len(self._busy) >= MAX_INFLIGHT:
+                break
+            if eid in self._busy or now < self._due.get(eid, 0):
+                continue
+            tile = self.tiles[eid]
+            size = (max(1, tile.width()-12), max(1, tile.height()-36))
+            self._due[eid] = now + 1
+            self._serial += 1
+            serial, generation = self._serial, self._generation
+            self._busy[eid] = serial
+            base = self.s.api.base_url
+            def work(entity=eid, token=serial, epoch=generation, target=size, url=base):
+                image = None
+                try:
+                    image = download_frame(url, entity, target)
+                except Exception:
+                    pass
+                try:
+                    self.frameCompleted.emit((entity, token, epoch, image))
+                except RuntimeError:
+                    pass
+            self._pool.submit(work)
+
+    def _apply_frame(self, result):
+        eid, serial, generation, image = result
+        if self._busy.get(eid) != serial:
+            return
+        self._busy.pop(eid, None)
+        if generation == self._generation and self._active and self.isVisible() and self.guard() and eid in self.tiles:
+            self.tiles[eid].set_frame(image)
+
+
+class CameraController(QObject):
+    """Optional one-second state monitor and a single temporary-view timeout."""
+    completed = pyqtSignal(object)
+
+    def __init__(self, window, page):
+        super().__init__(window)
+        self.window = window
+        self.page = page
+        self.settings = cc.get({})
+        self.connection = None
+        self.edges = cc.TriggerEdges()
+        self.monitor = QTimer(self)
+        self.monitor.setInterval(1000)
+        self.monitor.timeout.connect(self.tick)
+        self.timeout = QTimer(self)
+        self.timeout.setSingleShot(True)
+        self.timeout.timeout.connect(self.finish)
+        self.completed.connect(self.apply_states)
+        self._generation = 0
+        self._busy = False
+        self._monitor_allowed = False
+        self.pending_until = 0.0
+        self.prior = None
+        self.page.guard = window.camera_view_allowed
+
+    def configure(self, config):
+        settings = cc.get(config)
+        ha = ((config or {}).get("integrations") or {}).get("homeAssistant") or {}
+        connection = (ha.get("url"), ha.get("token"))
+        if connection != self.connection:
+            self.connection = connection
+            self.reset_edges()
+            self.page._invalidate()
+        if settings != self.settings:
+            self.settings = settings
+            self.reset_edges()
+            if self.prior is not None:
+                self.finish()
+            self.page.sync(config)
+        self.reconcile()
+
+    def reset_edges(self):
+        self.edges.reset()
+        self.pending_until = 0.0
+        self._generation += 1
+
+    def allowed(self):
+        return (self.settings["enabled"] and self.settings["triggerEnabled"] and self.window.isVisible()
+                and self.window.camera_view_allowed() and not self.window.s.ha_actions_paused)
+
+    def reconcile(self):
+        if self.allowed():
+            self._monitor_allowed = True
+            if not self.monitor.isActive():
+                self.monitor.start()
+                self.tick()
+        else:
+            if self.monitor.isActive():
+                self.monitor.stop()
+            if self._monitor_allowed:
+                self._monitor_allowed = False
+                self.reset_edges()
+            if self.prior is not None and not self.window.camera_view_allowed():
+                self.finish()
+        self.page.reconcile()
+
+    def tick(self):
+        if not self.allowed():
+            self.reconcile()
+            return
+        if self.pending_until:
+            if time.monotonic() > self.pending_until:
+                self.pending_until = 0.0
+            elif not self.window.background_interaction_busy():
+                self.pending_until = 0.0
+                self.show_trigger()
+        if self._busy:
+            return
+        self._busy = True
+        epoch = self._generation
+        def work():
+            values = None
+            try:
+                data = self.window.s.api.get("/api/ha/camera-trigger-states", timeout=5)
+                values = data.get("states") if isinstance(data, dict) else None
+            except Exception:
+                pass
+            try:
+                self.completed.emit((epoch, values))
+            except RuntimeError:
+                pass
+        threading.Thread(target=work, name="camera-trigger", daemon=True).start()
+
+    def apply_states(self, result):
+        epoch, values = result
+        self._busy = False
+        if epoch != self._generation or not self.allowed():
+            return
+        if not isinstance(values, dict):
+            self.edges.reset()
+            return
+        fired = self.edges.update(self.settings["triggers"], values)
+        if fired:
+            if self.window.background_interaction_busy():
+                # Do not move a control under a pressed finger. Deliver a
+                # fresh event shortly after release, rather than losing it.
+                self.pending_until = time.monotonic() + 3
+            else:
+                self.pending_until = 0.0
+                self.show_trigger()
+
+    def show_trigger(self):
+        if not self.allowed():
+            return
+        if self.prior is None:
+            self.prior = self.window.current_name
+            self.page.set_temporary(True)
+            self.window.set_page("Camera", force=True, camera_internal=True)
+        self.timeout.start(self.settings["timeoutSeconds"] * 1000)
+
+    def cancel(self):
+        self.prior = None
+        self.pending_until = 0.0
+        self.timeout.stop()
+        self.page.set_temporary(False)
+
+    def finish(self):
+        prior = self.prior
+        if prior is None:
+            return
+        self.cancel()
+        if self.window.current_name == "Camera":
+            if prior == "Camera" and not self.settings["enabled"]:
+                prior = "Thermostat"
+            if self.window.navigation_locked or getattr(self.window, "_thermal_protection_active", False):
+                prior = "Thermostat"
+            if prior == "House" and self.window.header.nav.buttons["House"].isHidden():
+                prior = "Thermostat"
+            if prior != "Camera":
+                # Preserve the return long enough for the standard auto-nav
+                # policy to resume normally instead of bouncing immediately.
+                self.window._last_auto_nav_at = time.monotonic()
+                self.window.set_page(prior, force=True, camera_internal=True)

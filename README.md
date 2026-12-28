@@ -37,6 +37,44 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
+## Camera (17.39)
+
+**Comfort Setup → Features → Camera** enables an optional top navigation tab.
+Choose the Home Assistant camera entities (up to 30), select **2, 4, 6, 8 or
+10 cameras per page**, and press **Save Camera Settings**. The tab is hidden
+when disabled. The grid fits the available touchscreen area without cropping
+camera images, and the previous/next arrows only appear when the corresponding
+page exists.
+
+Like Motorized Screen v1.0.177, camera playback uses the connected Home
+Assistant server's authenticated `/api/camera_proxy/<entity_id>` snapshots
+through a local-only panel backend endpoint. Each visible camera is eligible
+for a fresh snapshot once per second; slower/failed requests never pile up.
+Four concurrent camera transfers at most, bounded image input, off-thread
+tile-sized image decoding, and no image cache on disk keep the native UI and
+persistent storage lightweight. Off-page cameras stop refreshing, and leaving
+Camera releases the image buffers and stops issuing snapshots. Actual update
+cadence depends on Home Assistant and camera latency; it is not a video stream.
+
+**Enable camera view trigger** is optional. Pick up to 16 HA entities, then
+choose a state for each (e.g. On for a binary sensor or Any change for a doorbell
+event). The entries are OR conditions: a new matching state change on any
+one opens the same one or two chosen trigger cameras. The timeout is 5–300
+seconds (default 30). A new matching event restarts the timeout without
+forgetting the original tab; after timeout the previous tab/page returns.
+Manually navigating away cancels the temporary view. The state monitor reads
+only the selected entries in one HA template request on a nominal one-second
+interval; initial/reconnected states establish a baseline rather than firing.
+Very brief state pulses between polls may be missed, so a persistent binary
+sensor or HA event/input_button timestamp is recommended for momentary triggers.
+
+Camera is disabled by default. Images and trigger polling are suspended when
+screen protection, sleep, assistant, alarm, or a settings modal takes
+priority; temporary views do not wake an explicitly sleeping panel.
+Manual/HA sleep is always honored. No new service, streaming decoder, or
+package is required. Saved camera assignments are device-local panel
+configuration and survive the standard safe firmware update/JSON backup.
+
 ## Photo Frame (17.38)
 
 Photo Frame is optional. In **Comfort Setup → Features → Photo Frame**, check

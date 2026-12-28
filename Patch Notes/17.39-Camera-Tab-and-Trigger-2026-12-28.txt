@@ -1,0 +1,70 @@
+IHA Smart Thermostat — 17.39
+December 28, 2026
+Base: Smart-Thermostat v17.38 supplied development ZIP
+Reference: supplied Motorized-Screen Development v1.0.177
+
+Camera tab / settings
+- New Comfort Setup → Features → Camera section, disabled by default.
+- Enable/disable the new Camera top navigation tab. Select up to 30 Home
+  Assistant camera entities using the existing searchable touch picker.
+- Select exactly 2, 4, 6, 8 or 10 cameras per page (default 4); display the
+  resulting page count in settings. Adaptive, aspect-preserving camera grid
+  occupies the available display area; partial pages size to actual cameras.
+- Left/right arrows appear only when there is a preceding/following page.
+  Compact the header only when Camera is enabled to accommodate seven tabs.
+- The setting is saved independently and preserved from stale unrelated
+  panel configuration writes. No changes to Motorized Screen itself.
+
+Optional trigger view
+- Select up to 16 Home Assistant entities, each with an activation state
+  (On, Off, Open, Closed, Home, Not home, Any change, or a custom state).
+- Any matching new state transition opens one or two selected trigger cameras,
+  which may be different from the main camera list. First observations or
+  reconnects establish a baseline and do not cause false activations.
+- Set a 5–300 second timeout (default 30). Repeated trigger events extend the
+  timeout without replacing the previous tab. Restore the previous tab, or
+  the same camera page if the Camera tab was already visible. Manual tab
+  navigation cancels the triggered view.
+- Protect in-progress touchscreen presses, regular photo playback, JARVIS,
+  settings, screen lock, manual/HA sleep, alarm/safety and thermal screens.
+  No auto wake from an already sleeping panel. Automatic local idle sleep
+  waits for an active triggered view's timeout; explicit sleep still wins.
+- Trigger polling uses one small batched read-only HA template request per
+  nominal second only when configured and the panel can accept the trigger.
+  Events that return to baseline between samples may be missed: use a
+  persistent sensor or timestamp-changing event/input_button entity.
+
+Lightweight snapshot pipeline
+- Reuse the Motorized Screen approach: Home Assistant camera_proxy requests
+  via a local-only backend endpoint (configured HA credentials stay backend).
+  Only explicitly assigned enabled cameras can be requested. Disallow
+  redirects, non-image responses, and oversized image input.
+- One-second eligibility per visible camera, at most four active snapshot
+  downloads with no unbounded queued work. Failed or slow camera calls
+  back off naturally to their next eligible tick; actual refresh rate is
+  limited by HA/camera/network latency. No continuous video decoding.
+- Decode images off the UI thread to tile resolution, retain only visible
+  frames, reject stale results after changing pages, and release frames and
+  workers when hidden. No image writes to the SD card. The trigger monitor
+  also stops when disabled or protected. No additional dependencies.
+- Cache camera settings by the saved atomic configuration revision so
+  snapshot requests do not repeatedly parse the full thermostat config.
+
+Deployment
+- Merge the included changed/new files into the Development repository.
+  Fetch Update on each participating thermostat; existing settings remain.
+- Open Comfort Setup → Features → Camera to select and save cameras, page
+  size, and (if desired) trigger entries, cameras, and timeout. Enable the
+  Camera tab only on panels that need it.
+
+Validation
+- Full regression suite: 192 discovered, 181 passed, 11 existing skips.
+- New tests cover all page sizes, assignment validation, end arrows,
+  partial page, bounded work/no hidden requests, stale image rejection,
+  tile-size decoding, HA proxy response limits, local-only/assigned-only
+  endpoint, camera config cache/invalidation, edge detection, independent
+  config preservation and return-to-Audio/Camera behavior.
+- Offscreen visual inspection checked the 1024×620 seven-tab header, 10
+  camera layout and actual Camera settings modal.
+- Real camera throughput, Home Assistant trigger latency and physical
+  touchscreen behavior on the Raspberry Pi remain to be verified in use.

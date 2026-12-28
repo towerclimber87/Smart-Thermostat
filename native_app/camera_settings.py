@@ -1,0 +1,226 @@
+"""Comfort Setup → Features → Camera editor, using the existing HA picker."""
+import copy
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QSpinBox, QSizePolicy
+from widgets import RoundButton, EntityPickerDialog, MiniTextKeyboardDialog
+from photo_frame_ui import PhotoOptionCheckBox
+import camera_config as cc
+
+
+class CameraSettingsEditor(QWidget):
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        self.draft = cc.get(owner.s.config)
+        self.catalogs = {}
+        self.loading = False
+        self.setStyleSheet("QLabel{color:#e2f1f5;background:transparent;border:0;} "
+                           "QComboBox,QSpinBox{background:#122b39;color:#fff;border:1px solid #557e86;"
+                           "border-radius:8px;padding:8px;font-size:16px;min-height:32px;}"
+                           "QComboBox QAbstractItemView{background:#142c3c;color:white;selection-background-color:#327d79;}")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        outer = QVBoxLayout(self)
+        outer.setAlignment(Qt.AlignTop)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(9)
+        self.enabled = PhotoOptionCheckBox("Enable Camera tab")
+        outer.addWidget(self.enabled)
+        self.choose_cameras = RoundButton("Select cameras", active=True, min_h=48)
+        self.choose_cameras.clicked.connect(lambda: self.pick("cameras"))
+        outer.addWidget(self.choose_cameras)
+        self.camera_list = QLabel()
+        self.camera_list.setWordWrap(True)
+        self.camera_list.setTextFormat(Qt.PlainText)
+        outer.addWidget(self.camera_list)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Cameras per page (required)"), 1)
+        self.size = QComboBox()
+        for n in cc.PAGE_SIZES:
+            self.size.addItem(str(n), n)
+        self.size.setMinimumWidth(140)
+        row.addWidget(self.size)
+        outer.addLayout(row)
+        self.page_count = QLabel()
+        outer.addWidget(self.page_count)
+        self.trigger_enabled = PhotoOptionCheckBox("Enable camera view trigger")
+        outer.addWidget(self.trigger_enabled)
+        self.trigger_panel = QWidget()
+        trigger_layout = QVBoxLayout(self.trigger_panel)
+        trigger_layout.setContentsMargins(0, 0, 0, 0)
+        trigger_layout.setSpacing(8)
+        hint = QLabel("Any selected entry changing to its chosen state opens the same temporary camera view.")
+        hint.setWordWrap(True)
+        trigger_layout.addWidget(hint)
+        self.choose_triggers = RoundButton("Select trigger entries", active=True, min_h=46)
+        self.choose_triggers.clicked.connect(lambda: self.pick("triggers"))
+        trigger_layout.addWidget(self.choose_triggers)
+        self.trigger_rows = QVBoxLayout()
+        trigger_layout.addLayout(self.trigger_rows)
+        self.choose_trigger_cameras = RoundButton("Select trigger cameras (maximum 2)", active=True, min_h=46)
+        self.choose_trigger_cameras.clicked.connect(lambda: self.pick("triggerCameras"))
+        trigger_layout.addWidget(self.choose_trigger_cameras)
+        self.trigger_camera_list = QLabel()
+        self.trigger_camera_list.setWordWrap(True)
+        self.trigger_camera_list.setTextFormat(Qt.PlainText)
+        trigger_layout.addWidget(self.trigger_camera_list)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Return to previous screen after"), 1)
+        self.seconds = QSpinBox()
+        self.seconds.setRange(cc.MIN_TIMEOUT, cc.MAX_TIMEOUT)
+        self.seconds.setSingleStep(5)
+        self.seconds.setSuffix(" sec")
+        self.seconds.setStyleSheet("QSpinBox::up-button,QSpinBox::down-button{width:44px;}")
+        self.seconds.setMinimumWidth(150)
+        row.addWidget(self.seconds)
+        trigger_layout.addLayout(row)
+        outer.addWidget(self.trigger_panel)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.PlainText)
+        outer.addWidget(self.status)
+        self.save = RoundButton("Save Camera Settings", active=True, min_h=48)
+        self.save.clicked.connect(self.save_settings)
+        outer.addWidget(self.save)
+        self.trigger_enabled.toggled.connect(self.trigger_panel.setVisible)
+        self.size.currentIndexChanged.connect(self.update_summary)
+        self.refresh()
+
+    def refresh(self):
+        self.catalogs.clear()
+        self.draft = copy.deepcopy(cc.get(self.owner.s.config))
+        self.enabled.setChecked(self.draft["enabled"])
+        self.size.setCurrentIndex(self.size.findData(self.draft["pageSize"]))
+        self.trigger_enabled.setChecked(self.draft["triggerEnabled"])
+        self.trigger_panel.setVisible(self.draft["triggerEnabled"])
+        self.seconds.setValue(self.draft["timeoutSeconds"])
+        self.status.setText("")
+        self.update_summary()
+        self.build_trigger_rows()
+
+    def update_summary(self, *_):
+        n = len(self.draft["cameras"])
+        size = self.size.currentData() or 4
+        self.choose_cameras.setText(f"Select cameras ({n} selected)")
+        self.camera_list.setText("  •  ".join(x["name"] for x in self.draft["cameras"]) or "No cameras selected")
+        self.page_count.setText(f"{cc.page_count(n, size) if n else 0} page(s) · {size} cameras per full page")
+        self.choose_triggers.setText(f"Select trigger entries ({len(self.draft['triggers'])} selected)")
+        self.choose_trigger_cameras.setText(f"Select trigger cameras ({len(self.draft['triggerCameras'])}/2)")
+        self.trigger_camera_list.setText("  •  ".join(x["name"] for x in self.draft["triggerCameras"]) or "No trigger cameras selected")
+
+    def build_trigger_rows(self):
+        while self.trigger_rows.count():
+            item = self.trigger_rows.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        for entry in self.draft["triggers"]:
+            line = QWidget()
+            row = QHBoxLayout(line)
+            row.setContentsMargins(0, 0, 0, 0)
+            label = QLabel(entry["name"])
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.PlainText)
+            row.addWidget(label, 1)
+            state = QComboBox()
+            for label, value in (("Any change", "*"), ("On / active", "on"), ("Off / inactive", "off"),
+                                 ("Open", "open"), ("Closed", "closed"), ("Home", "home"), ("Not home", "not_home")):
+                state.addItem(label, value)
+            if state.findData(entry["state"]) < 0:
+                state.addItem(entry["state"], entry["state"])
+            state.addItem("Custom state…", None)
+            state.setCurrentIndex(state.findData(entry["state"]))
+            state.setMinimumWidth(165)
+            def change(_index, combo=state, item=entry):
+                value = combo.currentData()
+                if value is None:
+                    custom = MiniTextKeyboardDialog.get_text(self.window(), "Trigger state", item["state"] if item["state"] != "*" else "")
+                    if custom and len(custom.strip()) <= 100 and custom.strip().lower() not in cc.INVALID_STATES:
+                        value = custom.strip().lower()
+                        if combo.findData(value) < 0:
+                            combo.insertItem(combo.count()-1, value, value)
+                    else:
+                        value = item["state"]
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(combo.findData(value))
+                    combo.blockSignals(False)
+                item["state"] = value
+            state.currentIndexChanged.connect(change)
+            row.addWidget(state)
+            self.trigger_rows.addWidget(line)
+
+    def pick(self, key):
+        if self.loading or self.owner._settings_write_jobs:
+            return
+        camera = key != "triggers"
+        catalog_key = "camera" if camera else "trigger"
+        limit = cc.MAX_CAMERAS if key == "cameras" else cc.MAX_TRIGGER_CAMERAS if camera else cc.MAX_TRIGGERS
+        def show(entities):
+            self.loading = False
+            if not self.isVisible():
+                return
+            self.catalogs[catalog_key] = entities
+            self.status.setText("")
+            # Keep currently assigned offline entities visible in the picker.
+            by_id = {x["entityId"]: x for x in entities if isinstance(x, dict)
+                     and cc.entity_id(x.get("entityId"), camera)}
+            for item in self.draft[key]:
+                by_id.setdefault(item["entityId"], item)
+            previous = {x["entityId"]: x for x in self.draft[key]}
+            dlg = EntityPickerDialog(f"Select {'cameras' if camera else 'trigger entries'} (max {limit})",
+                                     list(by_id.values()), self.window(), multi_select=True,
+                                     selected_entity_ids=list(previous))
+            def chosen(items):
+                if len(items) > limit:
+                    self.status.setText(f"Choose at most {limit}. Previous selection retained.")
+                    return
+                # Preserve existing display order; append newly selected entries.
+                ids = {x["entityId"] for x in items}
+                rows = [x for x in self.draft[key] if x["entityId"] in ids]
+                for x in items:
+                    eid = x["entityId"]
+                    if eid in previous:
+                        continue
+                    item = {"entityId":eid, "name":x["name"]}
+                    if not camera:
+                        item["state"] = "on" if eid.split(".")[0] in {"binary_sensor", "switch", "input_boolean", "light"} else "*"
+                    rows.append(item)
+                self.draft[key] = rows
+                self.status.setText("")
+                self.update_summary()
+                if not camera:
+                    self.build_trigger_rows()
+            dlg.selectedMany.connect(chosen)
+            dlg.exec_()
+        def failed(_):
+            self.loading = False
+            self.status.setText("Unable to load Home Assistant entities. Check the connection.")
+        if catalog_key in self.catalogs:
+            show(self.catalogs[catalog_key])
+        else:
+            self.loading = True
+            self.status.setText("Loading Home Assistant entities…")
+            self.owner.load_ha_entities_async("camera-picker-"+key, ["camera"] if camera else [], show, failed)
+
+    def save_settings(self):
+        if self.loading or self.owner._settings_write_jobs:
+            return
+        raw = {**self.draft, "enabled": self.enabled.isChecked(), "pageSize": self.size.currentData(),
+               "triggerEnabled": self.trigger_enabled.isChecked(), "timeoutSeconds": self.seconds.value()}
+        try:
+            settings = cc.validate(raw)
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        self.save.setEnabled(False)
+        self.status.setText("Saving Camera settings…")
+        def done(result):
+            self.save.setEnabled(True)
+            self.owner.s.config["camera"] = result["config"]["camera"]
+            self.refresh()
+            self.status.setText("Camera settings saved.")
+            parent = self.owner.parent()
+            if parent is not None and hasattr(parent, "refresh_camera_feature"):
+                parent.refresh_camera_feature()
+        def failed(error):
+            self.save.setEnabled(True)
+            self.status.setText("Unable to save Camera settings: " + str(error))
+        self.owner.run_settings_write("camera-save", lambda: self.owner.s.api.post("/api/settings/feature-config", {"camera":settings}, timeout=5), done, failed)
