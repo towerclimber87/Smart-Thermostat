@@ -54,7 +54,7 @@ class CameraSettingsEditor(QWidget):
         trigger_layout = QVBoxLayout(self.trigger_panel)
         trigger_layout.setContentsMargins(0, 0, 0, 0)
         trigger_layout.setSpacing(8)
-        hint = QLabel("Any selected entry changing to its chosen state opens the same temporary camera view.")
+        hint = QLabel("Any selected entry changing to its chosen state opens the same temporary camera view, including in Kid Mode. Triggers pause during Web UI maintenance.")
         hint.setWordWrap(True)
         trigger_layout.addWidget(hint)
         self.choose_triggers = RoundButton("Select trigger entries", active=True, min_h=46)

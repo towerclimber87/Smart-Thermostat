@@ -1,7 +1,36 @@
 """Four-digit masked PIN field with animated lock-to-slot signal paths."""
 from PyQt5.QtCore import Qt, QRectF, QTimer, QRegularExpression
-from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen, QFont, QRegularExpressionValidator
-from PyQt5.QtWidgets import QLineEdit
+from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen, QFont, QRegularExpressionValidator, QRegion
+from PyQt5.QtWidgets import QDialog, QLineEdit
+
+
+class RoundedPinDialog(QDialog):
+    """Rounded rectangular window, including on the Pi's uncomposited X11 UI."""
+
+    CORNER_RADIUS = 28
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlag(Qt.FramelessWindowHint, True)
+
+    def _apply_window_shape(self):
+        # A stylesheet border-radius alone leaves a rectangular native window
+        # on non-composited X11. Shape its actual visible/clickable region
+        # instead, so the rest of the thermostat is visible at the corners.
+        radius = min(self.CORNER_RADIUS, self.width() / 2, self.height() / 2)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()), radius, radius)
+        region = QRegion(path.toFillPolygon().toPolygon())
+        if self.mask() != region:
+            self.setMask(region)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_window_shape()
+
+    def showEvent(self, event):
+        self._apply_window_shape()
+        super().showEvent(event)
 
 
 class PinSignalEdit(QLineEdit):

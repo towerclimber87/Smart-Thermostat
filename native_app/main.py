@@ -144,7 +144,7 @@ from jarvis_overlay import AssistantOverlay
 from photo_frame import PhotoStore, DEFAULT_SETTINGS, PHOTO_FRAME_BRIGHTNESS_CAP
 from camera_view import CameraScreen, CameraController
 from camera_settings import CameraSettingsEditor
-from pin_signal import PinSignalEdit
+from pin_signal import PinSignalEdit, RoundedPinDialog
 import camera_config
 from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, photo_share_connection_text, photo_share_platform_rows
 
@@ -12426,7 +12426,7 @@ class AudioScreen(Page):
             self.run_async("audio-tv-power-poll", lambda: self.s.api.post("/api/ha/media/states", self.s.ha_payload({"entityIds": [tv_power_entity]})), tv_power_done, None)
 
 
-class CodeKeypadDialog(QDialog):
+class CodeKeypadDialog(RoundedPinDialog):
     verificationCompleted = pyqtSignal(object)
 
     def __init__(self, title: str, subtitle: str = "Enter Code", verify_code: str | None = None, parent=None, *, verify_callback=None):
@@ -19066,7 +19066,7 @@ class SettingsDialog(QDialog):
         self.build_ha_connection_section()
 
         kid_mode = self.add_section("Kid Mode", -4, 0, 1, 4)
-        kid_note = QLabel("Restricts the main thermostat screen for kid use. Intimacy and Sync are hidden, schedule shortcut buttons are hidden, Arriving is hidden, Off/Cool/Heat/Away become display-only, and Alarmo cannot be opened.")
+        kid_note = QLabel("Restricts the main thermostat screen for kid use. Intimacy and Sync are hidden, schedule shortcut buttons are hidden, Arriving is hidden, Off/Cool/Heat/Away become display-only, and Alarmo cannot be opened. The enabled Camera tab and camera triggers remain available.")
         kid_note.setWordWrap(True)
         kid_note.setFont(font(8, QFont.Bold))
         kid_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
@@ -20466,7 +20466,7 @@ class AlarmModeCard(QAbstractButton):
         p.drawText(QRectF(rect.right() - 58, rect.bottom() - 56, 34, 34), Qt.AlignCenter, "›")
 
 
-class AlarmControlDialog(QDialog):
+class AlarmControlDialog(RoundedPinDialog):
     actionDone = pyqtSignal(dict, str)
     alarmActionCompleted = pyqtSignal(object)
 
@@ -23160,6 +23160,9 @@ class MainWindow(Background):
             pass
 
     def camera_view_allowed(self):
+        # Kid Mode restricts appliance controls, not authorized read-only
+        # camera views or their automatic trigger. The separate screen lock
+        # and priority/safety conditions below still apply.
         if (getattr(self, "_display_sleeping", False) or getattr(self, "navigation_locked", False)
                 or getattr(self, "_thermal_protection_active", False) or getattr(self, "_web_restore_in_progress", False)
                 or self.photo_frame_active() or self.modal_interaction_active()

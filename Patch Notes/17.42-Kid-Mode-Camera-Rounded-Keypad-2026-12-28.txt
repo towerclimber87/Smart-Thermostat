@@ -1,0 +1,21 @@
+IHA Smart Thermostat — 17.42
+December 28, 2026
+Base: Smart-Thermostat-Development(20261228-181757).zip (17.41)
+
+- Confirmed and documented the existing read-only Camera exception to Kid
+  Mode. When Camera is configured/enabled, the Camera navigation button and
+  automatic state-change triggers remain available while Kid Mode is ON.
+  Added integrated regression coverage of the actual navigation button,
+  trigger switching, previous-page restoration, fullscreen triggers and
+  Camera disable behavior under Kid Mode. Kid Mode is not the separate
+  screen/security lock; those protections remain in effect. Web UI
+  maintenance still pauses automatic triggers.
+- All existing four-digit code dialogs use a rounded rectangular native
+  window shape (28 px corners), including Settings/entry/security codes and
+  Alarm Control. The actual window region is shaped for the Pi's X11 session
+  without requiring a compositing window manager. Existing size, keypad
+  buttons, animated PIN display, keyboard input, modal behavior, validation,
+  and explicit alarm Disarm confirmation remain intact.
+- Automated validation: 203 tests discovered, 192 passed, 11 existing skips.
+  Offscreen Qt verifies the mask geometry and input behavior; native X11
+  rendering on the actual panel requires live verification.

@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "native_app"))
-from PyQt5.QtCore import QRect, pyqtSignal, Qt
+from PyQt5.QtCore import QPoint, QRect, pyqtSignal, Qt
 from PyQt5.QtGui import QPixmap, QColor
 from PyQt5.QtWidgets import QApplication, QWidget, QLineEdit
 from PyQt5.QtTest import QTest
@@ -166,6 +166,36 @@ class NativeMirrorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             edit("insert", text="stale")
         dlg.close()
+
+    def test_pin_dialog_native_window_has_rounded_corners(self):
+        from main import CodeKeypadDialog, AlarmControlDialog, AppState
+        self.window.resize(1280,800)
+        self.window.show()
+        settings=CodeKeypadDialog("Settings",parent=self.window)
+        alarm=AlarmControlDialog(AppState(Mock()),{"state":"armed_home"},self.window)
+        try:
+            for dlg in (settings,alarm):
+                dlg.show()
+                self.app.processEvents()
+                shape=dlg.mask()
+                self.assertFalse(shape.isEmpty())
+                self.assertTrue(dlg.windowFlags() & Qt.FramelessWindowHint)
+                self.assertTrue(dlg.isModal())
+                w,h=dlg.width(),dlg.height()
+                for pt in ((0,0),(w-1,0),(0,h-1),(w-1,h-1)):
+                    self.assertFalse(shape.contains(QPoint(*pt)))
+                for pt in ((w//2,1),(1,h//2),(w//2,h//2),(w//2,h-2),(w-2,h//2)):
+                    self.assertTrue(shape.contains(QPoint(*pt)))
+                self.assertTrue(shape.contains(dlg.code_display.geometry().center()))
+                dlg.hide()
+            # Alarm window reflows between states; its native mask must follow.
+            alarm.resize(700,650)
+            alarm.show()
+            self.app.processEvents()
+            self.assertEqual(alarm.mask().boundingRect(),alarm.rect())
+        finally:
+            settings.close()
+            alarm.close()
 
     def test_four_digit_pin_with_physical_and_mirrored_keys(self):
         from main import CodeKeypadDialog

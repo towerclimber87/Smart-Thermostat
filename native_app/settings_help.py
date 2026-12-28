@@ -36,7 +36,7 @@ SECTIONS = {
         "Enable Camera, select the cameras you want, set each numbered display position, and choose 2, 4, 6, 8 or 10 per page. "
         "Visible snapshots refresh once a second when available. Optional trigger entries use new state changes; "
         "any matching entry opens the selected one or two cameras for the configured timeout (one camera uses the full screen), then returns to the previous tab. "
-        "Sleep, screen lock, alarms, thermal protection and JARVIS take priority. Save Camera Settings to apply."
+        "Camera viewing and triggers remain available in Kid Mode. Sleep, screen lock, alarms, thermal protection and JARVIS take priority. Automatic triggers pause during Web UI maintenance. Save Camera Settings to apply."
     ),
     "Photo Frame": (
         "Photo Frame", "Display your photos as a fullscreen slideshow.",
@@ -133,7 +133,7 @@ SECTIONS = {
     "Kid Mode": (
         "Kid Mode", "Limit the controls available on this touchscreen.",
         "Kid Mode restricts local mode changes and hides selected thermostat shortcuts while allowing temperature "
-        "adjustment. It also prevents outgoing House control and Sync. Other authorized panels retain their existing access."
+        "adjustment. It also prevents outgoing House control and Sync. The enabled Camera tab and automatic camera triggers remain available; other authorized panels retain their existing access."
     ),
     "Family Center Application": (
         "Family Center Application", "Connect family points and privileges.",

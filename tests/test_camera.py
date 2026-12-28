@@ -397,6 +397,38 @@ class CameraQtTests(unittest.TestCase):
                 window.s.config["camera"]=config()
                 window.refresh_camera_feature()
                 self.assertFalse(window.header.nav.buttons["Camera"].isHidden())
+                # Kid Mode must not block the configured read-only tab or its
+                # edge-triggered view. Exercise the real header button.
+                window.s.thermostat["kidMode"]=True
+                window.refresh_camera_feature()
+                self.assertTrue(window.kid_mode_active())
+                self.assertTrue(window.camera_controller.allowed())
+                self.assertTrue(window.header.nav.buttons["Camera"].isEnabled())
+                window.header.nav.buttons["Camera"].click()
+                self.app.processEvents()
+                self.assertEqual(window.current_name,"Camera")
+                self.assertTrue(window.pages["Camera"].timer.isActive())
+                window.set_page("Thermostat")
+                kid_ctrl=window.camera_controller
+                kid_ctrl.apply_states((kid_ctrl._generation,{"binary_sensor.door":"off","event.doorbell":"old"}))
+                kid_ctrl.apply_states((kid_ctrl._generation,{"binary_sensor.door":"on","event.doorbell":"old"}))
+                self.assertEqual(window.current_name,"Camera")
+                self.assertEqual(kid_ctrl.prior,"Thermostat")
+                kid_ctrl.finish()
+                self.assertEqual(window.current_name,"Thermostat")
+                self.assertTrue(window.kid_mode_active())
+                # Maintenance and true lock remain separate, stronger guards.
+                window.s.ha_actions_paused=True
+                self.assertFalse(kid_ctrl.allowed())
+                kid_ctrl.show_trigger()
+                self.assertEqual(window.current_name,"Thermostat")
+                window.s.ha_actions_paused=False
+                window.navigation_locked=True
+                self.assertFalse(kid_ctrl.allowed())
+                window.set_page("Camera")
+                self.assertEqual(window.current_name,"Thermostat")
+                window.navigation_locked=False
+                kid_ctrl.reset_edges()
                 window.header.nav.buttons["House"].show()
                 window.set_page("Audio")
                 self.app.processEvents()

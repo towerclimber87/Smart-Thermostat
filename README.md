@@ -37,7 +37,7 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Camera (17.41)
+## Camera (17.42)
 
 **Comfort Setup → Features → Camera** enables an optional top navigation tab.
 Choose the Home Assistant camera entities (up to 30), assign their numbered
@@ -72,7 +72,10 @@ interval; initial/reconnected states establish a baseline rather than firing.
 Very brief state pulses between polls may be missed, so a persistent binary
 sensor or HA event/input_button timestamp is recommended for momentary triggers.
 
-Camera is disabled by default. Images and trigger polling are suspended when
+Camera is disabled by default. When enabled, manual Camera navigation and
+automatic camera triggers remain available in Kid Mode without relaxing any
+Kid Mode controls. Web UI maintenance still pauses automatic camera triggers.
+Images and trigger polling are suspended when
 screen protection, sleep, assistant, alarm, or a settings modal takes
 priority; temporary views do not wake an explicitly sleeping panel.
 Manual/HA sleep is always honored. No new service, streaming decoder, or
