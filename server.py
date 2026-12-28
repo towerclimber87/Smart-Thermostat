@@ -5861,6 +5861,21 @@ def _camera_trigger_states(settings, url, token):
     return {eid: str(result[eid])[:100] for eid in ids}
 
 
+def _camera_friendly_names(settings, url, token):
+    ids = sorted(camera_config.allowed_ids(settings))
+    if not ids:
+        return {}
+    # Fetch all assigned friendly names in one small read-only HA call.
+    template = ("{% set ns = namespace(result=[]) %}{% for eid in " + json.dumps(ids)
+                + " %}{% set ns.result = ns.result + [[eid, state_attr(eid, 'friendly_name')]] %}"
+                "{% endfor %}{{ dict(ns.result) | to_json }}")
+    result = _ha_json_request(url, token, "POST", "/api/template", {"template": template}, timeout=3)
+    if not isinstance(result, dict):
+        raise RuntimeError("Camera names unavailable.")
+    return {eid: name.strip()[:120] for eid, name in result.items()
+            if eid in ids and isinstance(name, str) and name.strip()}
+
+
 def _serve_camera_image(handler, query):
     if not _request_client_is_loopback(handler):
         return _json(handler, 403, {"ok": False})
@@ -6124,6 +6139,11 @@ def _web_mirror_get(handler, path):
     handler.send_header("X-Panel-Width", str(meta["width"]))
     handler.send_header("X-Panel-Height", str(meta["height"]))
     handler.send_header("X-Panel-Interactive", "1" if meta.get("interactive") else "0")
+    focus = meta.get("textFocus")
+    if isinstance(focus, str) and re.fullmatch(r"[0-9a-f]{24}", focus):
+        handler.send_header("X-Panel-Text-Focus", focus)
+        handler.send_header("X-Panel-Text-Copy", "1" if meta.get("textCopy") else "0")
+        handler.send_header("X-Panel-Text-Enter", "1" if meta.get("textEnter") else "0")
     handler.send_header("X-Photo-Frame-Enabled", "1" if _photo_feature_settings()["enabled"] else "0")
     section = meta.get("excelSection")
     if isinstance(section, str) and section in excel_config.PROFILES:
@@ -6183,10 +6203,10 @@ def _web_mirror_post(handler, path):
         return _photo_frame_web_post(handler, path)
     if path in {"/api/web-mirror/excel/preview", "/api/web-mirror/excel/apply"}:
         return _web_excel_post(handler, path.endswith("/apply"))
-    if path not in {"/api/web-mirror/pointer", "/api/web-mirror/restore", "/api/web-mirror/close"}:
+    if path not in {"/api/web-mirror/pointer", "/api/web-mirror/text", "/api/web-mirror/restore", "/api/web-mirror/close"}:
         return _json(handler, 404, {"ok": False})
     try:
-        limit = 16 * 1024 * 1024 if path.endswith("/restore") else 2048
+        limit = 16 * 1024 * 1024 if path.endswith("/restore") else 32 * 1024 if path.endswith("/text") else 2048
         length = int(handler.headers.get("Content-Length", "0"))
         if handler.headers.get_content_type() != "application/json" or not 0 < length <= limit:
             raise ValueError("Invalid request or file is too large")
@@ -6206,6 +6226,30 @@ def _web_mirror_post(handler, path):
         owner = str(handler.headers.get("X-Panel-Client") or "")
         if not re.fullmatch(r"[A-Za-z0-9_-]{12,80}", owner):
             return _json(handler, 400, {"ok": False, "error": "Invalid browser session"})
+        if path.endswith("/text"):
+            focus = payload.get("focus")
+            action = payload.get("action")
+            value = payload.get("text", "")
+            if (not isinstance(focus, str) or not re.fullmatch(r"[0-9a-f]{24}", focus)
+                    or action not in ("insert", "copy", "select-all", "backspace", "delete",
+                                      "left", "right", "home", "end", "undo", "redo", "enter")
+                    or not isinstance(value, str) or len(value) > 4096
+                    or any(0xD800 <= ord(c) <= 0xDFFF for c in value)):
+                return _json(handler, 400, {"ok": False, "error": "Invalid text input."})
+            command = {"op":"text", "focus":focus, "action":action}
+            if action == "insert":
+                command["text"] = value
+            if action in ("left", "right", "home", "end"):
+                command["select"] = payload.get("select") is True
+            try:
+                result, body = web_mirror.native_request(command, timeout=1.5)
+            except (RuntimeError, ValueError):
+                return _json(handler, 503, {"ok": False, "error": "Text input unavailable."})
+            if result.get("ok"):
+                _config_web_portal_active(touch=True)
+                if action == "copy":
+                    result["text"] = body.decode("utf-8", errors="replace")
+            return _json(handler, 200 if result.get("ok") else 409, result)
         action = payload.get("action")
         if action not in {"down", "move", "up", "keep", "cancel", "wheel"}:
             return _json(handler, 400, {"ok": False, "error": "Invalid pointer action"})
@@ -17880,6 +17924,13 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
             return _json(self, 200, {"ok": True})
         if path == "/api/ha/camera-image":
             return _serve_camera_image(self, query)
+        if path == "/api/ha/camera-names":
+            if not _request_client_is_loopback(self):
+                return _json(self, 403, {"ok": False})
+            try:
+                return _json(self, 200, {"ok": True, "names": _camera_friendly_names(*_camera_context())})
+            except Exception:
+                return _json(self, 503, {"ok": False, "error": "Camera names unavailable."})
         if path == "/api/ha/camera-trigger-states":
             if not _request_client_is_loopback(self):
                 return _json(self, 403, {"ok": False})

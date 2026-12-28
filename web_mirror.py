@@ -16,8 +16,8 @@ def native_request(message, *, timeout=2.0):
         Path("/run/smart-thermostat-native/web-mirror.sock"),
         Path("/dev/shm/smart-thermostat-native/web-mirror.sock"),
     ]
-    request = json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n"
-    if len(request) > 4096:
+    request = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
+    if len(request) > (32 * 1024 if message.get("op") == "text" else 4096):
         raise ValueError("Mirror request is too large")
     for path in paths:
         try:

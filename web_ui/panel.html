@@ -37,6 +37,7 @@ button:focus-visible, a:focus-visible, #panel-image:focus-visible { outline:2px 
 .screen-shell { position:relative; width:100%; display:grid; place-items:center; overflow:hidden; border:1px solid #b4dad233; border-radius:14px; background:#05090b; box-shadow:0 16px 45px #0007; }
 #panel-image { width:100%; display:block; height:auto; touch-action:none; user-select:none; -webkit-user-drag:none; cursor:default; }
 #panel-image.ready { cursor:pointer; }
+#panel-keyboard { position:absolute; width:1px; height:1px; opacity:0; pointer-events:none; padding:0; border:0; font-size:16px; }
 #screen-placeholder { min-height:clamp(230px,45vw,600px); display:flex; flex-direction:column; justify-content:center; align-items:center; max-width:80%; text-align:center; }
 [hidden] { display:none !important; }
 .maintenance-banner { display:flex; align-items:center; gap:12px; color:#f9dfaa; background:#574323; border:1px solid #9b793e; border-radius:12px; padding:10px 14px; margin:0 0 12px; font-size:14px; line-height:1.45; }
@@ -121,11 +122,12 @@ body.original button:not(.danger):hover { background:#294e75; }
     </div>
     <div class="screen-shell" id="screen-shell">
       <img id="panel-image" alt="Live thermostat touchscreen. Click or drag to operate the same controls as the wall panel." draggable="false" hidden>
+      <textarea id="panel-keyboard" tabindex="-1" aria-label="Thermostat physical keyboard input" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="none"></textarea>
       <div id="screen-placeholder"><h2 id="screen-title">Connecting to touchscreen</h2><p class="muted" id="screen-message">Waiting for the native panel display…</p></div>
       <div id="fullscreen-maintenance" role="status" hidden>Home Assistant actions paused — exit full screen, then Shut Down Web UI to resume.</div>
       <button id="exit-fullscreen" class="secondary" type="button" hidden>Exit Full Screen</button>
     </div>
-    <p class="hint">Click, hold, drag, or scroll just as you would on the touchscreen. Use the panel's on-screen keyboard and keypads. Viewing alone does not extend the Web UI inactivity timeout.</p>
+    <p class="hint">Click, hold, drag, or scroll just as you would on the touchscreen. Click a text field to type with your computer keyboard or use the panel’s on-screen keyboard. Ctrl+A, Ctrl+C and Ctrl+V work in editable text fields. Viewing alone does not extend the Web UI inactivity timeout.</p>
   </section>
 </main>
 
@@ -185,6 +187,100 @@ let closed = false, lastFrame = -Infinity, interactive = false, currentUrl = "";
 let frameWidth = 0, frameHeight = 0, frameInFlight = false, frameTimer = null;
 let gesture = null, gestureCounter = 0, wheelBusy = false, restoreBusy = false;
 let connectionProblem = "";
+const keyboard = $("panel-keyboard");
+let textFocus="", textCopy=false, textEnter=false, edits=[], editBusy=false, localCopy=false;
+function resetTextFocus() {
+  textFocus=""; textCopy=false; textEnter=false; edits=[]; keyboard.value="";
+}
+function canEdit() {
+  return canInput() && !gesture && !!textFocus && document.activeElement===keyboard;
+}
+function queueEdit(action, extra={}) {
+  if (!canEdit()) return;
+  if (edits.length >= 200) { setConnection("Keyboard busy — wait a moment",true); return; }
+  const last=edits[edits.length-1];
+  if (action==="insert" && last && last.focus===textFocus && last.action==="insert"
+      && [...(last.text+extra.text)].length<=4096) last.text+=extra.text;
+  else edits.push({action,focus:textFocus,...extra});
+  drainEdits();
+}
+async function copyToComputer(value) {
+  if (!value) return;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(value);
+      return;
+    }
+  } catch (_) {}
+  // LAN HTTP normally lacks the secure Clipboard API. Try a real selection;
+  // if the browser refuses the copy, offer its own selectable copy prompt.
+  localCopy=true;
+  let copied=false;
+  try {
+    keyboard.focus({preventScroll:true});
+    keyboard.value=value;
+    keyboard.select();
+    copied=document.execCommand("copy");
+  } catch (_) {}
+  finally { keyboard.value=""; localCopy=false; }
+  if (!copied) window.prompt("Browser blocked automatic copy. Press Ctrl+C (or Cmd+C) to copy the selected text, then OK.",value);
+}
+async function drainEdits() {
+  if (editBusy) return;
+  editBusy=true;
+  try {
+    while (edits.length) {
+      const edit=edits.shift();
+      if (!canEdit() || edit.focus!==textFocus) continue;
+      const reply=await post("text",edit,2500);
+      if (edit.action==="copy" && !closed && document.activeElement===keyboard && edit.focus===textFocus) await copyToComputer(reply.text);
+      if (edit.action==="enter") { edits=[]; break; }
+    }
+  } catch(error) {
+    edits=[];
+    if (!closed) setConnection(error.message||"Keyboard input unavailable",false);
+  } finally { editBusy=false; }
+}
+keyboard.addEventListener("keydown",event=>{
+  if (!canEdit() || event.isComposing || event.key==="Process") return;
+  const modifier=event.ctrlKey||event.metaKey;
+  const key=event.key.toLowerCase();
+  if (modifier && !event.altKey) {
+    const action=key==="a"?"select-all":key==="z"?(event.shiftKey?"redo":"undo"):key==="y"?"redo":null;
+    if (action) {event.preventDefault();queueEdit(action); }
+    if (key==="c") {event.preventDefault();if(textCopy)queueEdit("copy");}
+    // Paste is handled by the real browser clipboard event.
+    return;
+  }
+  if (event.altKey) return;
+  const actions={Backspace:"backspace",Delete:"delete",ArrowLeft:"left",ArrowRight:"right",Home:"home",End:"end"};
+  if (actions[event.key]) {event.preventDefault();queueEdit(actions[event.key],{select:event.shiftKey});}
+  else if (event.key==="Enter") {event.preventDefault();if(textEnter)queueEdit("enter");}
+});
+keyboard.addEventListener("input",event=>{
+  if (event.isComposing) return;
+  const value=keyboard.value; keyboard.value="";
+  if (value && canEdit()) queueEdit("insert",{text:[...value].slice(0,4096).join("")});
+});
+keyboard.addEventListener("compositionend",()=>{
+  const value=keyboard.value; keyboard.value="";
+  if (value && canEdit()) queueEdit("insert",{text:[...value].slice(0,4096).join("")});
+});
+keyboard.addEventListener("paste",event=>{
+  if (!canEdit()) return;
+  event.preventDefault();
+  const value=event.clipboardData?.getData("text/plain")||"";
+  if (value) {
+    if ([...value].length>4096) {setConnection("Paste is limited to 4096 characters",true);return;}
+    queueEdit("insert",{text:value});
+  }
+});
+keyboard.addEventListener("copy",event=>{
+  if (localCopy || !canEdit()) return;
+  event.preventDefault();
+  if (textCopy) queueEdit("copy");
+});
+keyboard.addEventListener("cut",event=>{if(canEdit())event.preventDefault();});
 const tokenHeaders = {"X-Thermostat-Portal":boot.token, "X-Panel-Client":boot.clientId};
 const summaryFields = ["name","address","version","host","thermal","uptime","configVersion","updatedAt"];
 function setPhotoFeatureVisibility(enabled) {
@@ -210,6 +306,7 @@ function setConnection(message, live) {
   $("connection-dot").classList.toggle("live", !!live);
 }
 function clearFrame() {
+  resetTextFocus();
   interactive = false;
   image.classList.remove("ready");
   image.hidden = true;
@@ -308,6 +405,11 @@ async function pollFrame() {
       frameWidth=width; frameHeight=height;
       lastFrame=performance.now();
       interactive=canInteract;
+      const nextFocus=canInteract?(response.headers.get("X-Panel-Text-Focus")||""):"";
+      if (textFocus!==nextFocus) { edits=[]; keyboard.value=""; }
+      textFocus=nextFocus;
+      textCopy=response.headers.get("X-Panel-Text-Copy")==="1";
+      textEnter=response.headers.get("X-Panel-Text-Enter")==="1";
       setExcelSection(response.headers.get("X-Panel-Excel-Section")||"");
       const photoEnabled=response.headers.get("X-Photo-Frame-Enabled");
       if(photoEnabled!==null)setPhotoFeatureVisibility(photoEnabled==="1");
@@ -316,7 +418,7 @@ async function pollFrame() {
       $("screen-placeholder").hidden=true;
       image.classList.toggle("ready",interactive);
       resizeFullscreen();
-      setConnection(canInteract?"Live · interactive touchscreen":"Live · panel input temporarily unavailable",true);
+      setConnection(canInteract?(textFocus?"Live · keyboard ready":"Live · interactive touchscreen"):"Live · panel input temporarily unavailable",true);
       delay = canInteract ? Math.max(40,300-(performance.now()-started)) : 1000;
     } finally { if (currentUrl!==url) URL.revokeObjectURL(url); }
   } catch (error) {
@@ -367,6 +469,8 @@ async function pump(g) {
 image.addEventListener("pointerdown",event=>{
   if (event.button!==0 || !event.isPrimary || gesture || wheelBusy || !canInput()) return;
   event.preventDefault();
+  resetTextFocus();
+  keyboard.focus({preventScroll:true});
   image.setPointerCapture(event.pointerId);
   const g={id:++gestureCounter,pointerId:event.pointerId,start:position(event),sentDown:false,busy:false,lastSent:performance.now()};
   gesture=g; pump(g);

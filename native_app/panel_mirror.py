@@ -10,15 +10,17 @@ import ctypes
 import json
 import os
 import stat
+import secrets
 import time
 from pathlib import Path
 
 from PyQt5.QtCore import QByteArray, QBuffer, QIODevice, QObject, QTimer
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QLineEdit
 
 
-MAX_REQUEST = 4096
+MAX_REQUEST = 32 * 1024
+MAX_TEXT = 4096
 PRESS_LEASE = 1.4
 
 
@@ -90,6 +92,8 @@ class NativePanelMirror(QObject):
         self.watchdog.timeout.connect(self._watchdog)
         self.window.reloadAllCompleted.connect(self._reload_completed)
         self.path = None
+        self._focus_token = ""
+        QApplication.instance().focusChanged.connect(self._focus_changed)
 
     def start(self):
         if QApplication.platformName() != "xcb":
@@ -118,6 +122,10 @@ class NativePanelMirror(QObject):
 
     def close(self):
         self._release()
+        try:
+            QApplication.instance().focusChanged.disconnect(self._focus_changed)
+        except (TypeError, RuntimeError):
+            pass
         self.watchdog.stop()
         self.server.close()
         if self.pointer is not None:
@@ -185,6 +193,84 @@ class NativePanelMirror(QObject):
             return ""
         return page
 
+    def _focus_changed(self, _old, _new):
+        # A queued keystroke must never land in a subsequently opened field.
+        self._focus_token = secrets.token_hex(12)
+        self.frame_at = -100.0
+
+    def _text_field(self):
+        w = self.window
+        if (self.pointer is None or self.restore_id or self.owner
+                or any(getattr(w, flag, False) for flag in (
+                    "_display_sleeping", "_thermal_protection_active", "_touch_input_active",
+                    "_web_restore_in_progress"))):
+            return None
+        field = QApplication.focusWidget()
+        if (not isinstance(field, QLineEdit) or field.isReadOnly()
+                or not field.isEnabled() or not field.isVisible()):
+            return None
+        modal = QApplication.activeModalWidget()
+        if QApplication.activePopupWidget() is not None:
+            return None
+        if modal is not None and field.window() is not modal:
+            return None
+        # Only a panel-owned field, never any other Qt window or desktop app.
+        parent = field
+        while parent is not None and parent is not w:
+            parent = parent.parentWidget()
+        if parent is not w:
+            return None
+        if not self._focus_token:
+            self._focus_changed(None, field)
+        return field
+
+    def _edit_text(self, message):
+        self._geometry()
+        field = self._text_field()
+        if field is None or message.get("focus") != self._focus_token:
+            raise ValueError("Click the text field and wait for keyboard input to become ready.")
+        action = message.get("action")
+        if action == "insert":
+            value = message.get("text")
+            if not isinstance(value, str) or not 0 < len(value) <= MAX_TEXT:
+                raise ValueError("Text must contain 1–4096 characters.")
+            # Single-line controls only; never pass control keys or newlines.
+            value = value.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+            if any(ord(c) < 32 or 127 <= ord(c) < 160 or 0xD800 <= ord(c) <= 0xDFFF for c in value):
+                raise ValueError("Unsupported text characters.")
+            field.insert(value)
+        elif action == "copy":
+            if field.echoMode() != QLineEdit.Normal:
+                raise ValueError("Copy is disabled for secret fields.")
+            return {"ok": True}, field.selectedText()[:MAX_TEXT].encode("utf-8")
+        elif action == "select-all":
+            field.selectAll()
+        elif action == "backspace":
+            field.backspace()
+        elif action == "delete":
+            field.del_()
+        elif action in {"left", "right", "home", "end"}:
+            mark = message.get("select") is True
+            if action == "left":
+                field.cursorBackward(mark)
+            elif action == "right":
+                field.cursorForward(mark)
+            elif action == "home":
+                field.home(mark)
+            else:
+                field.end(mark)
+        elif action == "undo":
+            field.undo()
+        elif action == "redo":
+            field.redo()
+        elif action == "enter" and field.property("mirrorTextDone") is True:
+            if field.hasAcceptableInput():
+                field.returnPressed.emit()
+        else:
+            raise ValueError("Unsupported text editing action.")
+        self.frame_at = -100.0
+        return {"ok": True}, b""
+
     def _capture(self):
         screen, geo = self._geometry()
         now = self.clock()
@@ -210,8 +296,12 @@ class NativePanelMirror(QObject):
             body = bytes(data)
             self.frame = (width, height, body)
             self.frame_at = now
+        field = self._text_field()
         return {
             "ok": True, "width": width, "height": height,
+            "textFocus": self._focus_token if field is not None else "",
+            "textCopy": field is not None and field.echoMode() == QLineEdit.Normal,
+            "textEnter": field is not None and field.property("mirrorTextDone") is True,
             "interactive": self.pointer is not None and not thermal and not self.restore_id,
             "excelSection": self._excel_section(),
         }, body
@@ -306,6 +396,8 @@ class NativePanelMirror(QObject):
         self._watchdog()
         if op == "frame":
             return self._capture()
+        if op == "text":
+            return self._edit_text(message)
         if op == "cancel-all":
             self._release()
             return {"ok": True}, b""

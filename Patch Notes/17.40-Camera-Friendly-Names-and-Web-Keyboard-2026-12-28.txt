@@ -1,0 +1,55 @@
+IHA Smart Thermostat — 17.40
+December 28, 2026
+Base: Smart-Thermostat v17.39 supplied development ZIP
+
+Friendly camera and trigger names
+- Camera and trigger entity pickers display Home Assistant friendly names.
+  Entity IDs remain searchable and are shown for duplicate friendly names.
+  When HA has no name, humanize the object ID as a readable fallback.
+- Existing camera assignments are retained. Visible camera tiles resolve
+  current friendly names from HA, without requiring re-assignment or
+  rewriting configuration. One small batched metadata request on first
+  viewing and at most every five minutes thereafter (one minute retry on
+  failure); no requests while disabled or hidden. Existing 1 Hz snapshot
+  scheduling and bounded worker pool remain in place.
+- Settings update existing assigned names when the corresponding HA catalog
+  is opened; the saved entity IDs, ordering, and trigger states remain intact.
+
+Physical keyboard and clipboard support for live Web UI
+- Click a touchscreen text/search field in the Web UI; the normal native
+  touch keyboard still opens where applicable. The editable input accepts
+  physical typing, Backspace/Delete, cursor movement, Shift selection,
+  Home/End, Ctrl+A, Ctrl+Z/Y and Enter (Done where supported).
+- Ctrl+V pastes plain text from the computer's clipboard into the actual
+  native input. Ctrl+C copies selected non-secret text to the computer.
+  On plain HTTP, browser clipboard policy may require a selectable copy
+  prompt if automatic copying is blocked. Mac Cmd shortcuts also work.
+- Existing native name, search, URL and token keyboard dialogs use real
+  editable QLineEdit fields with selection, caret and length limits.
+  Preserve the touch buttons and existing dialog layouts. Secret input
+  stays masked; copy from password/token fields is blocked.
+- New narrow authenticated text-operation endpoint uses the existing
+  temporary LAN Web UI session and same-user native socket. No arbitrary
+  OS key injection, commands, global clipboard synchronization, or new
+  dependency. Input is validated, limited to the focused panel-owned
+  editable field, and rejected if focus changes, the panel sleeps, a
+  physical gesture is running, or thermal/configuration protection is on.
+  PIN keypads remain separate. Viewing alone does not extend the session.
+- Guard delayed display-wake callbacks against a destroyed Qt window.
+
+Deployment
+- Merge only the included files into the Development repository. Fetch
+  Update on each thermostat. Open/reload Web UI once the panel is updated.
+- Click a search field and wait for "Live · keyboard ready"; use the PC
+  keyboard or the usual touchscreen buttons. Select text to copy; paste
+  directly into the field. Use a trusted LAN for the temporary Web UI.
+
+Validation
+- Full regression suite: 198 discovered, 187 passed, 11 existing skips.
+- New tests cover friendly name fallback, duplicate-name disambiguation,
+  search by ID, batched metadata, in-place label updates, scoped editing,
+  stale-focus rejection, selection/copy, password copy protection,
+  thermal/touch guarding, and HTTP authentication/operation whitelisting.
+- Python and web JavaScript syntax checked. Actual Raspberry Pi/X11 and
+  Windows browser clipboard behavior still require live verification;
+  browser executable was unavailable in the test environment.

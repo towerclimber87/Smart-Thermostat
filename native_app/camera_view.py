@@ -1,6 +1,7 @@
 """Lightweight paged HA snapshot view. All I/O and image decoding off Qt's UI thread."""
 from concurrent.futures import ThreadPoolExecutor
 import time
+import json
 import threading
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -90,6 +91,7 @@ class CameraScreen(QWidget):
     requestAssign = pyqtSignal(str, object, str)
     configChanged = pyqtSignal()
     frameCompleted = pyqtSignal(object)
+    namesCompleted = pyqtSignal(object)
 
     def __init__(self, state, parent=None):
         super().__init__(parent)
@@ -106,6 +108,11 @@ class CameraScreen(QWidget):
         self.guard = lambda: True
         self._pool = None
         self.frameCompleted.connect(self._apply_frame)
+        self.namesCompleted.connect(self._apply_names)
+        self._names = {}
+        self._names_due = 0.0
+        self._names_busy = False
+        self._names_epoch = 0
         self.timer = QTimer(self)
         self.timer.setInterval(100)
         self.timer.setTimerType(Qt.PreciseTimer)
@@ -146,6 +153,9 @@ class CameraScreen(QWidget):
         if settings == self.settings:
             return
         self.settings = settings
+        self._names = {}
+        self._names_due = 0.0
+        self._names_epoch += 1
         self.page_index = min(self.page_index, cc.page_count(len(settings["cameras"]), settings["pageSize"])-1)
         if not settings["enabled"] or not settings["triggerEnabled"]:
             self.temporary = False
@@ -195,7 +205,8 @@ class CameraScreen(QWidget):
         for i in range(rows):
             self.grid.setRowStretch(i, 1)
         for index, entry in enumerate(entries):
-            tile = CameraTile(entry, self.grid_host)
+            name = self._names.get(entry["entityId"], entry["name"])
+            tile = CameraTile({**entry, "name": name}, self.grid_host)
             self.tiles[entry["entityId"]] = tile
             row, col = divmod(index, cols)
             # Center a short final row when possible (e.g. 10 = 4+4+2).
@@ -244,11 +255,40 @@ class CameraScreen(QWidget):
         now = time.monotonic()
         if self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=MAX_INFLIGHT, thread_name_prefix="camera")
+        # Name metadata is independent of the 1 Hz image refresh. Make one
+        # small request on first viewing (and at most every five minutes).
+        if now >= self._names_due and not self._names_busy and len(self._busy) < MAX_INFLIGHT:
+            self._names_due = now + 300
+            self._names_busy = True
+            epoch = self._names_epoch
+            base = self.s.api.base_url
+            def load_names():
+                names = None
+                try:
+                    req = Request(base.rstrip("/") + "/api/ha/camera-names", headers={"Accept":"application/json"})
+                    with urlopen(req, timeout=5) as response:
+                        data = json.loads(response.read(32768))
+                    if isinstance(data.get("names"), dict):
+                        names = data["names"]
+                except Exception:
+                    pass
+                try:
+                    self.namesCompleted.emit((epoch, names))
+                except RuntimeError:
+                    pass
+            task = self._pool.submit(load_names)
+            def cancelled(future):
+                if future.cancelled():
+                    try:
+                        self.namesCompleted.emit((epoch, None))
+                    except RuntimeError:
+                        pass
+            task.add_done_callback(cancelled)
         # Schedule oldest due first. Never enqueue behind the worker limit;
         # the next tick tries again. Busy old-page requests occupy the same
         # global slots until they finish.
         for eid in sorted(self.tiles, key=lambda e: self._due.get(e, 0)):
-            if len(self._busy) >= MAX_INFLIGHT:
+            if len(self._busy) + int(self._names_busy) >= MAX_INFLIGHT:
                 break
             if eid in self._busy or now < self._due.get(eid, 0):
                 continue
@@ -270,6 +310,23 @@ class CameraScreen(QWidget):
                 except RuntimeError:
                     pass
             self._pool.submit(work)
+
+    def _apply_names(self, result):
+        epoch, names = result
+        self._names_busy = False
+        if epoch != self._names_epoch:
+            return
+        if names is None:
+            self._names_due = time.monotonic() + 60
+            return
+        allowed = cc.allowed_ids(self.settings)
+        self._names = {eid: cc.display_name(eid, name) for eid, name in names.items()
+                       if eid in allowed and isinstance(name, str) and name.strip()}
+        for eid, tile in self.tiles.items():
+            if eid in self._names:
+                tile.entry["name"] = self._names[eid]
+                tile.setAccessibleName(self._names[eid])
+                tile.update()
 
     def _apply_frame(self, result):
         eid, serial, generation, image = result

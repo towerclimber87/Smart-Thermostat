@@ -3251,10 +3251,15 @@ class TextKeyboardDialog(QDialog):
         title_label.setAlignment(Qt.AlignCenter)
         title_label.setFont(font(24, QFont.Black))
         root.addWidget(title_label)
-        self.display = QLabel("")
+        self.display = QLineEdit(self.result_text)
+        self.display.setMaxLength(28)
+        self.display.setPlaceholderText("Enter name")
+        self.display.setProperty("mirrorTextDone", True)
+        self.display.textChanged.connect(self._text_changed)
+        self.display.returnPressed.connect(self.accept)
         self.display.setAlignment(Qt.AlignCenter)
         self.display.setFont(font(24, QFont.Black))
-        self.display.setStyleSheet("background:rgba(255,255,255,0.07); border:1px solid rgba(85,240,255,0.35); border-radius:18px; padding:12px;")
+        self.display.setStyleSheet("color:#f7fbff; background:rgba(255,255,255,0.07); border:1px solid rgba(85,240,255,0.35); border-radius:18px; padding:12px;")
         root.addWidget(self.display)
         self.uppercase = False
         self.letter_buttons: list[tuple[RoundButton, str]] = []
@@ -3266,6 +3271,8 @@ class TextKeyboardDialog(QDialog):
             for ch in letters:
                 b = KeypadButton(ch.lower(), active=True, min_h=42)
                 b.setFixedSize(52, 42)
+                b.setFocusPolicy(Qt.NoFocus)
+                b.setAutoDefault(False)
                 b.pressed.connect(lambda c=ch: self.add_letter(c))
                 self.letter_buttons.append((b, ch))
                 row.addWidget(b)
@@ -3279,6 +3286,9 @@ class TextKeyboardDialog(QDialog):
         clear = KeypadButton("Clear", active=False, min_h=46)
         cancel = KeypadButton("Cancel", active=False, kind="danger", min_h=46)
         done = KeypadButton("Done", active=True, min_h=46)
+        for b in (self.shift, space, back, clear, cancel, done):
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setAutoDefault(False)
         self.shift.pressed.connect(self.toggle_uppercase)
         space.pressed.connect(lambda: self.add_char(" "))
         back.pressed.connect(self.backspace)
@@ -3294,7 +3304,9 @@ class TextKeyboardDialog(QDialog):
         bottom.addWidget(done)
         root.addLayout(bottom)
         self.refresh_keyboard()
-        self.refresh()
+        self.result_text = self.display.text()
+        self.display.setCursorPosition(len(self.result_text))
+        self.display.setFocus(Qt.OtherFocusReason)
 
     def refresh_keyboard(self):
         for button, ch in self.letter_buttons:
@@ -3309,27 +3321,27 @@ class TextKeyboardDialog(QDialog):
         self.uppercase = not self.uppercase
         self.refresh_keyboard()
 
+    def _text_changed(self, value):
+        self.result_text = value
+
     def refresh(self):
-        next_text = self.result_text or " "
-        if self.display.text() != next_text:
-            self.display.setText(next_text)
-            self.display.repaint()
+        if self.display.text() != self.result_text:
+            self.display.setText(self.result_text)
 
     def add_letter(self, ch: str):
         self.add_char(ch if self.uppercase else ch.lower())
 
     def add_char(self, ch: str):
-        if len(self.result_text) < 28:
-            self.result_text += ch
-            self.refresh()
+        self.display.insert(ch)
+        self.display.setFocus(Qt.OtherFocusReason)
 
     def backspace(self):
-        self.result_text = self.result_text[:-1]
-        self.refresh()
+        self.display.backspace()
+        self.display.setFocus(Qt.OtherFocusReason)
 
     def clear_text(self):
-        self.result_text = ""
-        self.refresh()
+        self.display.clear()
+        self.display.setFocus(Qt.OtherFocusReason)
 
     @staticmethod
     def get_text(parent, title: str, value: str = "") -> str | None:
@@ -3350,6 +3362,8 @@ class FamilyCenterTextKeyboardDialog(MiniTextKeyboardDialog):
         for char, label in ((":", ":  Port"), ("/", "/  Slash")):
             button = KeypadButton(label, active=True, min_h=40)
             button.setMinimumWidth(132)
+            button.setFocusPolicy(Qt.NoFocus)
+            button.setAutoDefault(False)
             button.clicked.connect(lambda checked=False, c=char: self.add_char(c))
             symbols.addWidget(button)
         symbols.addStretch(1)
@@ -3365,12 +3379,8 @@ class FamilyCenterTextKeyboardDialog(MiniTextKeyboardDialog):
 
 class SecretMiniTextKeyboardDialog(MiniTextKeyboardDialog):
     """Mini keyboard that never paints a secret value back onto the screen."""
-    def refresh(self):
-        if self.result_text:
-            shown = min(len(self.result_text), 42)
-            self.display.setText("•" * shown)
-        else:
-            self.display.setText("API Key")
+    secret = True
+    placeholder = "Enter key"
 
     @staticmethod
     def get_text(parent, title: str, value: str = "") -> str | None:
@@ -3383,20 +3393,10 @@ class SecretMiniTextKeyboardDialog(MiniTextKeyboardDialog):
 class HAConnectionKeyboard(FamilyCenterTextKeyboardDialog):
     def __init__(self, title, value, secret, parent):
         self.secret = secret
+        self.max_text_length = 4096 if secret else 2048
+        self.placeholder = "Enter token" if secret else "Enter server URL"
         super().__init__(title, value, parent)
         self.setFixedSize(700, 460)
-
-    def refresh(self):
-        if self.secret:
-            self.display.setText("•" * min(len(self.result_text), 42) if self.result_text else "Enter token")
-        else:
-            # Elide the start of very long server addresses without losing characters.
-            self.display.setText(self.result_text[-65:] or "Enter server URL")
-
-    def add_char(self, ch):
-        if len(self.result_text) < (4096 if self.secret else 2048):
-            self.result_text += ch
-            self.refresh()
 
 
 class ScheduleEditDialog(QDialog):
@@ -22737,10 +22737,14 @@ class MainWindow(Background):
         # Some display stacks reset gamma/backlight state after DPMS wake. Reapply
         # the last edge-gesture brightness shortly after the panel comes back.
         generation = self._display_sleep_generation
+        def wake_still_current():
+            # Static singleShot callbacks can outlive a closed/deleted Qt window.
+            return ((not isinstance(self, QWidget) or not sip.isdeleted(self))
+                    and not self._display_sleeping and self._display_sleep_generation == generation)
         QTimer.singleShot(250, lambda: self.set_screen_brightness_percent(getattr(self, "_screen_brightness_pct", SCREEN_BRIGHTNESS_DEFAULT_PERCENT), show_feedback=False)
-                          if not self._display_sleeping and self._display_sleep_generation == generation else None)
+                          if wake_still_current() else None)
         QTimer.singleShot(int(SCREEN_WAKE_INPUT_BLOCK_SECONDS * 1000), lambda: self.finish_display_wake()
-                          if not self._display_sleeping and self._display_sleep_generation == generation else None)
+                          if wake_still_current() else None)
 
     def finish_display_wake(self):
         self._display_wake_block_until = 0.0

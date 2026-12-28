@@ -16,6 +16,14 @@ def entity_id(value, camera=False):
     return isinstance(value, str) and len(value) <= 255 and bool(ENTITY.fullmatch(value)) and (not camera or value.startswith("camera."))
 
 
+def display_name(eid, name=None):
+    """Use the HA friendly name; humanize only when HA has no friendly name."""
+    value = str(name or "").strip()
+    if not value or value == eid:
+        value = str(eid).split(".", 1)[-1].replace("_", " ").strip().title()
+    return value[:120]
+
+
 def _entries(value, limit, *, camera=False, trigger=False):
     if not isinstance(value, list) or len(value) > limit:
         raise ValueError(f"Select at most {limit} entries.")
@@ -28,7 +36,7 @@ def _entries(value, limit, *, camera=False, trigger=False):
         if eid in seen:
             raise ValueError("Duplicate camera or trigger entity.")
         seen.add(eid)
-        row = {"entityId": eid, "name": str(entry.get("name") or eid)[:120]}
+        row = {"entityId": eid, "name": display_name(eid, entry.get("friendly_name") or entry.get("name"))}
         if trigger:
             state = entry.get("state", "*")
             if not isinstance(state, str) or not state.strip() or len(state) > 100 or state.lower() in INVALID_STATES:

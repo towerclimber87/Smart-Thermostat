@@ -103,6 +103,19 @@ class CameraConfigTests(unittest.TestCase):
             local.send_response.assert_called_once_with(403)
             fetch.assert_not_called()
 
+    def test_friendly_names_prefer_ha_and_fallback_without_entity_id(self):
+        self.assertEqual(cc.display_name("camera.front_door", "Front Porch"), "Front Porch")
+        self.assertEqual(cc.display_name("camera.front_door", "camera.front_door"), "Front Door")
+        settings=cc.validate(config())
+        first=settings["cameras"][0]["entityId"]
+        with patch.object(server,"_ha_json_request",return_value={first:"Porch","camera.other":"Other"}) as req:
+            self.assertEqual(server._camera_friendly_names(settings,"http://ha","token"),{first:"Porch"})
+            self.assertEqual(req.call_count,1)
+            self.assertIn("friendly_name",req.call_args.args[4]["template"])
+        with patch.object(server,"_ha_json_request") as req:
+            self.assertEqual(server._camera_friendly_names(cc.validate({}),"http://ha","token"),{})
+            req.assert_not_called()
+
     def test_one_batched_trigger_query_and_no_disabled_traffic(self):
         states={"binary_sensor.door":"on","event.doorbell":"2026-12-28"}
         with patch.object(server,"_ha_json_request",return_value=states) as ha:
@@ -169,6 +182,33 @@ class CameraQtTests(unittest.TestCase):
             self.assertEqual((result.width(),result.height()),(320,180))
             self.assertIn("camera.front",open_url.call_args.args[0].full_url)
 
+    def test_picker_displays_friendly_names_and_can_still_search_by_id(self):
+        from widgets import EntityPickerDialog
+        picker=EntityPickerDialog("Cameras",[
+            {"entityId":"camera.front_door","name":"Front Porch"},
+            {"entityId":"camera.garage_1","name":"Garage"},
+            {"entityId":"camera.garage_2","name":"Garage"}],friendly_names_only=True)
+        self.assertEqual(picker.list.item(0).text(),"Front Porch")
+        self.assertIn("camera.garage_1",picker.list.item(1).text())
+        picker.search.setText("camera.front_door")
+        self.assertEqual(picker.list.count(),1)
+        self.assertEqual(picker.list.item(0).text(),"Front Porch")
+        picker.close()
+
+    def test_name_update_does_not_rebuild_tiles_or_request_images(self):
+        state=main.AppState(Mock(base_url="http://127.0.0.1:8080"))
+        page=CameraScreen(state)
+        page.sync({"camera":config()})
+        eid=entry(0)["entityId"]
+        tile=page.tiles[eid]
+        page._names_busy=True
+        page._apply_names((page._names_epoch,{eid:"Front Porch"}))
+        self.assertIs(page.tiles[eid],tile)
+        self.assertEqual(tile.entry["name"],"Front Porch")
+        self.assertFalse(page._names_busy)
+        self.assertFalse(page.timer.isActive())
+        page.deleteLater()
+
     def test_page_arrows_layout_only_visible_requests_and_stale_results(self):
         state=main.AppState(Mock(base_url="http://127.0.0.1:8080"))
         page=CameraScreen(state)
@@ -179,6 +219,7 @@ class CameraQtTests(unittest.TestCase):
         try:
             page.sync({"camera":config()})
             page._pool=pool
+            page._names_due=time.monotonic()+300
             page.show(); self.app.processEvents()
             self.assertEqual(len(page.tiles),4)
             self.assertTrue(page.previous.isHidden())
@@ -220,6 +261,7 @@ class CameraQtTests(unittest.TestCase):
         try:
             page.sync({"camera":config(12,10)})
             page._pool=Mock()
+            page._names_due=time.monotonic()+300
             page.show();self.app.processEvents()
             self.assertEqual(len(page.tiles),10)
             self.assertLessEqual(len(page._busy),4)

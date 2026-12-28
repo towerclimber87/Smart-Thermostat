@@ -162,12 +162,24 @@ class CameraSettingsEditor(QWidget):
             # Keep currently assigned offline entities visible in the picker.
             by_id = {x["entityId"]: x for x in entities if isinstance(x, dict)
                      and cc.entity_id(x.get("entityId"), camera)}
+            for item in by_id.values():
+                item = dict(item)
+                eid = item["entityId"]
+                item["name"] = cc.display_name(eid, item.get("friendly_name") or item.get("name"))
+                by_id[eid] = item
+            for group in ("cameras", "triggerCameras", "triggers"):
+                for item in self.draft[group]:
+                    current = by_id.get(item["entityId"])
+                    if current:
+                        item["name"] = current["name"]
+            self.update_summary()
+            self.build_trigger_rows()
             for item in self.draft[key]:
                 by_id.setdefault(item["entityId"], item)
             previous = {x["entityId"]: x for x in self.draft[key]}
             dlg = EntityPickerDialog(f"Select {'cameras' if camera else 'trigger entries'} (max {limit})",
                                      list(by_id.values()), self.window(), multi_select=True,
-                                     selected_entity_ids=list(previous))
+                                     selected_entity_ids=list(previous), friendly_names_only=True)
             def chosen(items):
                 if len(items) > limit:
                     self.status.setText(f"Choose at most {limit}. Previous selection retained.")
@@ -179,7 +191,7 @@ class CameraSettingsEditor(QWidget):
                     eid = x["entityId"]
                     if eid in previous:
                         continue
-                    item = {"entityId":eid, "name":x["name"]}
+                    item = {"entityId":eid, "name":cc.display_name(eid, x.get("name"))}
                     if not camera:
                         item["state"] = "on" if eid.split(".")[0] in {"binary_sensor", "switch", "input_boolean", "light"} else "*"
                     rows.append(item)

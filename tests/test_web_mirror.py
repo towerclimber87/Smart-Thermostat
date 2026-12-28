@@ -16,9 +16,11 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "native_app"))
-from PyQt5.QtCore import QRect, pyqtSignal
+from PyQt5.QtCore import QRect, pyqtSignal, Qt
 from PyQt5.QtGui import QPixmap, QColor
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QApplication, QWidget, QLineEdit
+from PyQt5.QtTest import QTest
+from widgets import MiniTextKeyboardDialog
 from panel_mirror import NativePanelMirror, PRESS_LEASE
 import server
 import web_mirror
@@ -127,6 +129,70 @@ class NativeMirrorTests(unittest.TestCase):
         self.pointer_event("wheel",steps=-2)
         self.assertEqual([c.args for c in self.pointer.button.call_args_list],[(4,True),(4,False)]*2)
         with self.assertRaises(ValueError): self.pointer_event("wheel",steps=99)
+
+    def test_keyboard_edits_focused_text_and_rejects_stale_focus(self):
+        dlg = MiniTextKeyboardDialog("Search", "Front", self.window)
+        self.addCleanup(dlg.close)
+        self.window.show()
+        dlg.show()
+        dlg.activateWindow()
+        dlg.display.setFocus()
+        self.app.processEvents()
+        self.assertIs(self.bridge._text_field(), dlg.display)
+        dlg.display.setCursorPosition(len(dlg.display.text()))
+        focus = self.bridge._focus_token
+        def edit(action, **extra):
+            return self.bridge.handle({"op":"text","focus":focus,"action":action,**extra})
+        edit("insert", text=" Door")
+        self.assertEqual(dlg.result_text, "Front Door")
+        edit("select-all")
+        self.assertEqual(edit("copy")[1], b"Front Door")
+        edit("insert", text="Garage")
+        dlg.add_char(" ")
+        QTest.keyClicks(dlg.display, "Cam")
+        self.assertEqual(dlg.result_text, "Garage Cam")
+        edit("left", select=True)
+        edit("backspace")
+        self.assertEqual(dlg.result_text, "Garage Ca")
+        edit("undo")
+        self.assertEqual(dlg.result_text, "Garage Cam")
+        self.window._thermal_protection_active = True
+        with self.assertRaises(ValueError):
+            edit("insert", text="x")
+        self.window._thermal_protection_active = False
+        edit("enter")
+        self.assertEqual(dlg.result(), dlg.Accepted)
+        self.app.processEvents()
+        with self.assertRaises(ValueError):
+            edit("insert", text="stale")
+        dlg.close()
+
+    def test_secret_field_cannot_copy_and_other_windows_cannot_receive(self):
+        self.window.show()
+        field = QLineEdit(self.window)
+        field.setEchoMode(QLineEdit.Password)
+        field.show()
+        self.window.activateWindow()
+        field.setFocus()
+        self.app.processEvents()
+        self.assertIs(self.bridge._text_field(), field)
+        focus = self.bridge._focus_token
+        request = {"op":"text","focus":focus}
+        self.bridge.handle({**request,"action":"insert","text":"secret-token"})
+        self.assertEqual(field.text(), "secret-token")
+        self.bridge.handle({**request,"action":"select-all"})
+        with self.assertRaises(ValueError):
+            self.bridge.handle({**request,"action":"copy"})
+        self.window._touch_input_active=True
+        with self.assertRaises(ValueError):
+            self.bridge.handle({**request,"action":"insert","text":"x"})
+        self.window._touch_input_active=False
+        other = QLineEdit()
+        other.show(); other.activateWindow(); other.setFocus()
+        self.app.processEvents()
+        with self.assertRaises(ValueError):
+            self.bridge.handle({**request,"action":"insert","text":"x"})
+        other.close()
 
     def test_frame_uses_root_capture_and_cache_no_disk(self):
         pix=QPixmap(1280,800);pix.fill(QColor("#254345"))
@@ -243,6 +309,22 @@ class PortalTests(unittest.TestCase):
             self.assertEqual(command["op"],"pointer")
             self.assertEqual(command["owner"],h.headers["X-Panel-Client"])
         self.assertGreater(server._CONFIG_WEB_PORTAL_ENABLED_UNTIL,before)
+
+    def test_text_route_requires_session_and_whitelists_native_commands(self):
+        focus="a"*24
+        data={"action":"insert","focus":focus,"text":"Front Door","op":"restore-begin"}
+        with patch.object(web_mirror,"native_request",return_value=({"ok":True},b"")) as bridge:
+            denied=handler("wrong",payload=data)
+            server._web_mirror_post(denied,"/api/web-mirror/text")
+            denied.send_response.assert_called_once_with(403)
+            bridge.assert_not_called()
+            h=handler(self.token,payload=data)
+            server._web_mirror_post(h,"/api/web-mirror/text")
+            h.send_response.assert_called_once_with(200)
+            bridge.assert_called_once_with({"op":"text","focus":focus,"action":"insert","text":"Front Door"},timeout=1.5)
+            denied=handler(self.token,payload={**data,"action":"shell"})
+            server._web_mirror_post(denied,"/api/web-mirror/text")
+            denied.send_response.assert_called_once_with(400)
 
     def test_expired_and_shutdown_session_cannot_reuse_token(self):
         with patch.object(web_mirror,"native_request",return_value=({"ok":True},b"")) as native:

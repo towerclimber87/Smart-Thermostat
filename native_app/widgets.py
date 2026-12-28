@@ -2443,6 +2443,9 @@ class BlindPreview(QWidget):
 
 
 class MiniTextKeyboardDialog(QDialog):
+    max_text_length = 80
+    secret = False
+    placeholder = "Enter text"
     def __init__(self, title: str, value: str = "", parent=None):
         super().__init__(parent)
         self.result_text = str(value or "")
@@ -2463,10 +2466,16 @@ class MiniTextKeyboardDialog(QDialog):
         title_label.setAlignment(Qt.AlignCenter)
         title_label.setFont(font(22, QFont.Black))
         root.addWidget(title_label)
-        self.display = QLabel("")
+        self.display = QLineEdit(self.result_text)
+        self.display.setMaxLength(self.max_text_length)
+        self.display.setPlaceholderText(self.placeholder)
+        self.display.setEchoMode(QLineEdit.Password if self.secret else QLineEdit.Normal)
+        self.display.setProperty("mirrorTextDone", True)
+        self.display.textChanged.connect(self._text_changed)
+        self.display.returnPressed.connect(self.accept)
         self.display.setAlignment(Qt.AlignCenter)
         self.display.setFont(font(22, QFont.Black))
-        self.display.setStyleSheet("background:rgba(255,255,255,0.08); border:1px solid rgba(85,240,255,0.34); border-radius:18px; padding:12px;")
+        self.display.setStyleSheet("color:#f7fbff; background:rgba(255,255,255,0.08); border:1px solid rgba(85,240,255,0.34); border-radius:18px; padding:12px;")
         root.addWidget(self.display)
 
         self.uppercase = False
@@ -2485,6 +2494,7 @@ class MiniTextKeyboardDialog(QDialog):
                 label = ch.lower() if is_letter else ch
                 b = KeypadButton(label, active=True, min_h=42)
                 b.setFixedHeight(42)
+                b.setFocusPolicy(Qt.NoFocus)
                 if is_letter:
                     b.clicked.connect(lambda checked=False, c=ch: self.add_letter(c))
                     self.letter_buttons.append((b, ch))
@@ -2503,6 +2513,8 @@ class MiniTextKeyboardDialog(QDialog):
         done = KeypadButton("Done", active=True, min_h=46)
         for b in [self.shift, space, back, clear, cancel, done]:
             b.setFixedHeight(46)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setAutoDefault(False)
         self.shift.setMinimumWidth(92)
         self.shift.clicked.connect(self.toggle_uppercase)
         space.clicked.connect(lambda: self.add_char(" "))
@@ -2518,7 +2530,9 @@ class MiniTextKeyboardDialog(QDialog):
         bottom.addWidget(done)
         root.addLayout(bottom)
         self.refresh_keyboard()
-        self.refresh()
+        self.result_text = self.display.text()
+        self.display.setCursorPosition(len(self.result_text))
+        self.display.setFocus(Qt.OtherFocusReason)
 
     def refresh_keyboard(self):
         for button, ch in self.letter_buttons:
@@ -2533,24 +2547,27 @@ class MiniTextKeyboardDialog(QDialog):
         self.uppercase = not self.uppercase
         self.refresh_keyboard()
 
+    def _text_changed(self, value):
+        self.result_text = value
+
     def refresh(self):
-        self.display.setText(self.result_text or "Search")
+        if self.display.text() != self.result_text:
+            self.display.setText(self.result_text)
 
     def add_letter(self, ch: str):
         self.add_char(ch if self.uppercase else ch.lower())
 
     def add_char(self, ch: str):
-        if len(self.result_text) < 80:
-            self.result_text += ch
-            self.refresh()
+        self.display.insert(ch)
+        self.display.setFocus(Qt.OtherFocusReason)
 
     def backspace(self):
-        self.result_text = self.result_text[:-1]
-        self.refresh()
+        self.display.backspace()
+        self.display.setFocus(Qt.OtherFocusReason)
 
     def clear_text(self):
-        self.result_text = ""
-        self.refresh()
+        self.display.clear()
+        self.display.setFocus(Qt.OtherFocusReason)
 
     @staticmethod
     def get_text(parent, title: str, value: str = "") -> str | None:
@@ -2573,11 +2590,21 @@ class EntityPickerDialog(QDialog):
         *,
         multi_select: bool = False,
         selected_entity_ids: Iterable[str] | None = None,
+        friendly_names_only: bool = False,
     ):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.entities = sorted(entities or [], key=lambda e: str(e.get("name") or e.get("entityId") or "").lower())
         self.multi_select = bool(multi_select)
+        self.friendly_names_only = bool(friendly_names_only)
+        self._duplicate_names = set()
+        if self.friendly_names_only:
+            seen = set()
+            for entry in self.entities:
+                name = str(entry.get("name") or entry.get("friendly_name") or entry.get("entityId") or "").casefold()
+                if name in seen:
+                    self._duplicate_names.add(name)
+                seen.add(name)
         self._selected_entity_ids = {str(x or "").strip() for x in (selected_entity_ids or []) if str(x or "").strip()}
         self._refreshing_selection = False
         self.setModal(True)
@@ -2673,9 +2700,10 @@ class EntityPickerDialog(QDialog):
                 name = str(e.get("name") or e.get("friendly_name") or e.get("entityId") or "")
                 entity = str(e.get("entityId") or e.get("entity_id") or "")
                 domain = str(e.get("domain") or entity.split(".")[0] if "." in entity else "")
-                text = f"{name}\n{entity}"
-                if q and q not in text.lower():
+                search_text = f"{name}\n{entity}"
+                if q and q not in search_text.lower():
                     continue
+                text = name if self.friendly_names_only and name.casefold() not in self._duplicate_names else search_text
                 item = QListWidgetItem(text)
                 item.setData(Qt.UserRole, {"name": name, "entityId": entity, "domain": domain})
                 self.list.addItem(item)
