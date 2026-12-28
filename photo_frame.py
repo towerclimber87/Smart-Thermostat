@@ -240,10 +240,12 @@ class PhotoStore:
                 return value
             return self._append(value, photo_id, name, data)
 
-    def remove(self, photo_id):
+    def remove(self, photo_id, *, from_share=False):
         path = self.path_for(photo_id)
         with self._mutating():
             value = self.snapshot()
+            if from_share and not (value["settings"]["enabled"] and value["settings"]["networkShareEnabled"]):
+                raise ValueError("Network Photo Sharing is disabled")
             if not any(p["id"] == photo_id for p in value["photos"]):
                 raise ValueError("Photo not found")
             value["photos"] = [p for p in value["photos"] if p["id"] != photo_id]

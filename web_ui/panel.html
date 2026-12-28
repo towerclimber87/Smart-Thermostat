@@ -479,9 +479,9 @@ function renderPhotos(data,updateSettings=false) {
   $("photo-share-info").hidden=!share.enabled;
   $("photo-share-status").textContent=share.message||"";
   $("photo-share-windows").textContent=share.enabled?"Windows: "+share.windows:"";
-  $("photo-share-phone").textContent=share.enabled?"iPhone/iPad Files: "+share.smbUrl:"";
+  $("photo-share-phone").textContent=share.enabled?"iPhone/iPad Files / Android SMB3 / Mac: "+share.smbUrl:"";
   $("photo-share-ip").textContent=share.enabled?(share.ipWindows?"IP fallback: "+share.ipWindows+" · "+share.ipSmbUrl+" · Username: "+share.username+" · Password: Settings PIN":"Username: "+share.username+" · Password: Settings PIN"):"";
-  $("photo-share-import").textContent=share.lastImport||"Copy JPEG, PNG or WebP files directly into Photos. Imported originals disappear after success; keep your originals.";
+  $("photo-share-import").textContent=(share.lastImport?share.lastImport+" · ":"")+"The Photos folder shows compressed library photos. Copy JPEG, PNG or WebP files here to import; deleting a managed photo removes it from the library and opted-in synced units. Keep original files elsewhere.";
   $("photo-sync-status").textContent=data.settings.syncEnabled?(data.syncStatus||"Photo sync enabled"):"";
   $("photo-count").textContent=data.photos.length+" / "+data.maxPhotos;
   $("photo-space").textContent=(data.photos.reduce((n,p)=>n+p.bytes,0)/1024/1024).toFixed(2)+" MB stored locally";

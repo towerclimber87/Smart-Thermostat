@@ -1,0 +1,52 @@
+IHA Smart Thermostat — 17.36
+December 28, 2026
+Base: 17.35 (latest supplied development package)
+
+Photo Frame network share
+- Automatically install/fix the sharing service via the existing native firmware
+  update process. No SSH changes required on participating units.
+- Correct the conflicting systemd RuntimeDirectory and TemporaryFileSystem
+  settings that prevented the bounded RAM filesystem from mounting.
+- Isolate Samba's ncalrpc directory in the existing RAM filesystem. Apply
+  the browsing permissions verified on the Pi while keeping config/password
+  data private. Install the fruit and streams_xattr compatibility modules.
+- Retain SMB3 encryption and authentication using the current Settings PIN.
+  Automatically remove only the exact temporary RAM-mount troubleshooting
+  drop-in if present, leaving unrelated system configuration intact.
+- Improved safe startup failure messages, retry delay and readiness heartbeat;
+  disabled or failed shares are not presented as ready.
+- The shared Photos folder now contains the existing compressed library.
+  RAM-only projections isolate the persistent photo library; no extra SD
+  copies. Incoming originals are re-encoded and replaced by a managed JPEG
+  with the original stem and unique ID suffix. The existing 60-photo,
+  1280x800 / 400 KiB per photo and 64 MiB RAM limits remain.
+- Direct deletion in the shared folder records an ordinary photo deletion,
+  which the existing encrypted peer synchronization propagates.
+  A same-folder rename does not delete the photo; a missing projection,
+  a restart, or queue overflow never implies a persistent deletion.
+  Changes from the Web UI/peer libraries refresh the shared folder.
+
+Photo Frame Link
+- Software/update icon → Panel Information → Photo Frame Link.
+- Separate popup with iPhone/iPad, Android, Windows PC, and Mac connection
+  addresses, based on current unit name and LAN IPv4, with IP fallbacks.
+- Show network sharing status, username, Settings PIN reminder and sync
+  status. Do not expose the PIN itself.
+
+Multi-unit setup
+- On each updated participating panel enable Photo Frame and Sync photos
+  across thermostats, then save; optional Network Photo Sharing is needed
+  only on units where SMB access is desired.
+- Same discoverable private LAN and matching HA tokens or the same optional
+  shared sync key are required. Updates and deletions propagate automatically
+  on the normal approximately 30-second peer polling cycle. Existing
+  opt-in preferences and photo data are preserved.
+
+Validation
+- All 174 regression tests passed. An actual Linux inotify worker test
+  verified preexisting image projection, upload, rename and deletion.
+- Simulated multi-unit upload/share projection and deletion convergence,
+  no accidental deletion on missing files/overflow, rename handling, and
+  device-address popup. Earlier confirmed live Pi SMB/iPhone upload after
+  temporary Apple compatibility and runtime corrections; the combined
+  permanent patch still needs multi-Pi on-device verification.

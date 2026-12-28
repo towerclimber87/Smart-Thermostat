@@ -380,19 +380,23 @@ class PhotoUiTests(unittest.TestCase):
                 inspected=[]
                 def inspect_dialog(dialog):
                     dialog.show();self.app.processEvents()
-                    label=dialog.findChild(QLabel,"networkPhotoShareDetails")
-                    if label is not None:
-                        inspected.append((label.text(),label.height(),label.heightForWidth(label.width()),
-                                          label.mapTo(dialog,label.rect().bottomRight()).y(),dialog.height()))
+                    if dialog.windowTitle()=="Thermostat Info":
+                        button=dialog.findChild(main.RoundButton,"photoFrameLinkButton")
+                        self.assertIsNotNone(button)
+                        button.click()
+                    elif dialog.windowTitle()=="Photo Frame Link":
+                        labels=dialog.findChildren(QLabel,"photoFrameLinkAddress")
+                        inspected.extend(label.text() for label in labels)
+                        self.assertEqual(len(labels),4)
                     dialog.accept()
                     return QDialog.Accepted
                 with patch.object(QDialog,"exec_",inspect_dialog):
                     window._open_info_dialog(info)
-                self.assertEqual(len(inspected),1)
-                displayed,height,needed,bottom,dialog_height=inspected[0]
-                self.assertIn(share["smbUrl"],displayed)
-                self.assertGreaterEqual(height,needed)
-                self.assertLess(bottom,dialog_height)
+                self.assertEqual(len(inspected),4)
+                self.assertTrue(any(share["smbUrl"] in text for text in inspected))
+                self.assertTrue(any(share["windows"] in text for text in inspected))
+                self.assertTrue(any(share["ipSmbUrl"] in text for text in inspected))
+                self.assertTrue(any(share["ipWindows"] in text for text in inspected))
             finally:
                 self.app.removeEventFilter(window)
                 window.close();window.deleteLater()

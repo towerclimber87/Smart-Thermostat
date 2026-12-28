@@ -6,7 +6,7 @@ After=smart-thermostat-backend.service avahi-daemon.service
 Type=simple
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 /usr/local/libexec/iha-photo-share-service.py "@APP_USER@" "@APP_DIR@"
-RuntimeDirectory=smart-thermostat-photo-share smart-thermostat-photo-inbox
+RuntimeDirectory=smart-thermostat-photo-share
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 TemporaryFileSystem=/run/smart-thermostat-photo-inbox:rw,size=64M,mode=0700,nodev,nosuid,noexec
@@ -16,4 +16,5 @@ Nice=10
 IOSchedulingClass=idle
 KillMode=control-group
 TimeoutStopSec=10
-Restart=no
+Restart=on-failure
+RestartSec=20s

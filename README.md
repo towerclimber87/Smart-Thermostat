@@ -37,7 +37,7 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Photo Frame (17.34)
+## Photo Frame (17.36)
 
 Photo Frame is optional. In **Comfort Setup → Features → Photo Frame**, check
 **Enable Photo Frame** and save. The icon appears to the right of the sleep
@@ -69,38 +69,51 @@ returns to the thermostat). If the photo library is empty or unreadable,
 the inactivity timeout falls back to ordinary screen sleep. This option
 does not change time-of-day brightness settings or entity-rule ownership.
 
-### Network photo upload (optional)
+### Network photo library (optional, 17.36)
 
-Enable **Network Photo Sharing (SMB)** and save. The connection addresses
-appear in the Photo Frame settings/status or Photo Frame Upload dialog.
-They also appear under **Panel Information** (the software/update button to
-the left of Settings): Windows path, iPhone/iPad SMB URL, IP fallback,
-username and Settings PIN reminder, based on the live local share status.
-No PIN value is displayed. Disabled/unavailable shares are labeled.
-For example, a thermostat named Bedroom publishes `bedroom-photos.local`.
+Enable **Network Photo Sharing (SMB)** and save. On the thermostat, open the
+software/update icon to the left of Settings, then press **Photo Frame Link**.
+The popup shows each device's current connection paths, status, username,
+Settings PIN reminder, and IP fallback for iPhone/iPad, Android, Windows
+and Mac. The address follows the thermostat's configured name. For example:
 
-- Windows File Explorer / Map Network Drive: `\\bedroom-photos.local\Photos`
 - iPhone/iPad Files → Connect to Server: `smb://bedroom-photos.local/Photos`
+- Android: SMB3-capable file manager, same SMB URL.
+- Windows File Explorer / Map Network Drive: `\\bedroom-photos.local\Photos`
+- Mac Finder → Connect to Server: same SMB URL.
 - Username: `iha-photos`; password: the thermostat's current Settings PIN.
-- Use the displayed IP fallback if local name resolution is unavailable.
-  The alias changes automatically when the unit is renamed. A PIN change
-  refreshes authentication; reconnect saved client sessions/credentials.
+- Use the displayed IP-address path if the device name does not resolve.
+  A PIN change refreshes authentication; reconnect cached client sessions.
 
-The share is an **upload inbox**, not the stored library. Copy JPEG, PNG or
-WebP files (16 MiB maximum each) directly into its top-level folder. The
-low-priority importer converts one file at a time; successfully imported
-originals disappear from the inbox, and the stored photos appear in Photo
-Frame Upload. Delete stored photos through that dialog. Bad/oversized files
-or files rejected because the library is full remain in the inbox. Keep the
-originals elsewhere; the inbox is a 64 MiB temporary RAM filesystem (including
-Samba runtime files), cleared when the share stops or the unit reboots. Use
-smaller batches and wait for imports if the inbox fills. Original files do not
-accumulate on the SD card. The share requires SMB 3 encryption, a private LAN
-IPv4 address, and the Settings PIN; do not expose it to the Internet. The
-Settings PIN is only four digits, so use a trusted LAN. The dedicated service
-runs only while both Photo Frame and Network Photo Sharing are enabled.
-The native installer provisions optional Samba and Avahi tools; existing Samba
-servers are not reconfigured. A conflict on port 445 is reported in status.
+The shared Photos folder now displays the **existing compressed library**,
+not an empty upload inbox. Copy JPEG, PNG or WebP files (16 MiB maximum per
+original) directly into the folder. The importer processes a file at a time,
+then replaces the temporary original with a compressed JPEG copy named with
+its original stem and unique photo ID. Existing stored photos are exposed as
+RAM-only copies; no direct filesystem access to the protected SD library is
+given to clients. Delete a displayed managed photo in Files/File Explorer or
+the Web UI to delete it from the library. On opted-in synced units the
+deletion propagates to the other panels. A rename within the folder does not
+delete the photo; the managed filename is reconstructed on service restart.
+Keep original photos elsewhere.
+
+The same 64 MiB bounded RAM filesystem holds the compressed copies (maximum
+23.44 MiB), pending originals and Samba runtime files, and is cleared when
+the service stops or the Pi reboots. Use smaller batches if the inbox fills.
+Failed or oversized uploads remain temporary; the persistent library is
+unaffected. The library is repopulated automatically at startup, and missing
+copies or watcher overflow never infer a persistent deletion.
+
+The normal firmware update installs Samba/Avahi and Apple interoperability
+modules, fixes the conflicting systemd runtime mount, isolates the RPC
+directory, and sets the correct Samba browsing permissions. It also removes
+the exact previous temporary RAM-mount troubleshooting drop-in if present.
+There is no need to SSH to apply these changes. The share uses SMB3 encryption,
+a private LAN IPv4 address and the Settings PIN; do not expose it to the
+Internet. The four-digit PIN is appropriate only on a trusted LAN. No new
+background services run when Photo Frame/network sharing are disabled.
+An already-running unrelated Samba server is not stopped or reconfigured;
+port 445 conflicts are reported in status.
 
 ### Synchronize photos (optional)
 
@@ -109,7 +122,7 @@ thermostats**, and save. Units on the same discoverable private LAN with the
 same Home Assistant access token can automatically exchange encrypted photos.
 If the HA tokens differ, set the same optional shared sync key (20 or more
 characters) on each participating unit instead. The key is not shown again.
-The sync process checks peers about every 30 seconds and on local web edits;
+The sync process checks peers about every 30 seconds and on local web edits; shared-folder changes are picked up by the same peer sync;
 a large initial library may take longer. Uploads merge, and deletions propagate
 using persistent IDs/tombstones so an offline peer cannot restore a deleted
 photo on reconnection. If libraries would exceed the 60-photo cap, sync reports

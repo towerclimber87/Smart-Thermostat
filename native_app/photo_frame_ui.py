@@ -30,6 +30,24 @@ def photo_share_connection_text(share):
     return "\n".join(lines)
 
 
+def photo_share_platform_rows(share):
+    """Current backend-derived connection paths, with IP fallback per platform."""
+    if not isinstance(share,dict) or not share.get("enabled"):
+        return []
+    smb=str(share.get("smbUrl") or "")
+    unc=str(share.get("windows") or "")
+    ip_smb=str(share.get("ipSmbUrl") or "")
+    ip_unc=str(share.get("ipWindows") or "")
+    def values(primary,fallback):
+        return primary, fallback if fallback and fallback!=primary else ""
+    return [
+        ("iPhone / iPad","Files → Browse → Connect to Server",*values(smb,ip_smb)),
+        ("Android","SMB3-capable file manager → Add network storage (SMB)",*values(smb,ip_smb)),
+        ("Windows PC","File Explorer → Map network drive",*values(unc,ip_unc)),
+        ("Mac","Finder → Go → Connect to Server",*values(smb,ip_smb)),
+    ]
+
+
 class PhotoOptionCheckBox(QCheckBox):
     """Large, full-row touch target with explicit tick and selected state."""
     def __init__(self, label, parent=None):

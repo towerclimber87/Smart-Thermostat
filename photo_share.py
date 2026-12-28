@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import unicodedata
 import uuid
 from pathlib import Path
@@ -100,10 +101,13 @@ class ShareController:
             req = self.request or {}
             alias = req.get("alias") or share_alias(name)
             ip = req.get("ip","")
-            active = bool(enabled and self.started and info.get("id")==req.get("id") and
+            fresh = isinstance(info.get("updatedAt"),(int,float)) and abs(time.time()-info["updatedAt"])<60
+            active = bool(enabled and self.started and info.get("id")==req.get("id") and fresh and
                           info.get("state") in ("ready","ip-only"))
             message = (info.get("message","") if enabled and (info.get("id")==req.get("id") or (self.started and info.get("id")=="" and info.get("state")=="error")) else "") or self.message
-            if not message:
+            if enabled and not active and info.get("state") in ("ready","ip-only") and info.get("id")==req.get("id"):
+                message = "Network share heartbeat unavailable; retrying"
+            if not message or (enabled and message=="Network sharing is disabled"):
                 message = "Starting network share" if enabled else "Network sharing is disabled"
             host = alias if not (active and info.get("state")=="ip-only") else ip
             return {"enabled":bool(enabled),"active":active,"message":message,"username":USERNAME,

@@ -142,7 +142,7 @@ from PyQt5.QtWidgets import (
 from api import ApiClient, ApiError
 from jarvis_overlay import AssistantOverlay
 from photo_frame import PhotoStore, DEFAULT_SETTINGS
-from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, photo_share_connection_text
+from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, photo_share_connection_text, photo_share_platform_rows
 
 PHOTO_STORE = PhotoStore(ROOT_DIR / "data" / "photo-frame")
 
@@ -24191,6 +24191,9 @@ class MainWindow(Background):
         try:
             data = self.s.api.get("/api/photo-frame/status", timeout=2.5)
             info["networkPhotoShare"] = data.get("networkShare") if isinstance(data, dict) else None
+            if isinstance(data,dict):
+                info["photoSyncEnabled"] = bool((data.get("settings") or {}).get("syncEnabled"))
+                info["photoSyncStatus"] = str(data.get("syncStatus") or "")
         except Exception:
             # A failed share query must not prevent restart/update/Web UI controls.
             info["networkPhotoShare"] = None
@@ -24200,6 +24203,62 @@ class MainWindow(Background):
         self._info_dialog_open = False
         self._info_reopen_block_until = time.monotonic() + 1.5
         self.toast.show_message(f"Info failed: {error}")
+
+    def _open_photo_frame_link(self, parent, info):
+        """Display the exact, currently reported address for each client type."""
+        share = info.get("networkPhotoShare")
+        dlg = QDialog(parent)
+        dlg.setWindowTitle("Photo Frame Link")
+        dlg.setModal(True)
+        dlg.setFixedSize(min(860,max(680,parent.width()-36)), min(590,max(460,parent.height()-30)))
+        root = QVBoxLayout(dlg)
+        root.setContentsMargins(22,18,22,18)
+        root.setSpacing(10)
+        title = QLabel("Photo Frame Link")
+        title.setFont(font(22,QFont.Black))
+        root.addWidget(title)
+        if not isinstance(share,dict):
+            message="Network sharing status unavailable. Reopen Panel Information to refresh."
+        elif not share.get("enabled"):
+            message="Network sharing is disabled. Enable Network Photo Sharing in Features → Photo Frame and save."
+        elif not share.get("active"):
+            message=str(share.get("message") or "Network share not ready")
+        else:
+            message=str(share.get("message") or "Network share ready")
+        status=QLabel(message)
+        status.setWordWrap(True)
+        status.setFont(font(11,QFont.DemiBold))
+        status.setStyleSheet("color:#50f1ae;" if isinstance(share,dict) and share.get("active") else "color:#f7c873;")
+        root.addWidget(status)
+        scroll=QScrollArea(dlg)
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea {background:transparent;border:0;}")
+        body=QWidget()
+        body.setStyleSheet("background:transparent;")
+        layout=QVBoxLayout(body);layout.setContentsMargins(0,0,0,0);layout.setSpacing(7)
+        for platform,help_text,primary,fallback in photo_share_platform_rows(share):
+            card=GlassPanel(radius=14)
+            box=QVBoxLayout(card);box.setContentsMargins(12,8,12,8);box.setSpacing(3)
+            label=QLabel(platform+"  •  "+help_text)
+            label.setWordWrap(True);label.setFont(font(10,QFont.Black));label.setStyleSheet("color:#aebbd0;")
+            box.addWidget(label)
+            paths=QLabel(primary+("\nIP fallback: "+fallback if fallback else ""))
+            paths.setObjectName("photoFrameLinkAddress")
+            paths.setFont(font(12,QFont.DemiBold));paths.setWordWrap(True)
+            paths.setTextFormat(Qt.PlainText);paths.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            box.addWidget(paths)
+            layout.addWidget(card)
+        layout.addStretch(1)
+        scroll.setWidget(body)
+        root.addWidget(scroll,1)
+        if isinstance(share,dict) and share.get("enabled"):
+            creds=QLabel("Username: "+str(share.get("username") or "iha-photos")+"   •   Password: Settings PIN")
+            creds.setFont(font(12,QFont.Black));creds.setWordWrap(True);root.addWidget(creds)
+        sync=QLabel(str(info.get("photoSyncStatus") or ("Photo sync enabled" if info.get("photoSyncEnabled") else "Photo sync disabled on this unit")))
+        sync.setWordWrap(True);sync.setFont(font(10,QFont.DemiBold));root.addWidget(sync)
+        close=RoundButton("Close",min_h=46)
+        close.clicked.connect(dlg.accept);root.addWidget(close)
+        dlg.exec_()
 
     def _open_info_dialog(self, info: object):
         info = info if isinstance(info, dict) else {}
@@ -24261,16 +24320,18 @@ class MainWindow(Background):
             share_title.setFont(font(9, QFont.Black))
             share_title.setStyleSheet("color:#46e8ff; letter-spacing:1px;")
             grid.addWidget(share_title, len(rows), 0, 1, 2)
-            share_details = QLabel(photo_share_connection_text(info.get("networkPhotoShare")))
+            share = info.get("networkPhotoShare")
+            share_details = QLabel(str(share.get("message") or "Network sharing status unavailable") if isinstance(share,dict) else "Network sharing status unavailable")
             share_details.setObjectName("networkPhotoShareDetails")
-            share_details.setTextFormat(Qt.PlainText)
-            share_details.setTextInteractionFlags(Qt.TextSelectableByMouse)
             share_details.setWordWrap(True)
-            share_details.setFont(font(10, QFont.DemiBold))
+            share_details.setFont(font(11,QFont.DemiBold))
             share_details.setStyleSheet("color:#f7fbff;")
-            share_details.setAlignment(Qt.AlignLeft | Qt.AlignTop)
             grid.addWidget(share_details, len(rows)+1, 0, 1, 2)
-            grid.setRowStretch(len(rows)+1, 1)
+            share_link = RoundButton("Photo Frame Link", active=True, min_h=48)
+            share_link.setObjectName("photoFrameLinkButton")
+            share_link.clicked.connect(lambda: self._open_photo_frame_link(dlg,info))
+            grid.addWidget(share_link, len(rows)+2, 0, 1, 2)
+            grid.setRowStretch(len(rows)+3, 1)
             content.addWidget(grid_panel, 4)
 
             motion_panel = GlassPanel(radius=22)

@@ -170,7 +170,7 @@ if ! dpkg-query -W -f='${Status}' samba 2>/dev/null | grep -q "install ok instal
   systemctl mask smbd.service nmbd.service samba-ad-dc.service 2>/dev/null || true
 fi
 PHOTO_SHARE_PACKAGES=()
-for pkg in samba avahi-utils; do
+for pkg in samba samba-vfs-modules avahi-utils; do
   if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
     PHOTO_SHARE_PACKAGES+=("$pkg")
   fi
@@ -434,10 +434,17 @@ done
 # photo importer runs as the non-root application user. Never enable this
 # service globally: the backend starts it only with both photo switches enabled.
 systemctl stop smart-thermostat-photo-share.service 2>/dev/null || true
+# Remove only the exact temporary troubleshooting override now covered by the unit.
+photo_fix=/etc/systemd/system/smart-thermostat-photo-share.service.d/10-ram-inbox-fix.conf
+if [[ -f "$photo_fix" ]] && cmp -s "$photo_fix" <(printf '[Service]\nRuntimeDirectory=\nRuntimeDirectory=smart-thermostat-photo-share\n'); then
+  rm -f "$photo_fix"
+fi
 if ! getent passwd iha-photos >/dev/null; then
   useradd --system --user-group --no-create-home --shell /usr/sbin/nologin iha-photos
 fi
 install -d -m 0755 /usr/local/libexec /run/smart-thermostat-photo-inbox
+# Recreate the mount point after reboot without using a conflicting RuntimeDirectory.
+printf '%s\n' 'd /run/smart-thermostat-photo-inbox 0755 root root -' | write_if_changed /etc/tmpfiles.d/smart-thermostat-photo-share.conf
 install -o root -g root -m 0755 "$APP_DIR/scripts/photo-share-service.py" /usr/local/libexec/iha-photo-share-service.py
 sed -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@APP_USER@|$APP_USER|g" \
   "$APP_DIR/systemd/smart-thermostat-photo-share.service.template" | write_if_changed /etc/systemd/system/smart-thermostat-photo-share.service
