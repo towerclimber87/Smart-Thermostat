@@ -1,0 +1,33 @@
+IHA Smart Thermostat — 17.45
+December 28, 2026
+Base: Smart-Thermostat-Development(20261228-194631).zip (17.44)
+
+- Fixed reproduced House Sync failure: "The saved roomControl configuration
+  did not match the source. The original configuration was restored."
+  The source profile excludes Room-entry PINs, protected action states,
+  and policy revisions; the regular save correctly restored matching local
+  policy, but the old comparison incorrectly treated those fields as a
+  layout mismatch. Sync now prepares and verifies the complete expected
+  destination room layout with its own applicable local policy.
+- Match assigned controls by Home Assistant entity, preferring the same
+  room and entry ID, rather than blindly carrying a PIN to a reused
+  positional slot. A matching protected entity retains its local PIN
+  when reorganized or moved. Unassigned entries can match the same
+  unassigned local slot. Equivalent duplicate policies retain the newest
+  revision; genuinely ambiguous duplicate local protections stop before
+  any write rather than guessing or removing a restriction.
+- Source PINs and their protection policies remain private to the source.
+  Thermostat operation, settings and alarm PINs, Home Assistant credentials,
+  schedules, and unrelated local settings are not copied. Camera settings
+  continue to sync with supported peers and are retained with older peers.
+- Verify transferred sections against the actual saved primary record.
+  Genuine mismatches restore and verify the original record under the
+  existing lock, retaining the known-good backup instead of backing up the
+  rejected candidate. Identical repeated syncs avoid SD-card writes.
+- Ordinary configuration saves retain existing stale-PIN protections.
+- Validation: 226 tests discovered, 215 passed, 11 existing skips on the
+  full regression rerun; eight new House Sync tests passed, including the
+  original failure, local policy matching, source secret exclusion,
+  repeated sync, and actual disk mismatch/rollback. The initial full run
+  stopped on a transient Qt callback error; the complete rerun passed.
+  Live synchronization between physical panels still requires testing.

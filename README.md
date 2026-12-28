@@ -95,6 +95,14 @@ configuration and survive the standard safe firmware update/JSON backup.
 House Sync copies the complete Camera section, including ordering and triggers,
 alongside Blinds, Lights and Room. Older peers without Camera sync leave local
 Camera settings untouched. Use 17.41 or later on both panels for Camera sync.
+House Sync copies the source's room names, entries, assignments, and order;
+Room-entry PINs and per-action protection rules remain local. Matching local
+Room controls retain their protection even when the same Home Assistant entity
+moves to another position or room. If duplicate controls have conflicting local
+PIN policies and no unambiguous match, Sync stops without changing settings.
+Version 17.45 verifies the copied layout and the retained local policy together
+against the saved primary file. Genuine verification failures restore the
+original record without replacing its known-good backup with a rejected copy.
 
 ## Fetch Update for multiple panels (17.44)
 

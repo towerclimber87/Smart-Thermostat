@@ -2640,7 +2640,8 @@ def _preserve_panel_settings(candidate: dict, existing: dict, *, alarm_selection
 
 def _write_panel_config_record(config: dict, *, allow_external_air_source_change: bool = False,
                                allow_alarm_selection: bool = False, allow_alarm_code: bool = False,
-                               full_restore: bool = False, allow_feature_settings: bool = False, allow_camera_settings: bool = False) -> dict:
+                               full_restore: bool = False, allow_feature_settings: bool = False, allow_camera_settings: bool = False,
+                               house_sync_room_policies_prepared: bool = False) -> dict:
     with _PANEL_CONFIG_LOCK:
         primary = _panel_config_record_from_path(PANEL_CONFIG_FILE)
         backup = _panel_config_record_from_path(PANEL_CONFIG_BACKUP_FILE)
@@ -2717,7 +2718,12 @@ def _write_panel_config_record(config: dict, *, allow_external_air_source_change
 
         # Room entry PIN policy is local security state. Protect it from a stale
         # full-config save that started before a newer code/protection edit.
-        _preserve_newer_room_code_policies(candidate, existing_config)
+        # House Sync prepares the destination's policy against the incoming
+        # layout under the same lock, matching the assigned entity rather than
+        # a potentially reused positional control ID. Do not merge it again
+        # using the ordinary stale-snapshot rules.
+        if not house_sync_room_policies_prepared:
+            _preserve_newer_room_code_policies(candidate, existing_config)
 
         safe_config = _normalize_panel_config(candidate) or {}
         if existing.get("config") == safe_config and primary is not None:
@@ -3447,6 +3453,68 @@ def _validate_house_sync_section(section_name: str, value: object) -> dict:
     return section
 
 
+def _house_sync_room_with_local_policies(source_room: dict, destination_room: object) -> dict:
+    """Build the expected destination layout without importing any source PINs.
+
+    Room IDs are commonly positional (e.g. living-control-1). Prefer the same
+    HA entity even if its position/room changed, so rearranging a synced room
+    never moves a local lock PIN to a different device. A legacy unassigned
+    entry can only match the same unassigned local slot.
+    """
+    expected = _deepcopy_json(source_room)
+    old_rooms = destination_room.get("rooms") if isinstance(destination_room, dict) else {}
+    old_rooms = old_rooms if isinstance(old_rooms, dict) else {}
+    by_entity = {}
+    by_slot = {}
+
+    def policy(control):
+        return {field: _deepcopy_json(control[field])
+                for field in ROOM_CODE_POLICY_FIELDS if field in control}
+
+    for room_key, room in old_rooms.items():
+        if not isinstance(room, dict) or not isinstance(room.get("controls"), list):
+            continue
+        for control in room["controls"]:
+            if not isinstance(control, dict):
+                continue
+            entry_id = str(control.get("id") or "").strip()
+            entity_id = str(control.get("haEntityId") or "").strip()
+            entry = (room_key, entry_id, policy(control))
+            if entity_id:
+                by_entity.setdefault(entity_id, []).append(entry)
+            elif entry_id:
+                by_slot.setdefault((room_key, entry_id), []).append(entry)
+
+    for room_key, room in expected["rooms"].items():
+        for control in room["controls"]:
+            entity_id = str(control.get("haEntityId") or "").strip()
+            entry_id = str(control.get("id") or "").strip()
+            if entity_id:
+                matches = by_entity.get(entity_id, [])
+                exact = [entry for entry in matches if entry_id and entry[:2] == (room_key, entry_id)]
+                same_room = [entry for entry in matches if entry[0] == room_key]
+                matches = exact or same_room or matches
+            else:
+                matches = by_slot.get((room_key, entry_id), []) if entry_id else []
+            if not matches:
+                continue
+            # A revision is a local stale-write guard, not a protection rule.
+            # Equivalent duplicate policies can use the most recent revision.
+            def protection_signature(value):
+                code = str(value.get("accessCode") or "")
+                states = value.get("codeRequiredStates") if code else None
+                return code, states
+
+            local_policy = max((entry[2] for entry in matches), key=_room_code_policy_revision)
+            if any(protection_signature(entry[2]) != protection_signature(local_policy) for entry in matches):
+                # Multiple local copies of the same control can have different
+                # protection. Without an unambiguous match, do not guess a PIN
+                # or silently drop a restriction. No files have been changed.
+                raise ValueError(f"Conflicting local PIN policies for Room control {entity_id or entry_id}. Review its duplicate entries before syncing")
+            control.update(_deepcopy_json(local_policy))
+    return expected
+
+
 def _house_sync_profile_payload() -> dict:
     record = _read_panel_config_record()
     config = record.get("config") if isinstance(record, dict) else {}
@@ -3591,28 +3659,48 @@ def _apply_house_sync_payload(payload: object) -> dict:
         before_config = before_record.get("config") if isinstance(before_record, dict) else {}
         if not isinstance(before_config, dict):
             return {"ok": False, "error": "The destination panel configuration is invalid; nothing was changed."}
+        # The advertised Room section intentionally excludes entry PINs and
+        # their local protection rules. The saved result has to match the
+        # transferable source layout *plus* the destination's existing policy
+        # for matching controls. Build that exact expectation before saving.
+        expected_sections = _deepcopy_json(sections)
+        try:
+            expected_sections["roomControl"] = _house_sync_room_with_local_policies(
+                sections["roomControl"], before_config.get("roomControl"))
+            if _validate_house_sync_section("roomControl", expected_sections["roomControl"]) != sections["roomControl"]:
+                raise ValueError("The prepared Room layout does not match the source")
+        except ValueError as exc:
+            return {"ok": False, "error": f"House Sync failed: {exc}. Nothing was changed."}
+
         candidate = _deepcopy_json(before_config)
-        for section_name, section in sections.items():
+        for section_name, section in expected_sections.items():
             candidate[section_name] = _deepcopy_json(section)
         try:
-            written = _write_panel_config_record(candidate, allow_camera_settings="camera" in sections)
-            saved_config = written.get("config") if isinstance(written, dict) else None
-            if not isinstance(saved_config, dict):
+            written = _write_panel_config_record(
+                candidate, allow_camera_settings="camera" in sections,
+                house_sync_room_policies_prepared=True)
+            # Verify the primary file itself, not only the writer's return
+            # value or a read that might silently fall back to the backup.
+            saved = _panel_config_record_from_path(PANEL_CONFIG_FILE)
+            if (not isinstance(written, dict) or not isinstance(saved, dict)
+                    or saved["version"] != written.get("version")):
                 raise RuntimeError("The updated configuration could not be verified")
-            for section_name, expected in sections.items():
+            saved_config = saved.get("config")
+            for section_name, expected in expected_sections.items():
                 if saved_config.get(section_name) != expected:
-                    raise RuntimeError(f"The saved {section_name} configuration did not match the source")
+                    raise RuntimeError(f"The saved {section_name} configuration did not match the expected synced settings")
+            written = saved
         except Exception as exc:
             rollback_ok = False
             try:
-                rollback = _deepcopy_json(before_config)
-                if "camera" in sections:
-                    rollback["camera"] = camera_config.get(before_config)
-                restored = _write_panel_config_record(rollback, allow_camera_settings="camera" in sections)
-                rollback_ok = isinstance(restored.get("config"), dict) and all(
-                    restored["config"].get(section_name) == before_config.get(section_name)
-                    for section_name in HOUSE_SYNC_SECTION_SPECS
-                ) and ("camera" not in sections or camera_config.get(restored["config"]) == camera_config.get(before_config))
+                # Restore the exact previous record under the same lock.
+                # A normal full-config save would back up the rejected
+                # candidate and might re-merge its Room-entry PIN policies.
+                # Keep the known-good backup and do not rewrite an unchanged
+                # primary record.
+                if _panel_config_record_from_path(PANEL_CONFIG_FILE) != before_record:
+                    _atomic_write_json(PANEL_CONFIG_FILE, before_record)
+                rollback_ok = _panel_config_record_from_path(PANEL_CONFIG_FILE) == before_record
             except Exception:
                 rollback_ok = False
             detail = "The original configuration was restored." if rollback_ok else "Automatic rollback could not be verified; use panel-config.backup.json."
