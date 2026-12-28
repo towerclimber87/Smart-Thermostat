@@ -1,0 +1,43 @@
+IHA Smart Thermostat — 17.35
+December 28, 2026
+Base: 17.34 (Smart-Thermostat-Development(10).zip)
+
+JARVIS — approved voice-reactive particle animation
+- Replace the older technical HUD with the approved organic silver-blue,
+  teal and amber particle cloud, dark navy background and a single thin
+  circular boundary. Remove simulated channel/command/activity readouts and
+  demo copy. Show JARVIS, the actual current stage, optional existing response
+  text, and actionable error text only.
+- Match the approved motion study: stronger expansion and contraction on
+  syllable peaks, delayed outward-traveling energy waves, shape deformation,
+  curl/twist and restrained glow. Motion relaxes during pauses and completion.
+- Use the panel's existing assistant playback state, request ID and
+  spokenResponse to generate a lightweight, deterministic syllable/phrase
+  envelope. Respect the existing playback-start flag and completion events;
+  repeated status polls do not restart animation. The panel compensates for
+  ordinary local status-poll delay. Audio itself remains with Home Assistant;
+  timing is estimated, not live waveform analysis.
+- Respect the existing Show Response Text setting. Hidden spoken text can
+  influence motion but is never copied into the visible response field.
+- No synthetic voice, audio/video asset, music, added TTS call, microphone
+  access, cloud request or new dependency is included. All HA voice routing,
+  selected TTS voice/player, volumes, automation and notification behavior
+  remain unchanged.
+- Run the approved motion dynamics at virtual 30 Hz with the original 60 ms
+  Qt update timer. Render batched points at up to 12,000 particles and reduce
+  density after sustained paint times above 44 ms. Stop rendering when hidden.
+- No backend changes. The only main.py edit is replacing its old AssistantOverlay
+  class with an import of the new native_app/jarvis_overlay.py module.
+- All 17.32–17.34 Photo Frame, network sharing, sync, automatic sleep, brightness,
+  thermal protection, HVAC and web maintenance behavior remain from the supplied
+  17.34 source, with no older project files copied in.
+
+Deployment / validation
+- Changed files only; paths relative to application root. Apply to 17.34 through
+  the regular updater or extract into the matching Git repository root.
+- No data migration or dependency installation required.
+- All 170 automated tests passed, including 11 new JARVIS tests. Native 1280x800
+  offscreen peak and pause frames inspected; compile and archive checks passed.
+- Physical Raspberry Pi rendering speed and live speaker timing need actual
+  on-device verification. The visual syllable envelope is an approximation
+  because the panel does not receive the remote player's waveform.
