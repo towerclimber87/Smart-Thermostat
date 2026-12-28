@@ -167,6 +167,55 @@ class NativeMirrorTests(unittest.TestCase):
             edit("insert", text="stale")
         dlg.close()
 
+    def test_four_digit_pin_with_physical_and_mirrored_keys(self):
+        from main import CodeKeypadDialog
+        dlg = CodeKeypadDialog("Settings Locked", "Enter Settings Code", "0123", self.window)
+        self.addCleanup(dlg.close)
+        self.window.show()
+        dlg.show()
+        dlg.activateWindow()
+        dlg.code_display.setFocus()
+        self.app.processEvents()
+        self.assertIs(self.bridge._text_field(),dlg.code_display)
+        QTest.keyClicks(dlg.code_display,"0a9")
+        self.assertEqual(dlg.code_buffer,"09")
+        focus=self.bridge._focus_token
+        def edit(action, **extra):
+            return self.bridge.handle({"op":"text","focus":focus,"action":action,**extra})
+        edit("backspace")
+        edit("insert",text="12")
+        self.assertEqual(dlg.code_buffer,"012")
+        with self.assertRaises(ValueError):
+            edit("copy")
+        dlg.add_code_digit("3")
+        edit("enter")
+        self.assertEqual(dlg.result(),dlg.Accepted)
+        self.assertEqual(dlg.result_code,"0123")
+
+    def test_alarm_pin_keyboard_requires_explicit_disarm(self):
+        from main import AlarmControlDialog, AppState
+        state=AppState(Mock())
+        state.config={"alarm":{"disarmCode":"1234"}}
+        dlg=AlarmControlDialog(state,{"state":"armed_home"},self.window)
+        self.addCleanup(dlg.close)
+        self.window.show()
+        dlg.show()
+        dlg.activateWindow()
+        dlg.code_display.setFocus()
+        self.app.processEvents()
+        dlg._keypad_accept_after=0
+        dlg.send_action=Mock()
+        QTest.keyClicks(dlg.code_display,"1234")
+        self.assertEqual(dlg.code_buffer,"1234")
+        self.assertTrue(dlg._disarm_button.isEnabled())
+        QTest.keyClick(dlg.code_display,Qt.Key_Return)
+        dlg.send_action.assert_not_called()
+        self.assertIsNotNone(self.bridge._text_field())
+        dlg._disarm_button.click()
+        dlg.send_action.assert_called_once()
+        self.assertEqual(dlg.send_action.call_args.args,("disarm","1234"))
+        self.assertTrue(dlg.send_action.call_args.kwargs["confirmation"]["explicitSubmit"])
+
     def test_secret_field_cannot_copy_and_other_windows_cannot_receive(self):
         self.window.show()
         field = QLineEdit(self.window)

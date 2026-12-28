@@ -2720,7 +2720,7 @@ def _write_panel_config_record(config: dict, *, allow_external_air_source_change
         _preserve_newer_room_code_policies(candidate, existing_config)
 
         safe_config = _normalize_panel_config(candidate) or {}
-        if existing.get("config") == safe_config and PANEL_CONFIG_FILE.exists():
+        if existing.get("config") == safe_config and primary is not None:
             return {
                 "version": int(existing.get("version", 1) or 1),
                 "updatedAt": int(existing.get("updatedAt", 0) or 0),
@@ -3457,6 +3457,7 @@ def _house_sync_profile_payload() -> dict:
             section_name: _validate_house_sync_section(section_name, config.get(section_name))
             for section_name in HOUSE_SYNC_SECTION_SPECS
         }
+        sections["camera"] = camera_config.validate(config.get("camera") or {})
         encoded_size = len(json.dumps(sections, separators=(",", ":")).encode("utf-8"))
         if encoded_size > HOUSE_SYNC_MAX_PROFILE_BYTES:
             raise ValueError("The source House Sync profile is too large")
@@ -3576,6 +3577,9 @@ def _apply_house_sync_payload(payload: object) -> dict:
             section_name: _validate_house_sync_section(section_name, raw_sections.get(section_name))
             for section_name in HOUSE_SYNC_SECTION_SPECS
         }
+        # Older peers do not advertise camera settings; never erase local cameras.
+        if "camera" in raw_sections:
+            sections["camera"] = camera_config.validate(raw_sections["camera"])
         encoded_size = len(json.dumps(sections, separators=(",", ":")).encode("utf-8"))
         if encoded_size > HOUSE_SYNC_MAX_PROFILE_BYTES:
             raise ValueError("The source House Sync profile is too large")
@@ -3591,7 +3595,7 @@ def _apply_house_sync_payload(payload: object) -> dict:
         for section_name, section in sections.items():
             candidate[section_name] = _deepcopy_json(section)
         try:
-            written = _write_panel_config_record(candidate)
+            written = _write_panel_config_record(candidate, allow_camera_settings="camera" in sections)
             saved_config = written.get("config") if isinstance(written, dict) else None
             if not isinstance(saved_config, dict):
                 raise RuntimeError("The updated configuration could not be verified")
@@ -3601,11 +3605,14 @@ def _apply_house_sync_payload(payload: object) -> dict:
         except Exception as exc:
             rollback_ok = False
             try:
-                restored = _write_panel_config_record(before_config)
+                rollback = _deepcopy_json(before_config)
+                if "camera" in sections:
+                    rollback["camera"] = camera_config.get(before_config)
+                restored = _write_panel_config_record(rollback, allow_camera_settings="camera" in sections)
                 rollback_ok = isinstance(restored.get("config"), dict) and all(
                     restored["config"].get(section_name) == before_config.get(section_name)
                     for section_name in HOUSE_SYNC_SECTION_SPECS
-                )
+                ) and ("camera" not in sections or camera_config.get(restored["config"]) == camera_config.get(before_config))
             except Exception:
                 rollback_ok = False
             detail = "The original configuration was restored." if rollback_ok else "Automatic rollback could not be verified; use panel-config.backup.json."
@@ -3614,9 +3621,10 @@ def _apply_house_sync_payload(payload: object) -> dict:
     source_name = str(source.get("name") or payload.get("sourceName") or "source thermostat").strip() or "source thermostat"
     return {
         "ok": True,
-        "message": f"House Sync copied Blinds, Lights, and Room from {source_name}.",
+        "message": (f"House Sync copied Blinds, Lights, Room, and Camera from {source_name}." if "camera" in sections
+                    else f"House Sync copied Blinds, Lights, and Room from {source_name}. The source does not support Camera sync; local camera settings were retained."),
         "source": {"name": source_name, "serial": source_serial, "panelUrl": base_url},
-        "sections": list(HOUSE_SYNC_SECTION_SPECS),
+        "sections": list(sections),
         "version": int(written.get("version", 1) or 1),
         "updatedAt": int(written.get("updatedAt", 0) or 0),
         "config": written.get("config"),
@@ -5271,7 +5279,7 @@ def _legacy_config_transfer_html(server_port: int | str | None = None) -> str:
           <div class="field"><label>Fan control source</label><select id="ts-fan-mode"><option value="internal">Internal</option><option value="external">External</option></select></div><div class="field"><label>External Fan entity</label><input id="ts-fan-entity" type="text" list="air-control-entities"></div>
         </div></div>
         <div class="settings-section full"><h3>Onboard Temperature Sensors</h3><p class="muted">These are the same primary sensor, offsets, and health thresholds used on the wall panel.</p><div class="form-grid"><div class="field"><label>Primary onboard sensor</label><select id="ts-sensor-primary"><option value="1">Sensor 1</option><option value="2">Sensor 2</option></select></div><div class="field"><label>Sensor 1 offset °F</label><input id="ts-sensor1-offset" type="number" min="-20" max="20" step="0.1"></div><div class="field"><label>Sensor 2 offset °F</label><input id="ts-sensor2-offset" type="number" min="-20" max="20" step="0.1"></div><div class="field"><label>Maximum difference / warning °F</label><input id="ts-sensor-delta" type="number" min="0.5" max="20" step="0.5"></div><div class="field"><label>Sudden jump / fault °F</label><input id="ts-sensor-jump" type="number" min="3" max="40" step="1"></div></div><div id="ts-sensor-live" class="sensor-live-grid"></div></div>
-        <div class="settings-section"><h3>Sync</h3><div class="field"><label>Thermostats to sync</label><select id="ts-sync" multiple></select><span class="hint">Sync remains inactive until the main thermostat Sync button is armed.</span></div><div class="subsection-title">House Sync</div><div class="field"><label>Copy Blinds, Lights, and Room setup from</label><select id="ts-house-sync-source"><option value="">Select another IHA thermostat</option></select><span class="hint">House Sync is a one-time setup copy. It does not copy thermostat, security, Home Assistant, schedule, or JARVIS settings.</span></div><div class="button-row"><button id="ts-house-sync-run" type="button" class="secondary">Sync House Setup</button></div><div id="ts-house-sync-status" class="status muted">Choose a source thermostat to run House Sync.</div></div>
+        <div class="settings-section"><h3>Sync</h3><div class="field"><label>Thermostats to sync</label><select id="ts-sync" multiple></select><span class="hint">Sync remains inactive until the main thermostat Sync button is armed.</span></div><div class="subsection-title">House Sync</div><div class="field"><label>Copy Blinds, Lights, Room, and Camera setup from</label><select id="ts-house-sync-source"><option value="">Select another IHA thermostat</option></select><span class="hint">House Sync is a one-time setup copy. It does not copy thermostat, security, Home Assistant, schedule, or JARVIS settings.</span></div><div class="button-row"><button id="ts-house-sync-run" type="button" class="secondary">Sync House Setup</button></div><div id="ts-house-sync-status" class="status muted">Choose a source thermostat to run House Sync.</div></div>
         <div class="settings-section"><h3>Doors / Comfort Pause</h3><div class="field"><label>Door/contact/cover entries</label><div id="ts-door-rows"></div><button type="button" id="ts-door-add">+ Add</button></div><div class="form-grid"><div class="field"><label>Door delay (minutes)</label><input id="ts-door-delay" type="number" min="1" max="60"></div><div class="field"><label>Allowed resumes per rolling hour (0 = unlimited)</label><input id="ts-door-limit" type="number" min="0" max="100"></div></div></div>
         <div class="settings-section"><h3>Temperature Differential</h3><div class="field"><label>Temperature differential</label><input id="ts-differential" type="number" min="0" max="5"></div></div>
         <div class="settings-section"><h3>Minimum Runtime</h3><div class="form-grid"><div class="field"><label>Heat minimum runtime (minutes)</label><input id="ts-heat-runtime" type="number" min="1" max="30"></div><div class="field"><label>Cool minimum runtime (minutes)</label><input id="ts-cool-runtime" type="number" min="1" max="30"></div></div></div>
@@ -5534,7 +5542,7 @@ qs('ts-save').addEventListener('click',()=>saveAllSettings('thermostat'));qs('au
 qs('ts-reload').addEventListener('click',()=>{{window.thermostatSettingsLoaded=false;loadThermostatSettings();}});qs('audio-reload').addEventListener('click',()=>{{window.thermostatSettingsLoaded=false;loadThermostatSettings();}});
 
 qs('ts-brightness-add').addEventListener('click',addBrightnessRule);qs('audio-group-add').addEventListener('click',addAudioGroup);
-qs('ts-house-sync-run').addEventListener('click',async()=>{{const select=qs('ts-house-sync-source');const panelUrl=select.value.trim();if(!panelUrl){{setBox(qs('ts-house-sync-status'),'Choose another IHA thermostat first.','bad');return;}}const option=select.selectedOptions&&select.selectedOptions[0];const sourceName=option&&option.dataset?option.dataset.name:'';try{{qs('ts-house-sync-run').disabled=true;setBox(qs('ts-house-sync-status'),'Copying Blinds, Lights, and Room setup...','muted');const response=await fetch('/api/settings/house-sync',{{method:'POST',headers:{{'Accept':'application/json','Content-Type':'application/json'}},body:JSON.stringify({{panelUrl:panelUrl,sourceName:sourceName}})}});const data=await response.json().catch(()=>({{}}));if(!response.ok||!data.ok)throw new Error(data.error||'House Sync failed.');setBox(qs('ts-house-sync-status'),data.message||'House Sync complete.','ok');}}catch(err){{setBox(qs('ts-house-sync-status'),err.message||String(err),'bad');}}finally{{qs('ts-house-sync-run').disabled=false;}}}});
+qs('ts-house-sync-run').addEventListener('click',async()=>{{const select=qs('ts-house-sync-source');const panelUrl=select.value.trim();if(!panelUrl){{setBox(qs('ts-house-sync-status'),'Choose another IHA thermostat first.','bad');return;}}const option=select.selectedOptions&&select.selectedOptions[0];const sourceName=option&&option.dataset?option.dataset.name:'';try{{qs('ts-house-sync-run').disabled=true;setBox(qs('ts-house-sync-status'),'Copying Blinds, Lights, Room, and Camera setup...','muted');const response=await fetch('/api/settings/house-sync',{{method:'POST',headers:{{'Accept':'application/json','Content-Type':'application/json'}},body:JSON.stringify({{panelUrl:panelUrl,sourceName:sourceName}})}});const data=await response.json().catch(()=>({{}}));if(!response.ok||!data.ok)throw new Error(data.error||'House Sync failed.');setBox(qs('ts-house-sync-status'),data.message||'House Sync complete.','ok');}}catch(err){{setBox(qs('ts-house-sync-status'),err.message||String(err),'bad');}}finally{{qs('ts-house-sync-run').disabled=false;}}}});
 
 qs('va-volume').addEventListener('input',()=>{{qs('va-volume-value').textContent=qs('va-volume').value+'%';}});
 function knowledgeValue(item) {{ if(!item.available)return 'Unavailable'; const value=Number(item.value); const shown=Number.isFinite(value)?(Math.abs(value-Math.round(value))<0.05?String(Math.round(value)):value.toFixed(1)):String(item.value); return shown+(item.unit?' '+item.unit:''); }}
@@ -17096,8 +17104,12 @@ def _save_panel_feature_config(payload: dict) -> dict:
             if set(payload) != {"camera"}:
                 raise ValueError("Save Camera settings separately.")
             config["camera"] = camera_config.validate(payload["camera"])
-            record = _write_panel_config_record(config, allow_camera_settings=True)
-            return {"ok": True, **record}
+            _write_panel_config_record(config, allow_camera_settings=True)
+            # A successful response must reflect the durable primary record.
+            persisted = _panel_config_record_from_path(PANEL_CONFIG_FILE)
+            if not persisted or persisted["config"].get("camera") != config["camera"]:
+                raise RuntimeError("Camera settings could not be verified on disk; reload before trying again.")
+            return {"ok": True, **persisted}
         if "deviceLockout" in payload:
             entries = payload["deviceLockout"]
             if not isinstance(entries, list):

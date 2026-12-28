@@ -33,9 +33,9 @@ GROUPS = {
 SECTIONS = {
     "Camera": (
         "Camera", "View assigned Home Assistant cameras and optional trigger views.",
-        "Enable Camera, select the cameras you want and choose 2, 4, 6, 8 or 10 per page. "
+        "Enable Camera, select the cameras you want, set each numbered display position, and choose 2, 4, 6, 8 or 10 per page. "
         "Visible snapshots refresh once a second when available. Optional trigger entries use new state changes; "
-        "any matching entry opens the selected one or two cameras for the configured timeout, then returns to the previous tab. "
+        "any matching entry opens the selected one or two cameras for the configured timeout (one camera uses the full screen), then returns to the previous tab. "
         "Sleep, screen lock, alarms, thermal protection and JARVIS take priority. Save Camera Settings to apply."
     ),
     "Photo Frame": (
@@ -120,9 +120,9 @@ SECTIONS = {
         "on its touchscreen and in the House view. This does not change the network hostname or any device assignments."
     ),
     "Sync": (
-        "Sync", "Link thermostats or copy room setup between panels.",
+        "Sync", "Link thermostats or copy house and camera setup between panels.",
         "Thermostat Sync selects peers to share changes for 30 seconds when the main-screen Sync button is used. "
-        "House Sync is a separate one-time copy of Blinds, Lights and Room setup from another panel. "
+        "House Sync is a separate one-time copy of Blinds, Lights, Room and Camera setup from another panel. "
         "It does not copy thermostat, security, Home Assistant, schedules or JARVIS settings."
     ),
     "Audio Settings": (

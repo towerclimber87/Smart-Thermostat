@@ -1,0 +1,46 @@
+IHA Smart Thermostat — 17.41
+December 28, 2026
+Base: Smart-Thermostat-Development(20261228-180154).zip (17.40)
+
+Camera settings
+- House Sync now transfers the complete Camera configuration with Blinds,
+  Lights, and Room: enabled flag, ordered camera list, page size, trigger
+  enable flag, trigger entries/states, ordered trigger cameras and timeout.
+  The existing local-network source selection and confirmation are retained.
+  A pre-17.41 source has no Camera section in its profile; the destination's
+  camera settings are retained and the result explains this. Update both
+  source and destination for Camera sync.
+- Every selected camera has a numbered display-order dropdown (1 through
+  the selected count). Moving a camera shifts the others to avoid duplicates.
+  Both normal and trigger camera lists support ordering.
+- The Camera editor reads persisted settings upon entry rather than replacing
+  its draft from a potentially stale UI snapshot. Controls are disabled while
+  loading/saving; read failures offer a retry without silently enabling a
+  blank save. The backend verifies the primary disk record and the editor
+  reads the saved settings back before reporting success. Failed verification
+  retains the draft for retry. Existing ordinary config writes continue to
+  protect the saved Camera section.
+- A trigger with one camera uses the whole screen with aspect-preserving
+  black letterboxing, no header/footer/page arrows, and a small return button.
+  Two cameras keep the normal grid. The original page and timeout behavior
+  are preserved, including priority for safety, screen lock and overlays.
+  The same bounded snapshot worker pool is used; no new polling/storage.
+
+PIN controls
+- Four masked slots, illuminated animated paths from a central lock, and
+  verification/error feedback inspired by the supplied door-closer login.
+- Both local keyboard/numeric keypad and the live Web UI physical keyboard
+  can enter digits into the real password field, including Backspace.
+  Touch buttons still work. Secret copy stays blocked in the live Web UI.
+- Settings PIN verification remains backend-authoritative; the alarm keypad
+  still requires explicit Disarm confirmation and its existing guards.
+
+Validation/deployment
+- Full regression suite: 202 discovered, 191 passed, 11 existing skips.
+- New regression coverage: actual persistent Camera save/readback and stale
+  write protection, order change/reopen, failed readback retaining selection,
+  camera House Sync and old-peer compatibility, fullscreen trigger/dismiss,
+  and physical/mirrored masked PIN input with explicit alarm confirmation.
+- Offscreen Qt PIN appearance inspected. Real Raspberry Pi/HA camera images,
+  browser keyboard behavior and LAN peer sync still require live validation.
+- Merge the changed files into Development and fetch update on both panels.

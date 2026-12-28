@@ -40,9 +40,10 @@ def download_frame(base_url, eid, size):
 
 
 class CameraTile(QWidget):
-    def __init__(self, entry, parent=None):
+    def __init__(self, entry, parent=None, *, full_screen=False):
         super().__init__(parent)
         self.entry = entry
+        self.full_screen = full_screen
         self.image = QImage()
         self.message = "Waiting for image…"
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
@@ -66,10 +67,14 @@ class CameraTile(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        p.setPen(QPen(QColor(169, 225, 221, 100), 1))
-        p.setBrush(QColor("#0b151c"))
-        p.drawRoundedRect(r, 12, 12)
-        image_area = r.adjusted(6, 6, -6, -30)
+        if self.full_screen:
+            p.fillRect(self.rect(), QColor("#000000"))
+            image_area = QRectF(self.rect())
+        else:
+            p.setPen(QPen(QColor(169, 225, 221, 100), 1))
+            p.setBrush(QColor("#0b151c"))
+            p.drawRoundedRect(r, 12, 12)
+            image_area = r.adjusted(6, 6, -6, -30)
         if not self.image.isNull() and image_area.width() > 0 and image_area.height() > 0:
             size = self.image.size().scaled(image_area.size().toSize(), Qt.KeepAspectRatio)
             target = QRectF(image_area.center().x()-size.width()/2, image_area.center().y()-size.height()/2,
@@ -80,6 +85,8 @@ class CameraTile(QWidget):
             p.setPen(QColor("#9fbac5"))
             p.setFont(font(9))
             p.drawText(image_area, Qt.AlignCenter | Qt.TextWordWrap, self.message)
+        if self.full_screen:
+            return
         p.setPen(QColor("#edf8fb"))
         p.setFont(font(10))
         name = QFontMetrics(p.font()).elidedText(self.entry["name"], Qt.ElideRight, max(0, int(r.width()-18)))
@@ -92,6 +99,7 @@ class CameraScreen(QWidget):
     configChanged = pyqtSignal()
     frameCompleted = pyqtSignal(object)
     namesCompleted = pyqtSignal(object)
+    dismissRequested = pyqtSignal()
 
     def __init__(self, state, parent=None):
         super().__init__(parent)
@@ -117,10 +125,10 @@ class CameraScreen(QWidget):
         self.timer.setInterval(100)
         self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self.poll)
-        outer = QVBoxLayout(self)
+        outer = self.outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 8, 18, 8)
         outer.setSpacing(6)
-        row = QHBoxLayout()
+        row = self.camera_row = QHBoxLayout()
         row.setSpacing(8)
         self.previous = RoundButton("‹", min_h=66)
         self.next = RoundButton("›", min_h=66)
@@ -146,6 +154,12 @@ class CameraScreen(QWidget):
         self.footer.setStyleSheet("color:#d7e9ed; font-weight:700; font-size:14px; background:transparent;")
         self.footer.setFixedHeight(54)  # keep the global sleep button clear
         outer.addWidget(self.footer)
+        self.dismiss = RoundButton("×", min_h=44, parent=self)
+        self.dismiss.setFixedSize(44, 44)
+        self.dismiss.setAccessibleName("Return to previous screen")
+        self.dismiss.setToolTip("Return to previous screen")
+        self.dismiss.clicked.connect(self.dismissRequested)
+        self.dismiss.hide()
         self._rebuild()
 
     def sync(self, config, thermostat=None):
@@ -179,6 +193,14 @@ class CameraScreen(QWidget):
             self.temporary = bool(active)
             self._rebuild()
 
+    def single_trigger_full_screen(self):
+        return bool(self.temporary and self.settings["enabled"] and len(self.settings["triggerCameras"]) == 1)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.dismiss.move(max(0, self.width()-56), 12)
+        self.dismiss.raise_()
+
     def _invalidate(self):
         self._generation += 1
         self._due.clear()
@@ -199,6 +221,17 @@ class CameraScreen(QWidget):
             self.grid.setRowStretch(i, 0)
         self.tiles.clear()
         entries = self._entries() if self.settings["enabled"] else []
+        full = self.single_trigger_full_screen()
+        self.outer.setContentsMargins(0, 0, 0, 0) if full else self.outer.setContentsMargins(18, 8, 18, 8)
+        self.outer.setSpacing(0 if full else 6)
+        self.camera_row.setSpacing(0 if full else 8)
+        for button in (self.previous, self.next):
+            policy = button.sizePolicy()
+            policy.setRetainSizeWhenHidden(not full)
+            button.setSizePolicy(policy)
+        self.footer.setVisible(not full)
+        self.dismiss.setVisible(full)
+        self.dismiss.raise_()
         rows, cols = cc.grid_shape(len(entries))
         for i in range(cols):
             self.grid.setColumnStretch(i, 1)
@@ -206,7 +239,7 @@ class CameraScreen(QWidget):
             self.grid.setRowStretch(i, 1)
         for index, entry in enumerate(entries):
             name = self._names.get(entry["entityId"], entry["name"])
-            tile = CameraTile({**entry, "name": name}, self.grid_host)
+            tile = CameraTile({**entry, "name": name}, self.grid_host, full_screen=full)
             self.tiles[entry["entityId"]] = tile
             row, col = divmod(index, cols)
             # Center a short final row when possible (e.g. 10 = 4+4+2).
@@ -293,7 +326,7 @@ class CameraScreen(QWidget):
             if eid in self._busy or now < self._due.get(eid, 0):
                 continue
             tile = self.tiles[eid]
-            size = (max(1, tile.width()-12), max(1, tile.height()-36))
+            size = (max(1, tile.width()), max(1, tile.height())) if tile.full_screen else (max(1, tile.width()-12), max(1, tile.height()-36))
             self._due[eid] = now + 1
             self._serial += 1
             serial, generation = self._serial, self._generation
@@ -361,6 +394,7 @@ class CameraController(QObject):
         self.pending_until = 0.0
         self.prior = None
         self.page.guard = window.camera_view_allowed
+        self.page.dismissRequested.connect(self.finish)
 
     def configure(self, config):
         settings = cc.get(config)
@@ -462,6 +496,7 @@ class CameraController(QObject):
         self.pending_until = 0.0
         self.timeout.stop()
         self.page.set_temporary(False)
+        self.window.update_camera_chrome()
 
     def finish(self):
         prior = self.prior

@@ -37,12 +37,14 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Camera (17.39)
+## Camera (17.41)
 
 **Comfort Setup → Features → Camera** enables an optional top navigation tab.
-Choose the Home Assistant camera entities (up to 30), select **2, 4, 6, 8 or
+Choose the Home Assistant camera entities (up to 30), assign their numbered
+display positions, select **2, 4, 6, 8 or
 10 cameras per page**, and press **Save Camera Settings**. The tab is hidden
-when disabled. The grid fits the available touchscreen area without cropping
+when disabled. The editor reads the saved backend configuration when opened
+and verifies the persisted settings before reporting success. The grid fits the available touchscreen area without cropping
 camera images, and the previous/next arrows only appear when the corresponding
 page exists.
 
@@ -59,7 +61,9 @@ cadence depends on Home Assistant and camera latency; it is not a video stream.
 **Enable camera view trigger** is optional. Pick up to 16 HA entities, then
 choose a state for each (e.g. On for a binary sensor or Any change for a doorbell
 event). The entries are OR conditions: a new matching state change on any
-one opens the same one or two chosen trigger cameras. The timeout is 5–300
+one opens the same one or two chosen trigger cameras. A single trigger camera
+uses the entire screen with a small return button; two cameras use the grid.
+The timeout is 5–300
 seconds (default 30). A new matching event restarts the timeout without
 forgetting the original tab; after timeout the previous tab/page returns.
 Manually navigating away cancels the temporary view. The state monitor reads
@@ -74,6 +78,9 @@ priority; temporary views do not wake an explicitly sleeping panel.
 Manual/HA sleep is always honored. No new service, streaming decoder, or
 package is required. Saved camera assignments are device-local panel
 configuration and survive the standard safe firmware update/JSON backup.
+House Sync copies the complete Camera section, including ordering and triggers,
+alongside Blinds, Lights and Room. Older peers without Camera sync leave local
+Camera settings untouched. Update both panels to 17.41 for Camera sync.
 
 ## Photo Frame (17.38)
 

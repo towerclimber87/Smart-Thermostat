@@ -144,6 +144,7 @@ from jarvis_overlay import AssistantOverlay
 from photo_frame import PhotoStore, DEFAULT_SETTINGS, PHOTO_FRAME_BRIGHTNESS_CAP
 from camera_view import CameraScreen, CameraController
 from camera_settings import CameraSettingsEditor
+from pin_signal import PinSignalEdit
 import camera_config
 from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, photo_share_connection_text, photo_share_platform_rows
 
@@ -12440,7 +12441,7 @@ class CodeKeypadDialog(QDialog):
         self.subtitle_text = subtitle
         self.setModal(True)
         self.setWindowTitle(title)
-        self.setFixedSize(430, 505)
+        self.setFixedSize(430, 560)
         self.setStyleSheet("""
             QDialog {
                 background:qlineargradient(x1:0,y1:0,x2:1,y2:1,
@@ -12464,9 +12465,10 @@ class CodeKeypadDialog(QDialog):
         self.title.setTextFormat(Qt.RichText)
         root.addWidget(self.title)
 
-        self.code_display = QLabel("")
-        self.code_display.setAlignment(Qt.AlignCenter)
-        self.code_display.setFont(font(30, QFont.Black))
+        self.code_display = PinSignalEdit(self)
+        self.code_display.setProperty("mirrorTextDone", True)
+        self.code_display.textChanged.connect(self.pin_changed)
+        self.code_display.returnPressed.connect(self.accept_or_validate)
         root.addWidget(self.code_display)
 
         keypad = QGridLayout()
@@ -12479,20 +12481,21 @@ class CodeKeypadDialog(QDialog):
             ("⌫", 3, 0), ("0", 3, 1), ("Cancel", 3, 2),
         ]
         for label, row, col in keys:
-            b = KeypadButton(label, active=(label not in {"⌫", "Cancel"}), min_h=64)
+            b = KeypadButton(label, active=(label not in {"⌫", "Cancel"}), min_h=54)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setAutoDefault(False)
+            b.setDefault(False)
             if label == "Cancel":
                 b.setKind("danger")
                 b.clicked.connect(self.reject)
             elif label == "⌫":
-                (b.clicked if self.verify_callback else b.pressed).connect(self.backspace_code)
+                b.clicked.connect(self.backspace_code)
             else:
-                if self.verify_callback:
-                    b.clicked.connect(lambda _checked=False, d=label: self.add_code_digit(d))
-                else:
-                    b.pressed.connect(lambda d=label: self.add_code_digit(d))
+                b.clicked.connect(lambda _checked=False, d=label: self.add_code_digit(d))
             keypad.addWidget(b, row, col)
         root.addLayout(keypad, 1)
         self.render_normal()
+        self.code_display.setFocus(Qt.OtherFocusReason)
 
     def render_normal(self):
         if self._validating:
@@ -12501,45 +12504,40 @@ class CodeKeypadDialog(QDialog):
             f"<span style='color:#55f0ff; letter-spacing:3px; font-size:12px; font-weight:900'>{self.title_text.upper()}</span>"
             f"<br><span style='font-size:30px; font-weight:1000; color:#ffffff'>{self.subtitle_text}</span>"
         )
-        self.code_display.setStyleSheet("""
-            QLabel {
-                color:#ffffff;
-                background:rgba(255,255,255,0.07);
-                border:1px solid rgba(85,240,255,0.45);
-                border-radius:24px;
-                padding:12px;
-                letter-spacing:9px;
-            }
-        """)
+        self.code_display.set_feedback()
         self.update_code_display()
 
     def update_code_display(self):
-        entered = "•" * len(self.code_buffer)
-        remaining = "·" * max(0, 4 - len(self.code_buffer))
-        next_text = entered + remaining
-        if self.code_display.text() != next_text:
-            self.code_display.setText(next_text)
-            self.code_display.update()
+        if self.code_display.text() != self.code_buffer:
+            self.code_display.blockSignals(True)
+            self.code_display.setText(self.code_buffer)
+            self.code_display.blockSignals(False)
+            self.code_display._start_animation()
 
-    def add_code_digit(self, digit: str):
-        if self._validating or len(self.code_buffer) >= 4:
-            return
-        self.code_buffer += digit
-        self.update_code_display()
-        if len(self.code_buffer) == 4:
-            QTimer.singleShot(120, self.accept_or_validate)
-
-    def backspace_code(self):
+    def pin_changed(self, value):
         if self._validating:
             return
-        self.code_buffer = self.code_buffer[:-1]
-        self.update_code_display()
+        self.code_buffer = value
+        self.render_normal()
+        if len(value) == 4:
+            QTimer.singleShot(220, self.accept_or_validate)
+
+    def add_code_digit(self, digit: str):
+        if self._validating or len(self.code_buffer) >= 4 or digit not in "0123456789" or len(digit) != 1:
+            return
+        self.code_display.setText(self.code_buffer + digit)
+
+    def backspace_code(self):
+        if not self._validating:
+            self.code_display.setText(self.code_buffer[:-1])
 
     def accept_or_validate(self):
         if self._validating or len(self.code_buffer) != 4 or not self.isVisible():
             return
         if self.verify_callback is not None:
             self._validating = True
+            self.code_display.setReadOnly(True)
+            self.code_display.set_feedback(checking=True)
             entered = self.code_buffer
             self.title.setText("Checking settings code…")
 
@@ -12565,6 +12563,9 @@ class CodeKeypadDialog(QDialog):
         self._validating = False
         if not self.isVisible():
             return
+        self.code_display.setReadOnly(False)
+        self.code_display.set_feedback()
+        self.code_display.setFocus(Qt.OtherFocusReason)
         if result.get("error"):
             self.code_buffer = ""
             self.update_code_display()
@@ -12585,18 +12586,9 @@ class CodeKeypadDialog(QDialog):
             "<span style='color:#ff4c78; letter-spacing:3px; font-size:12px; font-weight:900'>INVALID CODE</span>"
             "<br><span style='font-size:30px; font-weight:1000; color:#ffffff'>Try Again</span>"
         )
-        self.code_display.setText("••••")
-        self.code_display.setStyleSheet("""
-            QLabel {
-                color:#ffffff;
-                background:rgba(255,54,91,0.18);
-                border:1px solid rgba(255,74,111,0.78);
-                border-radius:24px;
-                padding:12px;
-                letter-spacing:9px;
-            }
-        """)
-        QTimer.singleShot(750, self.render_normal)
+        self.update_code_display()
+        self.code_display.set_feedback(error=True)
+        self.code_display.setFocus(Qt.OtherFocusReason)
 
     @staticmethod
     def get_code(parent, title: str, subtitle: str = "Enter Code", verify_code: str | None = None, *, verify_callback=None) -> str | None:
@@ -13554,7 +13546,7 @@ class HouseSyncSelectionDialog(QDialog):
         header.addWidget(refresh)
         root.addLayout(header)
 
-        note = QLabel("Choose one other IHA thermostat to copy from. House Sync reads only the Blinds, Lights, and Room page configuration. It never copies thermostat settings, panel or Room-entry security codes, Home Assistant credentials, schedules, or JARVIS settings.")
+        note = QLabel("Choose one other IHA thermostat to copy from. House Sync reads only Blinds, Lights, Room, and Camera configuration. It never copies thermostat settings, panel or Room-entry security codes, Home Assistant credentials, schedules, or JARVIS settings.")
         note.setWordWrap(True)
         note.setFont(font(10, QFont.Black))
         note.setStyleSheet("color:#cdd8ee; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.10); border-radius:12px; padding:8px;")
@@ -16863,7 +16855,7 @@ class SettingsDialog(QDialog):
                 pass
 
         if title == "Camera":
-            self.camera_settings_editor.refresh()
+            self.camera_settings_editor.refresh_from_backend()
         if title == "Photo Frame":
             self.refresh_photo_frame_settings()
             self.refresh_photo_frame_status()
@@ -17352,8 +17344,8 @@ class SettingsDialog(QDialog):
         answer = QMessageBox.question(
             self,
             "House Sync",
-            f"Replace this thermostat's Blinds, Lights, and Room page setup with the configuration from {source_name}?\n\n"
-            "Only those three page sections will be replaced. The current complete panel config is backed up first. Thermostat operation, panel and Room-entry security codes, Home Assistant credentials, schedules, and JARVIS settings are not copied.",
+            f"Replace this thermostat's Blinds, Lights, Room, and Camera setup with the configuration from {source_name}?\n\n"
+            "Only those four sections will be replaced (Camera is retained if the source is an older version). The current complete panel config is backed up first. Thermostat operation, panel and Room-entry security codes, Home Assistant credentials, schedules, and JARVIS settings are not copied.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -17389,14 +17381,14 @@ class SettingsDialog(QDialog):
             return
 
         returned_config = result.get("config") if isinstance(result.get("config"), dict) else {}
-        for section_name in ("blinds", "lights", "roomControl"):
-            if isinstance(returned_config.get(section_name), dict):
+        for section_name in ("blinds", "lights", "roomControl", "camera"):
+            if section_name in result.get("sections", []) and isinstance(returned_config.get(section_name), dict):
                 self.s.config[section_name] = copy.deepcopy(returned_config[section_name])
         self.saved.emit()
         QMessageBox.information(
             self,
             "House Sync Complete",
-            str(result.get("message") or "Blinds, Lights, and Room were copied successfully.")
+            str(result.get("message") or "House setup was copied successfully.")
             + "\n\nThe previous complete panel configuration is available in panel-config.backup.json.",
         )
 
@@ -19511,7 +19503,7 @@ class SettingsDialog(QDialog):
         house_action_row.addStretch(1)
         house_action_row.addWidget(self.house_sync_button)
         house_sync_layout.addLayout(house_action_row)
-        house_note = QLabel("One-time copy of Blinds, Lights, and Room setup only. Thermostat, security, Home Assistant, schedules, and JARVIS settings are not copied.")
+        house_note = QLabel("One-time copy of Blinds, Lights, Room, and Camera setup only. Thermostat, security, Home Assistant, schedules, and JARVIS settings are not copied.")
         house_note.setWordWrap(True)
         house_note.setFont(font(7, QFont.Black))
         house_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
@@ -20535,6 +20527,9 @@ class AlarmControlDialog(QDialog):
         self.render()
 
     def fit_to_parent(self):
+        self.root.setContentsMargins(34, 28, 34, 28)
+        self.root.setSpacing(18)
+        self.body.setSpacing(12)
         parent = self.parentWidget()
         if parent:
             base_w = max(620, parent.width())
@@ -20567,8 +20562,12 @@ class AlarmControlDialog(QDialog):
             base_w = int(geo.width())
             base_h = int(geo.height())
         width = max(560, min(int(base_w * 0.56), 720))
-        height = max(620, min(int(base_h * 0.92), 820))
-        self.setMinimumSize(min(width, 560), min(height, 620))
+        compact = base_h <= 650
+        self.root.setContentsMargins(24, 12, 24, 12) if compact else self.root.setContentsMargins(34, 28, 34, 28)
+        self.root.setSpacing(8 if compact else 18)
+        self.body.setSpacing(6 if compact else 12)
+        height = max(560 if compact else 620, min(int(base_h * 0.92), 820))
+        self.setMinimumSize(min(width, 560), min(height, 560 if compact else 620))
         self.resize(width, height)
 
     def _clear_layout(self, layout):
@@ -20753,20 +20752,8 @@ class AlarmControlDialog(QDialog):
         helper.setFont(font(10, QFont.Black))
         helper.setStyleSheet("color:#ff9cb5; letter-spacing:3px;")
         code_area.addWidget(helper)
-        self.code_display = QLabel("····")
-        self.code_display.setAlignment(Qt.AlignCenter)
-        self.code_display.setFont(font(38, QFont.Black))
-        self.code_display.setFixedHeight(62)
-        self.code_display.setStyleSheet("""
-            QLabel {
-                color:#ffffff;
-                background:rgba(255,255,255,0.07);
-                border:1px solid rgba(255,73,121,0.55);
-                border-radius:22px;
-                padding:10px 16px;
-                letter-spacing:16px;
-            }
-        """)
+        self.code_display = PinSignalEdit(self, accent="#ff4979", compact=True)
+        self.code_display.textChanged.connect(self.alarm_pin_changed)
         code_area.addWidget(self.code_display)
         self.body.addLayout(code_area)
 
@@ -20782,6 +20769,7 @@ class AlarmControlDialog(QDialog):
         for label, row, col in keys:
             b = KeypadButton(label, active=(label not in {"⌫", "Cancel"}), min_h=52)
             b.setMinimumWidth(104)
+            b.setFocusPolicy(Qt.NoFocus)
             b.setAutoDefault(False)
             b.setDefault(False)
             if label == "Cancel":
@@ -20799,6 +20787,7 @@ class AlarmControlDialog(QDialog):
         # appliance's compact display without adding another keypad row.
         self._disarm_button = RoundButton("Disarm", active=True, kind="danger", min_h=58)
         self._disarm_button.setMinimumWidth(108)
+        self._disarm_button.setFocusPolicy(Qt.NoFocus)
         self._disarm_button.setAutoDefault(False)
         self._disarm_button.setDefault(False)
         self._disarm_button.clicked.connect(self.confirm_disarm)
@@ -20807,12 +20796,25 @@ class AlarmControlDialog(QDialog):
         keypad_row.addStretch(1)
         self.body.addLayout(keypad_row, 1)
         self.update_code_display()
+        self.code_display.setFocus(Qt.OtherFocusReason)
 
     def update_code_display(self):
         if not self._keypad_active:
             return
-        self.code_display.setText("•" * len(self.code_buffer) + "·" * max(0, 4 - len(self.code_buffer)))
+        if self.code_display.text() != self.code_buffer:
+            self.code_display.blockSignals(True)
+            self.code_display.setText(self.code_buffer)
+            self.code_display.blockSignals(False)
+            self.code_display._start_animation()
         self._disarm_button.setEnabled(len(self.code_buffer) == 4 and not self._alarm_action_running)
+
+    def alarm_pin_changed(self, value):
+        if not self.keypad_input_allowed():
+            self.update_code_display()
+            return
+        self.code_buffer = value
+        self.title.setText(self.header_html(self.state_text(), "Enter Code", "#ff4979"))
+        self.update_code_display()
 
     def keypad_input_allowed(self):
         return (self._keypad_active and self.can_update_ui() and self.is_armed()
@@ -20851,6 +20853,8 @@ class AlarmControlDialog(QDialog):
         self.code_buffer = ""
         self.title.setText(self.header_html("INVALID CODE", "Try Again", "#ff4979"))
         self.update_code_display()
+        if getattr(self, "code_display", None) is not None:
+            self.code_display.set_feedback(error=True)
 
     def begin_arm_away_countdown(self):
         if getattr(self, "_closing", False):
@@ -21559,7 +21563,7 @@ class MainWindow(Background):
                         page.mode_rail.layout_bar.setSpacing(spacing)
             if hasattr(self, "sleep_button"):
                 self.sleep_button.move(sleep_x, sleep_y)
-                self.sleep_button.setVisible(not assistant_active and not getattr(self, "_display_sleeping", False))
+                self.sleep_button.setVisible(not assistant_active and not getattr(self, "_display_sleeping", False) and not self.single_camera_full_screen())
             # Sync belongs beside the schedule manager; Intimacy Hold belongs
             # between Fan and the sleep moon.
             kid_mode = self.kid_mode_active()
@@ -23166,6 +23170,18 @@ class MainWindow(Background):
         alarm = str(self.s.live_alarm_entity().get("state") or "").lower()
         return safety not in {"heat", "cool"} and alarm not in {"pending", "triggered"}
 
+    def single_camera_full_screen(self):
+        camera = self.pages.get("Camera")
+        return bool(self.current_name == "Camera" and camera is not None and camera.single_trigger_full_screen())
+
+    def update_camera_chrome(self):
+        full = self.single_camera_full_screen()
+        self.header.setVisible(not full)
+        if full:
+            self.sleep_button.hide()
+        else:
+            QTimer.singleShot(0, self.position_sleep_controls)
+
     def refresh_camera_feature(self):
         controller = getattr(self, "camera_controller", None)
         if controller is None:
@@ -23223,6 +23239,7 @@ class MainWindow(Background):
         self._ignore_info_until = now + 1.25
         self.stack.setCurrentWidget(self.pages[name])
         self.header.set_page(name)
+        self.update_camera_chrome()
         if controller is not None:
             controller.reconcile()
         # Show the page immediately, then kick a fresh active-page poll so it does not

@@ -21,7 +21,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "native_app"))
 from PyQt5.QtCore import QTimer, QCoreApplication, QEvent
 from PyQt5.QtGui import QImage
-from PyQt5.QtWidgets import QApplication, QDialog
+from PyQt5.QtWidgets import QApplication, QDialog, QWidget, QComboBox
 import main
 from camera_view import CameraScreen, CameraController, download_frame
 from test_photo_frame import jpeg
@@ -75,12 +75,52 @@ class CameraConfigTests(unittest.TestCase):
         explicit={"camera":cc.get({})}
         server._preserve_panel_settings(explicit, original, camera_settings=True)
         self.assertFalse(explicit["camera"]["enabled"])
-        with patch.object(server,"_read_panel_config_record",return_value={"config":{"security":{"settingsCode":"1234"}}}), \
-             patch.object(server,"_write_panel_config_record",side_effect=lambda x,**kwargs:{"config":x}) as write:
+        with tempfile.TemporaryDirectory() as root, patch.multiple(
+                server, PANEL_CONFIG_FILE=Path(root)/"panel.json", PANEL_CONFIG_BACKUP_FILE=Path(root)/"backup.json"), \
+                patch.object(server, "_read_thermostat_record", return_value={"thermostat":{}}):
+            server._write_panel_config_record({"security":{"settingsCode":"1234"}})
             out=server._save_panel_feature_config({"camera":config()})
             self.assertEqual(out["config"]["camera"],config())
             self.assertEqual(out["config"]["security"]["settingsCode"],"1234")
-            self.assertTrue(write.call_args.kwargs["allow_camera_settings"])
+            # Actual disk round-trip, unrelated stale saves and disabled choices.
+            self.assertEqual(server._read_panel_config_record()["config"]["camera"], config())
+            server._write_panel_config_record({"camera":cc.get({})})
+            self.assertEqual(server._read_panel_config_record()["config"]["camera"], config())
+            disabled={**config(),"enabled":False}
+            server._save_panel_feature_config({"camera":disabled})
+            self.assertEqual(server._read_panel_config_record()["config"]["camera"], disabled)
+
+    def test_house_sync_copies_all_camera_fields_and_keeps_older_peer_compatible(self):
+        with tempfile.TemporaryDirectory() as root, patch.multiple(
+                server, PANEL_CONFIG_FILE=Path(root)/"panel.json", PANEL_CONFIG_BACKUP_FILE=Path(root)/"backup.json"), \
+                patch.object(server, "_read_thermostat_record", return_value={"thermostat":{}}), \
+                patch.object(server, "_stable_panel_serial", return_value="destination"):
+            sections={key:{"room":"main","rooms":{"main":{"label":"Main",item_key:[]}}}
+                      for key,item_key in server.HOUSE_SYNC_SECTION_SPECS.items()}
+            source_camera=config(7,6)
+            source_camera["cameras"].reverse()
+            source_camera["triggerCameras"]=[entry(51)]
+            source_camera["timeoutSeconds"]=65
+            server._write_panel_config_record({**sections,"camera":config(),"security":{"settingsCode":"1234"},
+                                               "integrations":{"homeAssistant":{"token":"local-secret"}}})
+            self.assertEqual(server._house_sync_profile_payload()["sections"]["camera"],config())
+            profile={"ok":True,"schemaVersion":1,"source":{"serial":"source","name":"Other"},
+                     "sections":{**sections,"camera":source_camera}}
+            with patch.object(server,"_fetch_house_sync_profile",return_value=("http://peer",profile)):
+                result=server._apply_house_sync_payload({"panelUrl":"http://peer"})
+                self.assertTrue(result["ok"],result)
+                self.assertIn("camera",result["sections"])
+                saved=server._read_panel_config_record()["config"]
+                self.assertEqual(saved["camera"], source_camera)
+                self.assertEqual(saved["security"]["settingsCode"], "1234")
+                self.assertEqual(saved["integrations"]["homeAssistant"]["token"], "local-secret")
+                profile["sections"]["camera"]={"enabled":True}
+                self.assertFalse(server._apply_house_sync_payload({"panelUrl":"http://peer"})["ok"])
+                del profile["sections"]["camera"]
+                result=server._apply_house_sync_payload({"panelUrl":"http://peer"})
+                self.assertTrue(result["ok"])
+                self.assertNotIn("camera",result["sections"])
+                self.assertEqual(server._read_panel_config_record()["config"]["camera"],source_camera)
 
     def test_snapshot_local_only_and_assignment_allowlist(self):
         with patch.object(server,"_camera_context",return_value=(config(),"http://ha.local:8123","secret")), \
@@ -168,6 +208,62 @@ class CameraQtTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app=QApplication.instance() or QApplication([])
+
+    def test_camera_editor_order_save_readback_and_reopen_stale_cache(self):
+        from camera_settings import CameraSettingsEditor
+        class API:
+            def __init__(self):
+                self.saved=config(7,4)
+                self.fail_verify=False
+            def get_config_record(self, **kwargs):
+                return {"ok":True,"exists":True,"config":{"camera":copy.deepcopy(self.saved)}}
+            def post(self,path,payload,**kwargs):
+                if not self.fail_verify:
+                    self.saved=copy.deepcopy(payload["camera"])
+                return {"ok":True}
+        class Owner(QWidget):
+            def __init__(self):
+                super().__init__()
+                self.s=main.AppState(API())
+                self._settings_write_jobs=0
+            def run_settings_async(self,name,worker,done,failed):
+                try:
+                    result=worker()
+                except Exception as exc:
+                    failed(str(exc))
+                else:
+                    done(result)
+            run_settings_write=run_settings_async
+        owner=Owner()
+        editor=CameraSettingsEditor(owner)
+        try:
+            editor.refresh_from_backend()
+            self.assertTrue(editor.loaded)
+            order=editor.camera_order_rows.itemAt(1).widget().findChild(QComboBox)
+            self.assertEqual([order.itemText(i) for i in range(order.count())],list("1234567"))
+            order.setCurrentIndex(6)
+            self.assertEqual([x["entityId"] for x in editor.draft["cameras"]],
+                             [entry(n)["entityId"] for n in [1,2,3,4,5,6,0]])
+            editor.size.setCurrentIndex(editor.size.findData(6))
+            editor.seconds.setValue(80)
+            editor.save_settings()
+            self.assertIn("saved and verified",editor.status.text())
+            expected=copy.deepcopy(owner.s.api.saved)
+            # Reopening must not rely on this stale native state.
+            owner.s.config["camera"]=cc.get({})
+            editor.refresh_from_backend()
+            self.assertEqual(editor.draft,expected)
+            self.assertEqual(editor.size.currentData(),6)
+            self.assertEqual(editor.seconds.value(),80)
+            owner.s.api.fail_verify=True
+            editor.move_camera("cameras",entry(0)["entityId"],0)
+            editor.save_settings()
+            self.assertIn("Unable to verify",editor.status.text())
+            self.assertEqual(editor.draft["cameras"][0],entry(0))
+            self.assertEqual(owner.s.api.saved,expected)
+        finally:
+            editor.close(); editor.deleteLater()
+            owner.close(); owner.deleteLater()
 
     def test_snapshot_decodes_to_small_tile_without_distortion(self):
         raw=jpeg(1280,720)
@@ -337,6 +433,23 @@ class CameraQtTests(unittest.TestCase):
                 ctrl.show_trigger()
                 self.assertEqual(window.current_name,"Lights")
                 window.navigation_locked=False
+                window.s.config["camera"]={**config(),"triggerCameras":[entry(50)]}
+                window.refresh_camera_feature()
+                ctrl.show_trigger()
+                self.app.processEvents()
+                self.assertEqual(window.current_name,"Camera")
+                self.assertTrue(camera.single_trigger_full_screen())
+                self.assertTrue(window.header.isHidden())
+                self.assertTrue(window.sleep_button.isHidden())
+                self.assertTrue(camera.footer.isHidden())
+                tile=camera.tiles[entry(50)["entityId"]]
+                self.assertEqual(tile.size(),camera.size())
+                self.assertTrue(camera.dismiss.isVisible())
+                camera.dismiss.click()
+                self.app.processEvents()
+                self.assertEqual(window.current_name,"Lights")
+                self.assertFalse(window.header.isHidden())
+                self.assertFalse(camera.single_trigger_full_screen())
                 window.set_page("Camera")
                 window.s.config["camera"]={**config(),"enabled":False}
                 window.refresh_camera_feature()

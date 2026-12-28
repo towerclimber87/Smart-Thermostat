@@ -14,6 +14,8 @@ class CameraSettingsEditor(QWidget):
         self.draft = cc.get(owner.s.config)
         self.catalogs = {}
         self.loading = False
+        self.loaded = False
+        self.saving = False
         self.setStyleSheet("QLabel{color:#e2f1f5;background:transparent;border:0;} "
                            "QComboBox,QSpinBox{background:#122b39;color:#fff;border:1px solid #557e86;"
                            "border-radius:8px;padding:8px;font-size:16px;min-height:32px;}"
@@ -32,6 +34,10 @@ class CameraSettingsEditor(QWidget):
         self.camera_list.setWordWrap(True)
         self.camera_list.setTextFormat(Qt.PlainText)
         outer.addWidget(self.camera_list)
+        self.camera_order = QWidget()
+        self.camera_order_rows = QVBoxLayout(self.camera_order)
+        self.camera_order_rows.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.camera_order)
         row = QHBoxLayout()
         row.addWidget(QLabel("Cameras per page (required)"), 1)
         self.size = QComboBox()
@@ -63,6 +69,10 @@ class CameraSettingsEditor(QWidget):
         self.trigger_camera_list.setWordWrap(True)
         self.trigger_camera_list.setTextFormat(Qt.PlainText)
         trigger_layout.addWidget(self.trigger_camera_list)
+        self.trigger_camera_order = QWidget()
+        self.trigger_camera_order_rows = QVBoxLayout(self.trigger_camera_order)
+        self.trigger_camera_order_rows.setContentsMargins(0, 0, 0, 0)
+        trigger_layout.addWidget(self.trigger_camera_order)
         row = QHBoxLayout()
         row.addWidget(QLabel("Return to previous screen after"), 1)
         self.seconds = QSpinBox()
@@ -78,12 +88,56 @@ class CameraSettingsEditor(QWidget):
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.PlainText)
         outer.addWidget(self.status)
+        self.retry = RoundButton("Reload saved Camera settings", min_h=44)
+        self.retry.clicked.connect(self.refresh_from_backend)
+        self.retry.hide()
+        outer.addWidget(self.retry)
         self.save = RoundButton("Save Camera Settings", active=True, min_h=48)
         self.save.clicked.connect(self.save_settings)
         outer.addWidget(self.save)
         self.trigger_enabled.toggled.connect(self.trigger_panel.setVisible)
         self.size.currentIndexChanged.connect(self.update_summary)
         self.refresh()
+        self.set_editable(False)
+
+    def set_editable(self, editable):
+        for widget in (self.enabled, self.choose_cameras, self.camera_order, self.size,
+                       self.trigger_enabled, self.trigger_panel, self.save):
+            widget.setEnabled(editable)
+
+    def refresh_from_backend(self):
+        if self.loading or self.saving:
+            return
+        self.loading = True
+        self.loaded = False
+        self.set_editable(False)
+        self.retry.hide()
+        self.status.setText("Loading saved Camera settings…")
+        def done(result):
+            self.loading = False
+            try:
+                if not isinstance(result, dict) or result.get("ok") is not True:
+                    raise ValueError("The backend did not return saved settings.")
+                config = result.get("config")
+                if config is None and result.get("exists") is False:
+                    config = {}
+                if not isinstance(config, dict):
+                    raise ValueError("Saved panel configuration is unavailable.")
+                settings = cc.validate(config.get("camera") or {})
+            except (ValueError, TypeError) as exc:
+                failed(exc)
+                return
+            self.owner.s.config["camera"] = settings
+            self.loaded = True
+            self.refresh()
+            self.set_editable(True)
+            self.status.setText("Saved Camera settings loaded.")
+        def failed(error):
+            self.loading = False
+            self.loaded = False
+            self.retry.show()
+            self.status.setText("Unable to load saved Camera settings: " + str(error))
+        self.owner.run_settings_async("camera-load", lambda: self.owner.s.api.get_config_record(timeout=5), done, failed)
 
     def refresh(self):
         self.catalogs.clear()
@@ -96,6 +150,47 @@ class CameraSettingsEditor(QWidget):
         self.status.setText("")
         self.update_summary()
         self.build_trigger_rows()
+        self.build_order_rows("cameras")
+        self.build_order_rows("triggerCameras")
+
+    def build_order_rows(self, key):
+        layout = self.camera_order_rows if key == "cameras" else self.trigger_camera_order_rows
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+        entries = self.draft[key]
+        if not entries:
+            return
+        hint = QLabel("Display order")
+        layout.addWidget(hint)
+        for index, entry in enumerate(entries):
+            line = QWidget()
+            row = QHBoxLayout(line)
+            row.setContentsMargins(0, 0, 0, 0)
+            name = QLabel(entry["name"])
+            name.setTextFormat(Qt.PlainText)
+            name.setWordWrap(True)
+            row.addWidget(name, 1)
+            order = QComboBox()
+            order.setAccessibleName("Display order for " + entry["name"])
+            order.setMinimumWidth(100)
+            for n in range(len(entries)):
+                order.addItem(str(n+1), n)
+            order.setCurrentIndex(index)
+            order.currentIndexChanged.connect(lambda rank, eid=entry["entityId"], group=key: self.move_camera(group, eid, rank))
+            row.addWidget(order)
+            layout.addWidget(line)
+
+    def move_camera(self, key, entity_id, rank):
+        entries = self.draft[key]
+        old = next((i for i, entry in enumerate(entries) if entry["entityId"] == entity_id), None)
+        if old is None or not 0 <= rank < len(entries) or old == rank:
+            return
+        entries.insert(rank, entries.pop(old))
+        self.update_summary()
+        self.build_order_rows(key)
 
     def update_summary(self, *_):
         n = len(self.draft["cameras"])
@@ -148,7 +243,7 @@ class CameraSettingsEditor(QWidget):
             self.trigger_rows.addWidget(line)
 
     def pick(self, key):
-        if self.loading or self.owner._settings_write_jobs:
+        if not self.loaded or self.loading or self.saving or self.owner._settings_write_jobs:
             return
         camera = key != "triggers"
         catalog_key = "camera" if camera else "trigger"
@@ -174,6 +269,8 @@ class CameraSettingsEditor(QWidget):
                         item["name"] = current["name"]
             self.update_summary()
             self.build_trigger_rows()
+            self.build_order_rows("cameras")
+            self.build_order_rows("triggerCameras")
             for item in self.draft[key]:
                 by_id.setdefault(item["entityId"], item)
             previous = {x["entityId"]: x for x in self.draft[key]}
@@ -200,6 +297,8 @@ class CameraSettingsEditor(QWidget):
                 self.update_summary()
                 if not camera:
                     self.build_trigger_rows()
+                else:
+                    self.build_order_rows(key)
             dlg.selectedMany.connect(chosen)
             dlg.exec_()
         def failed(_):
@@ -213,7 +312,7 @@ class CameraSettingsEditor(QWidget):
             self.owner.load_ha_entities_async("camera-picker-"+key, ["camera"] if camera else [], show, failed)
 
     def save_settings(self):
-        if self.loading or self.owner._settings_write_jobs:
+        if not self.loaded or self.loading or self.saving or self.owner._settings_write_jobs:
             return
         raw = {**self.draft, "enabled": self.enabled.isChecked(), "pageSize": self.size.currentData(),
                "triggerEnabled": self.trigger_enabled.isChecked(), "timeoutSeconds": self.seconds.value()}
@@ -222,17 +321,32 @@ class CameraSettingsEditor(QWidget):
         except ValueError as exc:
             self.status.setText(str(exc))
             return
-        self.save.setEnabled(False)
-        self.status.setText("Saving Camera settings…")
-        def done(result):
-            self.save.setEnabled(True)
-            self.owner.s.config["camera"] = result["config"]["camera"]
+        self.saving = True
+        self.set_editable(False)
+        self.status.setText("Saving and verifying Camera settings…")
+        def worker():
+            result = self.owner.s.api.post("/api/settings/feature-config", {"camera":settings}, timeout=5)
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                raise RuntimeError("Backend did not confirm Camera settings.")
+            record = self.owner.s.api.get_config_record(timeout=5)
+            if not isinstance(record, dict) or record.get("ok") is not True or not isinstance(record.get("config"), dict):
+                raise RuntimeError("Saved Camera settings could not be read back.")
+            actual = record["config"].get("camera")
+            if actual is None or cc.validate(actual) != settings:
+                raise RuntimeError("Saved Camera settings do not match the selection.")
+            return actual
+        def done(actual):
+            self.saving = False
+            self.owner.s.config["camera"] = copy.deepcopy(actual)
+            self.loaded = True
             self.refresh()
-            self.status.setText("Camera settings saved.")
+            self.set_editable(True)
+            self.status.setText("Camera settings saved and verified.")
             parent = self.owner.parent()
             if parent is not None and hasattr(parent, "refresh_camera_feature"):
                 parent.refresh_camera_feature()
         def failed(error):
-            self.save.setEnabled(True)
-            self.status.setText("Unable to save Camera settings: " + str(error))
-        self.owner.run_settings_write("camera-save", lambda: self.owner.s.api.post("/api/settings/feature-config", {"camera":settings}, timeout=5), done, failed)
+            self.saving = False
+            self.set_editable(True)
+            self.status.setText("Unable to verify Camera settings: " + str(error) + " Your selections are retained here.")
+        self.owner.run_settings_write("camera-save", worker, done, failed)
