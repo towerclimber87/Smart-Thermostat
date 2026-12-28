@@ -1,0 +1,50 @@
+IHA Smart Thermostat — 17.32
+December 28, 2026
+Base: 17.31
+
+Photo Frame
+- Optional and disabled by default. Comfort Setup → Features → Photo Frame
+  adds a local feature switch, seconds per photo (5–300), total minutes
+  (0 = continuous, 1–1440 = auto-return), and random order.
+- The existing temporary Web UI has a Features · Photo Frame dialog.
+  Upload multiple files in one selection (up to 60 stored images), check
+  progress and individual errors, view names/storage usage, delete photos,
+  and save feature settings. Existing same-origin LAN/session-token checks
+  protect these endpoints, and the local touchscreen settings write is
+  loopback-only.
+- Resize to at most 1280 × 800 on the browser before upload. The backend
+  accepts only bounded JPEG input, verifies dimensions, recompresses to at
+  most 400 KiB, strips image metadata, assigns random storage IDs and uses
+  atomic disk writes. Max image storage 23.44 MiB for 60 photos. Browser
+  supports formats it can decode (typically JPEG, PNG and WebP; HEIC varies).
+- The photo icon appears to the right of the sleep moon on the thermostat
+  home screen when enabled; the fan/Intimacy Hold/moon area shifts left.
+  Compact spacing on narrow screens or a six-mode Babysitter rail preserves
+  separate touch targets. When disabled, the original layout is restored.
+- Tap the photo icon for a black-backed, aspect-ratio-preserving full-screen
+  slideshow. Tap anywhere to exit. Sequential order uses upload order;
+  random order shuffles each complete cycle without immediate repeats.
+  Only the current image is retained in memory; timers stop when closed.
+  The slide show does not change HVAC control or Home Assistant settings.
+- Inactivity/motion auto-sleep and media auto-navigation pause while the
+  slideshow is active. Explicit HA sleep, alarm pending/triggered, HVAC safety,
+  thermal protection, assistant overlay and navigation lock take priority.
+  Any photo library or setting change stops a running slideshow so that stale
+  or deleted photos are not displayed; tap the icon to restart.
+- Settings and images are device-specific under data/photo-frame/ and are
+  retained by the existing safe updater. They are separate from the JSON
+  settings backup and are not synchronized with peers. Back up this directory
+  separately if needed. Disabling does not remove photos.
+- Added python3-pil to the native installer dependency list. Run the standard
+  native installer once if applying this patch manually rather than using
+  the normal update process.
+
+Deployment / validation
+- Changed files only, relative to application root; no device data or caches.
+- Tests cover 60-photo limit, bounds, metadata removal, persistence, shuffled
+  order, web authorization, deletion, playback timers, tap-to-exit, feature
+  visibility and layouts at 1000–1280 px including original theme and six
+  thermostat modes. Python compilation and web JavaScript parse checks.
+- No physical Raspberry Pi, actual HA instance or actual browser upload was
+  exercised in this environment. Test on one thermostat before wider rollout.
+  All 150 automated tests passed (143 existing + 7 new).

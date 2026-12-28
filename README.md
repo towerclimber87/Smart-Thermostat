@@ -37,6 +37,34 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
+## Photo Frame (17.32)
+
+Photo Frame is optional and disabled on existing installations. Open the temporary
+Web UI and choose **Features · Photo Frame**. Select up to 60 image files at once
+and tap **Upload Selected Photos**. The browser decodes and resizes one image
+at a time; JPEG, PNG and WebP are generally supported (HEIC requires browser
+support). The panel validates and re-encodes JPEGs, strips metadata, and limits
+each stored file to 1280 × 800 and 400 KiB. Portrait photos keep their aspect ratio.
+
+Check **Enable Photo Frame** and save. The icon appears to the right of the sleep
+moon on the thermostat home screen. Configure **Seconds per photo** (5–300,
+default 15), **Total minutes** (0 = continuous, default 0, maximum 1440) and
+**Random photo order** (default on). Random mode shows every photo once per
+shuffled cycle without repeating the last photo at the cycle boundary. Settings
+also appear in **Comfort Setup → Features → Photo Frame**. Tap anywhere on
+the slideshow to return to the thermostat; existing HVAC logic keeps running.
+Automatic inactivity/motion sleep and media auto-navigation are paused during
+viewing; explicit HA sleep rules, thermal protection, alarm alerts and panel
+lock remain higher priority.
+
+Photos and their settings remain in device-local `data/photo-frame/` and are
+preserved by the existing safe updater. They are not sent to Home Assistant,
+peer thermostats or included in the JSON settings backup. To save a copy of
+the image library, independently back up the photo-frame directory. Disabling
+the feature retains the uploaded photos; delete individual images in the web
+manager. Shut down the temporary Web UI after uploading, as usual, to resume
+normal HA actions.
+
 ## Live Web UI (17.31)
 
 The temporary Web UI now mirrors the actual native touchscreen, rather than

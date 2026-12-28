@@ -32,13 +32,16 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import request, error
-from urllib.parse import parse_qs, urlparse, urlunparse
+from urllib.parse import parse_qs, urlparse, urlunparse, unquote
 import web_mirror
 import excel_config
+import photo_frame
 
 ROOT = Path(__file__).resolve().parent
 PUBLIC = ROOT / "public"
 DATA_DIR = ROOT / "data"
+_PHOTO_STORE = photo_frame.PhotoStore(DATA_DIR / "photo-frame")
+_PHOTO_UPLOAD_LOCK = threading.Lock()
 VERSION_FILE = ROOT / "VERSION"
 # High-churn runtime artifacts belong in RAM, not beside the persistent config.
 # systemd overrides RUNTIME_DIR to /run; /dev/shm is used for self-update state
@@ -5802,10 +5805,57 @@ def _web_excel_post(handler, apply):
     return _json(handler, 200 if result.get("ok") else 400, result)
 
 
+def _photo_frame_payload():
+    return {"ok": True, **_PHOTO_STORE.snapshot(), "maxPhotos": photo_frame.MAX_PHOTOS}
+
+
+def _photo_frame_web_post(handler, path):
+    if not _mirror_authorized(handler, touch=True):
+        return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
+    uploading = path.endswith("/upload")
+    if uploading and not _PHOTO_UPLOAD_LOCK.acquire(blocking=False):
+        return _json(handler, 429, {"ok": False, "error": "Another photo is being processed. Try again."})
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+        limit = photo_frame.MAX_UPLOAD if uploading else 4096
+        expected_type = "image/jpeg" if uploading else "application/json"
+        if handler.headers.get_content_type() != expected_type or not 0 < length <= limit:
+            raise ValueError("Invalid request or photo size")
+        handler.connection.settimeout(15)
+        raw = handler.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("Incomplete upload")
+        if not _mirror_authorized(handler, touch=True):
+            return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
+        if uploading:
+            value = _PHOTO_STORE.add(unquote(handler.headers.get("X-Photo-Name", "Photo")), raw)
+        else:
+            payload = json.loads(raw)
+            if path.endswith("/settings"):
+                value = _PHOTO_STORE.save_settings(payload)
+            elif path.endswith("/delete"):
+                value = _PHOTO_STORE.remove(payload.get("id") if isinstance(payload, dict) else None)
+            else:
+                return _json(handler, 404, {"ok": False})
+        return _json(handler, 200, {"ok": True, **value, "maxPhotos": photo_frame.MAX_PHOTOS})
+    except (ValueError, TypeError, OSError, KeyError) as exc:
+        return _json(handler, 400, {"ok": False, "error": str(exc)})
+    except ImportError:
+        return _json(handler, 503, {"ok": False, "error": "Photo processing requires python3-pil. Run the native installer."})
+    finally:
+        if uploading:
+            _PHOTO_UPLOAD_LOCK.release()
+
+
 def _web_mirror_get(handler, path):
     if not _mirror_authorized(handler):
         return _json(handler, 403, {"ok": False, "error": "Web UI is closed or this session has expired."})
     port = getattr(handler.server, "server_address", (None, None))[1]
+    if path == "/api/web-mirror/photo-frame":
+        try:
+            return _json(handler, 200, _photo_frame_payload())
+        except (ValueError, OSError, KeyError):
+            return _json(handler, 503, {"ok": False, "error": "Photo library is unavailable."})
     if path == "/api/web-mirror/status":
         return _json(handler, 200, {"ok": True, **_mirror_summary(port)})
     if path == "/api/web-mirror/excel/download":
@@ -5895,6 +5945,8 @@ def _web_mirror_restore(handler, payload):
 def _web_mirror_post(handler, path):
     if not _mirror_authorized(handler):
         return _json(handler, 403, {"ok": False, "error": "Web UI is closed or this session has expired."})
+    if path in {"/api/web-mirror/photo-frame/upload", "/api/web-mirror/photo-frame/settings", "/api/web-mirror/photo-frame/delete"}:
+        return _photo_frame_web_post(handler, path)
     if path in {"/api/web-mirror/excel/preview", "/api/web-mirror/excel/apply"}:
         return _web_excel_post(handler, path.endswith("/apply"))
     if path not in {"/api/web-mirror/pointer", "/api/web-mirror/restore", "/api/web-mirror/close"}:
@@ -17714,6 +17766,18 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path.startswith("/api/web-mirror/"):
             return _web_mirror_post(self, path)
+        if path == "/api/photo-frame/settings":
+            if not _request_client_is_loopback(self):
+                return _json(self, 403, {"ok": False, "error": "Photo frame settings are local-only."})
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_content_type() != "application/json" or not 0 < length <= 4096:
+                    raise ValueError("Invalid request")
+                self.connection.settimeout(5)
+                value = _PHOTO_STORE.save_settings(json.loads(self.rfile.read(length)))
+                return _json(self, 200, {"ok": True, **value})
+            except (ValueError, TypeError, OSError, KeyError) as exc:
+                return _json(self, 400, {"ok": False, "error": str(exc)})
         if path in {"/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-import"} and not _web_portal_local_request(self):
             return _json(self, 403, {"ok": False, "error": "Web UI is available only on the local network."})
         if path not in {"/api/house/panel", "/api/security/settings/verify", "/api/config/alarm", "/api/config", "/api/thermostat/status", "/api/thermostat/control", "/api/thermostat/run-schedule", "/api/system/fetch-update", "/api/system/reboot", "/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-export-usb", "/api/system/config-import", "/api/system/config-import-usb", "/api/hardware/relay", "/api/hardware/rgb", "/api/hardware/release", "/api/hardware/motion", "/api/hardware/temperature-sensors", "/api/screen/lock-status", "/api/screen/lock-control", "/api/ha/covers", "/api/ha/cover/action", "/api/ha/cover/states", "/api/ha/entities", "/api/ha/entity/state", "/api/ha/device-lockout/action", "/api/ha/alexa-lockout/devices", "/api/ha/weather/state", "/api/ha/media_players", "/api/ha/media/action", "/api/ha/media/group", "/api/ha/media/states", "/api/ha/audio/controls", "/api/ha/audio/control_states", "/api/ha/audio/control/action", "/api/ha/audio/switch_states", "/api/ha/audio/switch/action", "/api/ha/alarm/states", "/api/ha/alarm/action", "/api/ha/binary_sensor/states", "/api/ha/light/states", "/api/ha/light/action", "/api/ha/room/states", "/api/ha/room/action", "/api/device-internet/config", "/api/device-internet/config/sync", "/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync", "/api/sync/thermostats", "/api/sync/apply", "/api/house-sync/apply", "/api/sync/dispatch", "/api/sync/arm", "/api/assistant/process", "/api/assistant/playback", "/api/assistant/config", "/api/assistant/knowledge", "/api/settings/web", "/api/settings/feature-config", "/api/settings/web/room", "/api/settings/house-sync", "/api/ha/connection"}:

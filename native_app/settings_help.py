@@ -25,12 +25,18 @@ GROUPS = {
     "features": (
         "Features",
         "Optional smart-home and family features.",
-        ("Kid Mode", "Family Center Application", "Jarvis", "Intimacy Hold", "Volume Lock"),
+        ("Kid Mode", "Family Center Application", "Jarvis", "Intimacy Hold", "Volume Lock", "Photo Frame"),
     ),
 }
 
 # UI title, short description, and explanatory popup. Stable IDs are unchanged.
 SECTIONS = {
+    "Photo Frame": (
+        "Photo Frame", "Display your photos as a fullscreen slideshow.",
+        "Enable the feature to show a photo icon beside the sleep moon. Upload up to 60 photos using the Web UI. "
+        "Set seconds per photo, optional total duration and random order. Tap anywhere to exit. "
+        "Sleep rules, alarm alerts, thermal protection and screen lock take priority."
+    ),
     "Home Assistant Connection": (
         "Connection", "Enter the server address and long-lived access token.",
         "Connect this panel to your Home Assistant server. Test Connection verifies the address and token "

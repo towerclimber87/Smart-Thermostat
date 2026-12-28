@@ -1,0 +1,209 @@
+"""Device-local photo storage, web authorization and Qt slideshow regression checks."""
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from PIL import Image
+
+import photo_frame
+import server
+from test_web_mirror import handler
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "native_app"))
+
+
+def jpeg(w=1280, h=800, color="red"):
+    out = io.BytesIO()
+    Image.new("RGB", (w,h), color).save(out, "JPEG")
+    return out.getvalue()
+
+
+class PhotoStorageTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.store = photo_frame.PhotoStore(Path(root.name) / "photos")
+
+    def test_default_does_not_write_and_settings_persist(self):
+        snapshot = self.store.snapshot()
+        self.assertFalse(snapshot["settings"]["enabled"])
+        self.assertFalse(self.store.directory.exists())
+        settings = dict(snapshot["settings"], enabled=True, durationMinutes=10, intervalSeconds=22)
+        saved = self.store.save_settings(settings)
+        other = photo_frame.PhotoStore(self.store.directory)
+        self.assertEqual(other.snapshot(), saved)
+        mtime = self.store.manifest.stat().st_mtime_ns
+        self.assertEqual(self.store.save_settings(settings), saved)
+        self.assertEqual(self.store.manifest.stat().st_mtime_ns, mtime)
+        for bad in (dict(settings, enabled=1), dict(settings, intervalSeconds=0), dict(settings, durationMinutes=-1)):
+            with self.assertRaises(ValueError):
+                self.store.save_settings(bad)
+
+    def test_compression_cap_and_path_safety(self):
+        record = self.store.add("../../holiday.jpg", jpeg(1600,1000))
+        photo = record["photos"][0]
+        self.assertEqual(photo["name"], "holiday.jpg")
+        path = self.store.path_for(photo["id"])
+        self.assertLessEqual(path.stat().st_size, photo_frame.MAX_STORED)
+        with Image.open(path) as resized:
+            self.assertEqual(resized.size, (1280,800))
+            self.assertFalse(resized.getexif())
+        for payload in (b"not an image", jpeg(3000,1500)):
+            with self.assertRaises(ValueError):
+                self.store.add("bad.jpg", payload)
+        with self.assertRaises(ValueError):
+            self.store.remove("../manifest.json")
+        self.store.remove(photo["id"])
+        self.assertFalse(path.exists())
+        self.assertEqual(self.store.snapshot()["photos"], [])
+
+    def test_limit_and_cache_invalidation(self):
+        reader = photo_frame.PhotoStore(self.store.directory)
+        self.assertEqual(reader.snapshot()["photos"], [])
+        tiny = jpeg(20,20)
+        for i in range(60):
+            self.store.add(f"{i}.jpg", tiny)
+        self.assertEqual(len(reader.snapshot()["photos"]),60)
+        with self.assertRaisesRegex(ValueError, "full"):
+            self.store.add("extra.jpg",tiny)
+        old = reader.snapshot()
+        self.store.remove(old["photos"][0]["id"])
+        self.assertEqual(len(reader.snapshot()["photos"]),59)
+
+    def test_shuffle_is_a_permutation_and_no_immediate_repeat(self):
+        values=["a","b","c","d"]
+        for _ in range(30):
+            order=photo_frame.shuffled_cycle(values,True,"a")
+            self.assertCountEqual(order,values)
+            self.assertNotEqual(order[0],"a")
+        self.assertEqual(photo_frame.shuffled_cycle(values,False),values)
+
+    def test_web_endpoints_use_existing_portal_token_and_bounds(self):
+        attrs={"_CONFIG_WEB_PORTAL_ENABLED_UNTIL":0.0,"_CONFIG_WEB_PORTAL_STARTED_AT":0.0,
+               "_CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT":0.0,"_CONFIG_WEB_PORTAL_TOKEN":"","_PHOTO_STORE":self.store}
+        with patch.multiple(server,**attrs):
+            server._config_web_portal_activate()
+            token=server._CONFIG_WEB_PORTAL_TOKEN
+            bad=handler("wrong")
+            server._web_mirror_get(bad,"/api/web-mirror/photo-frame")
+            bad.send_response.assert_called_once_with(403)
+            bad=handler("wrong")
+            server._web_mirror_post(bad,"/api/web-mirror/photo-frame/upload")
+            bad.send_response.assert_called_once_with(403)
+            h=handler(token)
+            raw=jpeg(80,50);h.rfile=io.BytesIO(raw)
+            h.headers.replace_header("Content-Type","image/jpeg")
+            h.headers.replace_header("Content-Length",str(len(raw)))
+            h.headers["X-Photo-Name"]="Family%20photo.jpg"
+            server._web_mirror_post(h,"/api/web-mirror/photo-frame/upload")
+            h.send_response.assert_called_once_with(200)
+            record=json.loads(h.wfile.getvalue())
+            self.assertEqual(record["photos"][0]["name"],"Family photo.jpg")
+            h=handler(token,payload={"id":record["photos"][0]["id"]})
+            server._web_mirror_post(h,"/api/web-mirror/photo-frame/delete")
+            h.send_response.assert_called_once_with(200)
+            self.assertEqual(json.loads(h.wfile.getvalue())["photos"],[])
+            self.assertEqual(self.store.snapshot()["photos"],[])
+
+
+class PhotoUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PyQt5.QtWidgets import QApplication
+        cls.app=QApplication.instance() or QApplication([])
+
+    def test_playback_and_tap_to_exit(self):
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtTest import QTest
+        from PyQt5.QtWidgets import QWidget
+        from photo_frame_ui import PhotoFrameOverlay
+        with tempfile.TemporaryDirectory() as root:
+            store=photo_frame.PhotoStore(root)
+            store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True,shuffle=False,durationMinutes=1))
+            store.add("red.jpg",jpeg(80,50,"red"))
+            record=store.add("blue.jpg",jpeg(50,80,"blue"))
+            parent=QWidget();parent.resize(1280,800);parent.show()
+            overlay=PhotoFrameOverlay(store,parent);overlay.setGeometry(parent.rect())
+            overlay.finished.connect(overlay.stop)
+            self.assertTrue(overlay.start(record))
+            self.assertEqual(overlay._previous,record["photos"][0]["id"])
+            self.assertTrue(overlay._slide_timer.isActive())
+            self.assertTrue(overlay._duration_timer.isActive())
+            overlay._advance()
+            self.assertEqual(overlay._previous,record["photos"][1]["id"])
+            self.assertFalse(overlay.grab().isNull())
+            QTest.mouseClick(overlay,Qt.LeftButton)
+            self.assertFalse(overlay.active())
+            self.assertTrue(overlay._pixmap.isNull())
+            self.assertFalse(overlay._slide_timer.isActive())
+            self.assertFalse(overlay._duration_timer.isActive())
+            parent.close()
+
+    def test_main_screen_photo_control_layout_and_feature_disabled(self):
+        from contextlib import ExitStack
+        from PyQt5.QtCore import QPoint,QTimer,QCoreApplication,QEvent
+        from PyQt5.QtTest import QTest
+        import main
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            store=photo_frame.PhotoStore(root)
+            stack.enter_context(patch.object(main,"PHOTO_STORE",store))
+            for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state",
+                         "poll_visible_page_now","refresh_alarm_state","update_sync_button_state","_ui_stall_watchdog","run_async"):
+                stack.enter_context(patch.object(main.MainWindow,name,lambda *a,**k:None))
+            stack.enter_context(patch.object(main.MainWindow,"read_screen_brightness_percent",lambda *a:100))
+            stack.enter_context(patch.object(main.Page,"run_async",lambda *a,**k:None))
+            window=main.MainWindow()
+            try:
+                for owner in (window,*window.pages.values()):
+                    for value in vars(owner).values():
+                        if isinstance(value,QTimer):value.stop()
+                window.header.clock.stop()
+                window.s.thermostat={"currentTemp":70,"targetTemp":72,"mode":"cool","fan":"auto","intimacyHoldEnabled":True}
+                window.resize(1280,800);window.show();window.sync_visible_page("Thermostat");self.app.processEvents()
+                window.position_sleep_controls();self.assertFalse(window.photo_frame_button.isVisible())
+                store.add("red.jpg",jpeg(90,60))
+                store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True))
+                window.refresh_photo_frame()
+                for width,height in ((1280,800),(1150,720),(1024,620),(1000,620)):
+                    window.resize(width,height);self.app.processEvents()
+                    window.position_sleep_controls();self.app.processEvents()
+                    self.assertTrue(window.photo_frame_button.isVisible())
+                    def left(button):return button.mapTo(window,QPoint(0,0)).x()
+                    def right(button):return left(button)+button.width()
+                    self.assertLess(right(window.sleep_button),left(window.photo_frame_button))
+                    self.assertLess(right(window.intimacy_button),left(window.sleep_button))
+                    self.assertLess(right(window.pages["Thermostat"].fan_status_button),left(window.intimacy_button))
+                    self.assertLess(right(window.pages["Thermostat"].mode_rail),left(window.pages["Thermostat"].fan_status_button))
+                import time
+                window.s.thermostat["presenceHomeOverride"]={"active":True,"reason":"babysitter","expiresAt":int(time.time()*1000)+60000}
+                window.sync_visible_page("Thermostat")
+                window.position_sleep_controls();self.app.processEvents()
+                self.assertTrue(window.pages["Thermostat"].mode_buttons["babysitter"].isVisible())
+                self.assertLess(right(window.pages["Thermostat"].mode_rail),left(window.pages["Thermostat"].fan_status_button))
+                for width,height in ((1280,800),(1000,620)):
+                    window.resize(width,height);window.position_sleep_controls();self.app.processEvents()
+                    self.assertLess(right(window.pages["Thermostat"].mode_rail),left(window.pages["Thermostat"].fan_status_button))
+                    self.assertLess(right(window.pages["Thermostat"].fan_status_button),left(window.intimacy_button))
+                window.s.config["display"]={"theme":"original"}
+                window.apply_display_theme()
+                window.position_sleep_controls();self.app.processEvents()
+                self.assertLess(right(window.pages["Thermostat"].mode_rail),left(window.pages["Thermostat"].fan_status_button))
+                self.assertLess(right(window.intimacy_button),left(window.sleep_button))
+                window.photo_frame_button.click();self.app.processEvents()
+                self.assertTrue(window.photo_frame_active())
+                window.close_photo_frame()
+                self.assertFalse(window.photo_frame_active())
+                store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=False))
+                window.refresh_photo_frame()
+                self.assertFalse(window.photo_frame_button.isVisible())
+            finally:
+                main.set_ui_theme("glass")
+                self.app.removeEventFilter(window)
+                window.close();window.deleteLater()
+                QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+                self.app.processEvents()

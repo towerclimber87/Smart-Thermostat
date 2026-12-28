@@ -22,6 +22,7 @@ from typing import Any, Callable
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
 sys.path.insert(0, str(APP_DIR))
+sys.path.insert(1, str(ROOT_DIR))
 
 _RUNTIME_CRASH_LOG_HANDLE = None
 
@@ -132,12 +133,17 @@ from PyQt5.QtWidgets import (
     QScroller,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from api import ApiClient, ApiError
+from photo_frame import PhotoStore, DEFAULT_SETTINGS
+from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay
+
+PHOTO_STORE = PhotoStore(ROOT_DIR / "data" / "photo-frame")
 
 WEB_MAINTENANCE_MESSAGE = "Home Assistant actions paused. Shut Down Web UI to resume normal operation."
 from hardware_info import HardwareInformationDialog
@@ -8435,6 +8441,7 @@ class ThermostatScreen(Page):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
         label = QLabel("FAN")
+        self.fan_caption = label
         label.setFont(font(8, QFont.Black, 15))
         label.setStyleSheet("color:#9ca6bb; background:transparent; border:0;")
         self.fan_status_button = RoundButton("Auto", active=False, min_h=38)
@@ -17370,7 +17377,7 @@ class SettingsDialog(QDialog):
         panel.show()
         root.addWidget(content_scroll, 1)
 
-        footer = QLabel("Return to Comfort Setup and tap Save Settings to apply pending changes.")
+        footer = QLabel("Use Save Photo Frame Settings above to apply changes." if title == "Photo Frame" else "Return to Comfort Setup and tap Save Settings to apply pending changes.")
         footer.setWordWrap(True)
         footer.setFont(font(8, QFont.Bold))
         footer.setStyleSheet("color:#8fa5c2; background:transparent; border:0; padding:2px 4px 0 4px;")
@@ -17385,6 +17392,8 @@ class SettingsDialog(QDialog):
             except Exception:
                 pass
 
+        if title == "Photo Frame":
+            self.refresh_photo_frame_settings()
         if title == "Internal / External Sources":
             self.source_temp_refresh_timer.start()
             QTimer.singleShot(25, lambda: self.refresh_source_temp_sensors(force=True))
@@ -17579,6 +17588,41 @@ class SettingsDialog(QDialog):
                     QMessageBox.warning(self, "Device Lockout", str(error))
             self.run_settings_write("device-lockout-save", lambda: self.s.api.post("/api/settings/feature-config", {"deviceLockout": entities}, timeout=5.0), done, failed)
         self._show_direct_picker(dlg, "Device Lockout", category, apply)
+
+    def refresh_photo_frame_settings(self):
+        try:
+            data = PHOTO_STORE.snapshot()
+            settings = data["settings"]
+            self.photo_frame_enabled.setChecked(settings["enabled"])
+            self.photo_frame_shuffle.setChecked(settings["shuffle"])
+            self.photo_frame_interval.setValue(settings["intervalSeconds"])
+            self.photo_frame_duration.setValue(settings["durationMinutes"])
+            self.photo_frame_count.setText(f'{len(data["photos"])} of 60 photos stored. Use Web UI → Features · Photo Frame to upload or delete photos.')
+        except Exception:
+            self.photo_frame_count.setText("Photo library could not be read.")
+
+    def save_photo_frame_settings(self):
+        if self._settings_write_jobs:
+            return
+        settings = {"enabled": self.photo_frame_enabled.isChecked(),
+                    "shuffle": self.photo_frame_shuffle.isChecked(),
+                    "intervalSeconds": self.photo_frame_interval.value(),
+                    "durationMinutes": self.photo_frame_duration.value()}
+        self.photo_frame_save.setEnabled(False)
+
+        def done(_result):
+            self.photo_frame_save.setEnabled(True)
+            self.refresh_photo_frame_settings()
+            self.photo_frame_count.setText("Photo Frame settings saved. " + self.photo_frame_count.text())
+            parent = self.parent()
+            if parent is not None and hasattr(parent, "refresh_photo_frame"):
+                parent.refresh_photo_frame()
+
+        def failed(error):
+            self.photo_frame_save.setEnabled(True)
+            self.photo_frame_count.setText("Unable to save: " + str(error))
+
+        self.run_settings_write("photo-frame", lambda: self.s.api.post("/api/photo-frame/settings", settings), done, failed)
 
     def refresh_volume_lock_feature(self):
         enabled = audio_volume_lock_config(self.s.config)["featureEnabled"]
@@ -19605,6 +19649,38 @@ class SettingsDialog(QDialog):
         volume_feature.layout().addWidget(self.volume_feature_settings)
         self.refresh_volume_lock_feature()
 
+        photo = self.add_section("Photo Frame", -1, 0, 1, 4)
+        self.photo_frame_enabled = QCheckBox("Enable Photo Frame")
+        self.photo_frame_shuffle = QCheckBox("Random photo order")
+        photo.layout().addWidget(self.photo_frame_enabled)
+        photo.layout().addWidget(self.photo_frame_shuffle)
+        for label, minimum, maximum, attr in (
+            ("Seconds per photo", 5, 300, "photo_frame_interval"),
+            ("Total minutes (0 = continuous)", 0, 1440, "photo_frame_duration"),
+        ):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label), 1)
+            control = QSpinBox()
+            control.setRange(minimum, maximum)
+            control.setMinimumSize(160, 52)
+            control.setStyleSheet("QSpinBox { font-size:22px; color:white; background:#13263b; padding:8px; } QSpinBox::up-button,QSpinBox::down-button { width:46px; }")
+            setattr(self, attr, control)
+            minus = RoundButton("−", min_h=48)
+            plus = RoundButton("+", min_h=48)
+            minus.clicked.connect(control.stepDown)
+            plus.clicked.connect(control.stepUp)
+            row.addWidget(minus)
+            row.addWidget(control)
+            row.addWidget(plus)
+            photo.layout().addLayout(row)
+        self.photo_frame_count = QLabel("")
+        self.photo_frame_count.setWordWrap(True)
+        photo.layout().addWidget(self.photo_frame_count)
+        self.photo_frame_save = RoundButton("Save Photo Frame Settings", active=True, min_h=46)
+        self.photo_frame_save.clicked.connect(self.save_photo_frame_settings)
+        photo.layout().addWidget(self.photo_frame_save)
+        self.refresh_photo_frame_settings()
+
         auto_home = self.add_section("Auto Away / Home", 0, 0, 1, 2)
         auto_grid = self.section_grid(auto_home, 2)
         self.add_section_value(auto_grid, "awayHeat", "Away heating target", t.get("awayHeat", 55), 0, 0, 40, 75)
@@ -21422,6 +21498,12 @@ class MainWindow(Background):
         self.assistant_overlay = AssistantOverlay(self)
         self._assistant_status_running = False
         self.sleep_button = SleepButton(self)
+        self.photo_frame_button = PhotoFrameButton(self)
+        self.photo_frame_button.hide()
+        self.photo_frame_button.clicked.connect(self.open_photo_frame)
+        self.photo_frame_overlay = PhotoFrameOverlay(PHOTO_STORE, self)
+        self.photo_frame_overlay.finished.connect(self.close_photo_frame)
+        self._photo_snapshot = {"settings": dict(DEFAULT_SETTINGS), "photos": [], "revision": ""}
         self.sleep_button.clicked.connect(lambda: self.enter_display_sleep(manual=True))
         self.sync_button = SyncButton(self)
         self.sync_button.clicked.connect(self.toggle_sync_mode)
@@ -21745,6 +21827,57 @@ class MainWindow(Background):
         if self.toast.isVisible():
             self.toast.move((self.width() - self.toast.width()) // 2, self.height() - self.toast.height() - 28)
 
+    def photo_frame_active(self):
+        return hasattr(self, "photo_frame_overlay") and self.photo_frame_overlay.active()
+
+    def photo_frame_interrupted(self):
+        thermostat = self.s.thermostat or {}
+        outputs = thermostat.get("outputs") or {}
+        safety = str(thermostat.get("safetyMode") or outputs.get("safetyMode") or "").lower()
+        alarm = str(self.s.live_alarm_entity().get("state") or "").lower()
+        return (self.navigation_locked or self._display_sleeping or self._thermal_protection_active
+                or getattr(self, "_web_restore_in_progress", False)
+                or self.assistant_overlay.is_active() or safety in {"heat", "cool"}
+                or alarm in {"pending", "triggered"} or self.modal_interaction_active())
+
+    def refresh_photo_frame(self):
+        if not hasattr(self, "photo_frame_overlay"):
+            return
+        try:
+            data = PHOTO_STORE.snapshot()
+        except Exception:
+            data = {"settings": dict(DEFAULT_SETTINGS), "photos": [], "revision": ""}
+        changed = data != self._photo_snapshot
+        self._photo_snapshot = data
+        if self.photo_frame_active() and (not self.photo_frame_overlay.matches(data) or self.photo_frame_interrupted()):
+            self.close_photo_frame()
+        if changed:
+            self.position_sleep_controls()
+
+    def open_photo_frame(self):
+        self.refresh_photo_frame()
+        if self.photo_frame_interrupted() or not self._photo_snapshot["settings"]["enabled"]:
+            return
+        if not self._photo_snapshot["photos"]:
+            self.toast.show_message("Upload photos in the Web UI → Features · Photo Frame")
+            return
+        self.photo_frame_overlay.setGeometry(self.rect())
+        if not self.photo_frame_overlay.start(self._photo_snapshot):
+            self.toast.show_message("No readable photos. Check the photo library.")
+            return
+        self.toast.hide()
+        self.position_sleep_controls()
+
+    def close_photo_frame(self):
+        if not self.photo_frame_active():
+            return
+        self.photo_frame_overlay.stop()
+        now = time.monotonic()
+        self._last_user_activity_at = now
+        self._last_motion_activity_at = now
+        self._display_wake_block_until = max(self._display_wake_block_until, now + 0.3)
+        self.position_sleep_controls()
+
     def position_sleep_controls(self):
         try:
             assistant_active = bool(
@@ -21761,6 +21894,40 @@ class MainWindow(Background):
             margin = 22
             sleep_x = max(0, self.width() - self.sleep_button.width() - margin) if hasattr(self, "sleep_button") else 0
             sleep_y = max(0, self.height() - self.sleep_button.height() - margin) if hasattr(self, "sleep_button") else 0
+            if hasattr(self, "photo_frame_button"):
+                photo_enabled = bool(self._photo_snapshot["settings"]["enabled"])
+                show_photo = (photo_enabled and self.current_name == "Thermostat" and not assistant_active
+                              and not self._display_sleeping and not self._thermal_protection_active)
+                if self.photo_frame_active() and self.photo_frame_interrupted():
+                    self.close_photo_frame()
+                self.photo_frame_overlay.setGeometry(self.rect())
+                self.photo_frame_button.move(sleep_x, sleep_y)
+                self.photo_frame_button.setVisible(show_photo)
+                self.photo_frame_button.setEnabled(not self.navigation_locked)
+                if show_photo:
+                    sleep_x -= self.photo_frame_button.width() + 8
+                    self.photo_frame_button.raise_()
+                page = self.pages.get("Thermostat")
+                if isinstance(page, ThermostatScreen):
+                    right = 48 + (66 if photo_enabled else 0)
+                    if page.fan_lay.contentsMargins().right() != right:
+                        page.fan_lay.setContentsMargins(0, 0, right, 0)
+                    compact_photo_controls = photo_enabled and (self.width() < 1200 or (not page.mode_buttons["babysitter"].isHidden() and self.width() < 1400))
+                    page.fan_caption.setVisible(not compact_photo_controls)
+                    fan_width = 54 if compact_photo_controls else 86
+                    if page.fan_status_button.width() != fan_width:
+                        page.fan_status_button.setFixedWidth(fan_width)
+                    # Keep the six-mode Babysitter rail clear of the additional
+                    # quick button on the smallest supported panels.
+                    for mode, button in page.mode_buttons.items():
+                        usual = 100 if mode == "babysitter" else 94 if mode == "arriving" else 76
+                        compact = 82 if mode == "babysitter" else 72 if mode == "arriving" else 60
+                        width = compact if compact_photo_controls else usual
+                        if button.width() != width:
+                            button.setFixedWidth(width)
+                    spacing = 3 if compact_photo_controls else 12 if original_theme() else 3
+                    if page.mode_rail.layout_bar.spacing() != spacing:
+                        page.mode_rail.layout_bar.setSpacing(spacing)
             if hasattr(self, "sleep_button"):
                 self.sleep_button.move(sleep_x, sleep_y)
                 self.sleep_button.setVisible(not assistant_active and not getattr(self, "_display_sleeping", False))
@@ -21800,6 +21967,8 @@ class MainWindow(Background):
             elif hasattr(self, "sleep_button") and not getattr(self, "_display_sleeping", False):
                 self.sleep_button.raise_()
 
+            if self.photo_frame_active() and not assistant_active and not self._display_sleeping:
+                self.photo_frame_overlay.raise_()
             if getattr(self, "_thermal_protection_active", False) and hasattr(self, "thermal_overlay"):
                 if hasattr(self, "sleep_button"):
                     self.sleep_button.hide()
@@ -22877,6 +23046,8 @@ class MainWindow(Background):
                     self._screen_sleep_rule_owners.clear()
                 self._update_screen_motion_poll_interval()
             return
+        if hasattr(self, "photo_frame_overlay"):
+            self.close_photo_frame()
         self._display_sleep_source = source
         self._screen_sleep_rule_owners.clear()
         self._display_sleeping = True
@@ -23153,6 +23324,8 @@ class MainWindow(Background):
                 self.wake_display_screen(source="motion")
             return
 
+        if self.photo_frame_active():
+            return
         if not bool(settings.get("motionAutoSleepEnabled")):
             return
         if getattr(self, "_display_sleeping", False):
@@ -23167,6 +23340,8 @@ class MainWindow(Background):
 
     def check_display_sleep_idle(self):
         try:
+            if self.photo_frame_active():
+                return
             if getattr(self, "_web_restore_in_progress", False):
                 return
             if getattr(self, "_display_sleeping", False):
@@ -23237,6 +23412,7 @@ class MainWindow(Background):
                 is_playing
                 and not was_playing
                 and self.current_name not in {"Audio", "House"}
+                and not self.photo_frame_active()
                 and audio_auto_navigate_enabled(self.s.config)
                 and not getattr(self, "navigation_locked", False)
                 and QApplication.activeModalWidget() is None
@@ -23275,6 +23451,8 @@ class MainWindow(Background):
         self.pages["House"].populate(peers)
 
     def check_auto_navigation(self):
+        if self.photo_frame_active():
+            return
         if getattr(self, "_web_restore_in_progress", False) or getattr(self.s, "ha_actions_paused", False):
             return
         if self.current_name == "House":
@@ -23329,6 +23507,8 @@ class MainWindow(Background):
     def set_page(self, name: str, force: bool = False):
         if name not in self.pages:
             return
+        if self.photo_frame_active() and name != self.current_name:
+            self.close_photo_frame()
         if name == "House" and self.current_name == "House" and not self.navigation_locked:
             self.pages["House"].show_list()
             return
@@ -23559,6 +23739,9 @@ class MainWindow(Background):
         else:
             self.security_lock_active = False
         self.header.set_locked(self.navigation_locked, self.security_lock_active)
+        if self.navigation_locked:
+            self.close_photo_frame()
+        self.photo_frame_button.setEnabled(not self.navigation_locked)
         self.sleep_button.setEnabled(not self.navigation_locked)
         self.sync_button.setEnabled(not self.navigation_locked)
         self.intimacy_button.setEnabled(not self.navigation_locked)
@@ -23725,6 +23908,8 @@ class MainWindow(Background):
             if isinstance(page, ThermostatScreen):
                 page.restore_alarm_card_from_cache()
             return
+        if str(fresh.get("state") or "").lower() in {"pending", "triggered"}:
+            self.close_photo_frame()
         if self.background_interaction_busy():
             self._interaction_runtime_sync_pending = True
             return
@@ -24134,6 +24319,7 @@ class MainWindow(Background):
             p.sync(self.s.config, self.s.thermostat)
 
     def poll(self):
+        self.refresh_photo_frame()
         if getattr(self, "_web_restore_in_progress", False):
             return
         try:

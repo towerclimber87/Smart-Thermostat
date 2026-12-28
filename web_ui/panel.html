@@ -48,6 +48,14 @@ button:focus-visible, a:focus-visible, #panel-image:focus-visible { outline:2px 
 .screen-shell:fullscreen #panel-image.wide { width:100vw; height:auto; }
 .screen-shell:fullscreen #panel-image.tall { width:auto; height:calc(100vh - 86px); }
 #exit-fullscreen { flex:none; margin:6px 0; min-height:42px; }
+.photo-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.photo-fields label { display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-weight:700; }
+.photo-fields input[type=number] { width:100px; color:inherit; background:#122023; font:inherit; border:1px solid #90b7ae77; border-radius:8px; padding:8px; }
+#photo-list { max-height:28vh; overflow:auto; padding:0; list-style:none; }
+#photo-list li { display:flex; align-items:center; gap:10px; border-bottom:1px solid #90b7ae44; padding:6px 0; }
+#photo-list li span { flex:1; overflow-wrap:anywhere; min-width:0; }
+#photo-list button { min-height:34px; padding:6px 12px; }
+@media(max-width:520px) { .photo-fields { grid-template-columns:1fr; } }
 .excel-fields { display:grid; gap:10px; }
 .excel-fields label { font-weight:700; display:block; }
 .excel-fields input[type=password] { width:100%; max-width:210px; padding:12px; font:inherit; color:inherit; border:1px solid #90b7ae77; border-radius:10px; background:#122023; }
@@ -97,6 +105,7 @@ body.original button:not(.danger):hover { background:#294e75; }
   <div class="portal-controls">
     <button id="download-excel" type="button" class="secondary" hidden>Download Excel</button>
     <button id="upload-excel" type="button" class="secondary" hidden>Upload Excel</button>
+    <button id="photo-features" class="secondary" type="button">Features · Photo Frame</button>
     <button id="fullscreen" class="secondary" type="button">Full Screen</button>
     <button id="backup-restore" type="button" class="secondary">Backup &amp; Restore</button>
     <button id="shutdown-web-ui" type="button" class="danger">Shut Down Web UI</button>
@@ -129,6 +138,24 @@ body.original button:not(.danger):hover { background:#294e75; }
   <div role="status" class="status" id="backup-status"></div>
   <a class="legacy" id="legacy-settings" href="/config/web-settings">Advanced legacy web settings (including JARVIS configuration)</a>
 </dialog>
+<dialog id="photo-dialog">
+  <div class="dialog-head"><div><h2>Photo Frame</h2><p class="muted">Upload up to 60 photos to this thermostat. Photos are resized and compressed before storage.</p></div><button id="close-photos" class="secondary" type="button">Close</button></div>
+  <div class="photo-fields">
+    <label><input type="checkbox" id="photo-enabled"> Enable Photo Frame</label>
+    <label><input type="checkbox" id="photo-shuffle"> Random photo order</label>
+    <label for="photo-interval">Seconds per photo <input type="number" id="photo-interval" min="5" max="300" step="1" required></label>
+    <label for="photo-duration">Total minutes <input type="number" id="photo-duration" min="0" max="1440" step="1" required></label>
+  </div>
+  <p class="hint">Total minutes: 0 = continuous until tapped to exit. Enabling the feature adds a photo icon to the right of the moon.</p>
+  <button id="save-photo-settings" type="button">Save Photo Frame Settings</button>
+  <hr>
+  <h2>Photo library <span id="photo-count">0 / 60</span></h2>
+  <p class="muted" id="photo-space"></p>
+  <input type="file" id="photo-files" accept="image/*" multiple>
+  <button id="upload-photos" type="button">Upload Selected Photos</button>
+  <ul id="photo-list"></ul>
+  <div id="photo-status" role="status" class="status"></div>
+</dialog>
 <dialog id="excel-dialog">
   <div class="dialog-head"><div><h2 id="excel-title">Upload Excel</h2><p class="muted">Changes are limited to this page. Deleted room and entry rows remove those configurations. No devices are deleted from Home Assistant.</p></div><button id="close-excel" class="secondary" type="button">Close</button></div>
   <div class="excel-fields">
@@ -148,7 +175,9 @@ body.original button:not(.danger):hover { background:#294e75; }
 const boot = JSON.parse(document.getElementById("portal-bootstrap").textContent);
 const $ = id => document.getElementById(id);
 const image = $("panel-image"), shell = $("screen-shell"), backup = $("backup-dialog"), excel = $("excel-dialog");
-const anyDialogOpen = () => backup.open || excel.open;
+const photos = $("photo-dialog");
+const anyDialogOpen = () => backup.open || excel.open || photos.open;
+let photoBusy=false, photoData=null;
 let excelSection = "", excelDialogSection = "", excelPending = null, excelBusy = false;
 let closed = false, lastFrame = -Infinity, interactive = false, currentUrl = "";
 let frameWidth = 0, frameHeight = 0, frameInFlight = false, frameTimer = null;
@@ -191,6 +220,7 @@ function finishSession(message) {
   clearFrame();
   if (backup.open) backup.close();
   if (excel.open) excel.close();
+  if (photos.open) photos.close();
   if (document.fullscreenElement) document.exitFullscreen().catch(()=>{});
   $("portal").hidden = true;
   $("closed").hidden = false;
@@ -424,6 +454,97 @@ $("upload").addEventListener("click",async()=>{
     await refreshSummary();
   } catch(e){backupMessage(e.name==="AbortError"?"Restore response timed out. Check the thermostat before retrying.":e.message||String(e),"bad");}
   finally{restoreBusy=false;$("upload").disabled=false;$("close-backup").disabled=false;$("download").disabled=false;}
+});
+function photoMessage(message,type="") {
+  const el=$("photo-status"); el.textContent=message; el.className="status "+type;
+}
+function photoBusyState(busy) {
+  photoBusy=busy;
+  for(const id of ["close-photos","photo-enabled","photo-shuffle","photo-interval","photo-duration","save-photo-settings","photo-files","upload-photos"])
+    $(id).disabled=busy || (!photoData && id!=="close-photos");
+  for(const b of $("photo-list").querySelectorAll("button")) b.disabled=busy;
+}
+function renderPhotos(data,updateSettings=false) {
+  photoData=data;
+  if(updateSettings){
+    $("photo-enabled").checked=data.settings.enabled;
+    $("photo-shuffle").checked=data.settings.shuffle;
+    $("photo-interval").value=data.settings.intervalSeconds;
+    $("photo-duration").value=data.settings.durationMinutes;
+  }
+  $("photo-count").textContent=data.photos.length+" / "+data.maxPhotos;
+  $("photo-space").textContent=(data.photos.reduce((n,p)=>n+p.bytes,0)/1024/1024).toFixed(2)+" MB stored locally";
+  const list=$("photo-list"); list.replaceChildren();
+  for(const photo of data.photos){
+    const li=document.createElement("li"), name=document.createElement("span"), remove=document.createElement("button");
+    name.textContent=photo.name+" · "+Math.ceil(photo.bytes/1024)+" KB";
+    remove.textContent="Delete"; remove.type="button"; remove.className="danger"; remove.disabled=photoBusy;
+    remove.addEventListener("click",async()=>{
+      if(photoBusy||!confirm("Delete "+photo.name+" from this thermostat?"))return;
+      photoBusyState(true);
+      try { renderPhotos(await post("photo-frame/delete",{id:photo.id})); photoMessage("Photo deleted.","good"); }
+      catch(e){photoMessage(e.message||String(e),"bad");}
+      finally{photoBusyState(false);}
+    });
+    li.append(name,remove); list.append(li);
+  }
+}
+$("photo-features").addEventListener("click",async()=>{
+  cancelGesture(); clearTimeout(frameTimer); photoData=null; $("photo-list").replaceChildren();
+  photos.showModal(); photoBusyState(true); photoMessage("Loading photo library…");
+  try{renderPhotos(await result(await api("photo-frame")),true);photoMessage("");}
+  catch(e){photoMessage(e.message||String(e),"bad");}
+  finally{photoBusyState(false);}
+});
+$("close-photos").addEventListener("click",()=>{if(!photoBusy)photos.close();});
+photos.addEventListener("cancel",e=>{if(photoBusy)e.preventDefault();});
+photos.addEventListener("close",()=>{if(!closed){refreshSummary();scheduleFrame(0);}});
+$("save-photo-settings").addEventListener("click",async()=>{
+  if(photoBusy||!photoData)return;
+  if(!$("photo-interval").reportValidity()||!$("photo-duration").reportValidity())return;
+  const settings={enabled:$("photo-enabled").checked,shuffle:$("photo-shuffle").checked,
+    intervalSeconds:Number($("photo-interval").value),durationMinutes:Number($("photo-duration").value)};
+  photoBusyState(true);
+  try{renderPhotos(await post("photo-frame/settings",settings),true);photoMessage("Photo frame settings saved.","good");}
+  catch(e){photoMessage(e.message||String(e),"bad");}
+  finally{photoBusyState(false);}
+});
+async function resizePhoto(file) {
+  // Decode one file at a time on the computer/phone, not on the Pi.
+  if(!file.size || file.size>40*1024*1024)throw Error("File exceeds the 40 MB input limit.");
+  const url=URL.createObjectURL(file);
+  const img=new Image();
+  try{
+    img.src=url; await img.decode();
+    if(!img.naturalWidth||!img.naturalHeight)throw Error("Invalid photo dimensions.");
+    const scale=Math.min(1,1280/img.naturalWidth,800/img.naturalHeight);
+    const canvas=document.createElement("canvas"); canvas.width=Math.max(1,Math.round(img.naturalWidth*scale)); canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
+    const context=canvas.getContext("2d",{alpha:false}); context.fillStyle="#000";context.fillRect(0,0,canvas.width,canvas.height);
+    context.drawImage(img,0,0,canvas.width,canvas.height);
+    return await new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(Error("Could not encode photo.")),"image/jpeg",0.86));
+  }finally{img.removeAttribute("src");URL.revokeObjectURL(url);}
+}
+$("upload-photos").addEventListener("click",async()=>{
+  if(photoBusy||!photoData)return;
+  const files=Array.from($("photo-files").files);
+  if(!files.length){photoMessage("Choose photos first.","bad");return;}
+  if(files.length>photoData.maxPhotos-photoData.photos.length){photoMessage("Only "+(photoData.maxPhotos-photoData.photos.length)+" more photos can be uploaded. Select fewer files or delete some existing photos.","bad");return;}
+  photoBusyState(true);
+  let success=0;const failures=[];
+  try{
+    for(let i=0;i<files.length&&!closed;i++){
+      const file=files[i];photoMessage("Processing "+(i+1)+" of "+files.length+": "+file.name);
+      try{
+        const blob=await resizePhoto(file);
+        renderPhotos(await result(await api("photo-frame/upload",{method:"POST",headers:{"Content-Type":"image/jpeg","X-Photo-Name":encodeURIComponent(file.name.slice(0,180))},body:blob},30000)));
+        success++;
+      }catch(e){failures.push(file.name+": "+(e.message||String(e)));}
+    }
+    if(!closed){
+      $("photo-files").value="";
+      photoMessage(success+" uploaded."+ (failures.length?" "+failures.length+" failed: "+failures.join(" | "):""),failures.length?"bad":"good");
+    }
+  }finally{photoBusyState(false);}
 });
 function setExcelSection(section) {
   const next=["Blinds","Lights","Room"].includes(section)?section:"";
