@@ -4404,7 +4404,7 @@ class ThermostatNoticeActionPopup(QWidget):
 
 
 class PersonPresenceBadge(QWidget):
-    """Tiny no-box person presence indicator for the main thermostat page."""
+    """Compact theme-aware person presence indicator for the main thermostat page."""
     def __init__(self, name: str, home: bool, parent=None):
         super().__init__(parent)
         self.name = compact_name(name, 12)
@@ -4417,6 +4417,11 @@ class PersonPresenceBadge(QWidget):
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+
+        if not original_theme():
+            self._paint_glass_badge(painter)
+            painter.end()
+            return
 
         icon_color = QColor(40, 235, 130) if self.home else QColor(235, 55, 68)
         glow_color = QColor(icon_color)
@@ -4448,6 +4453,57 @@ class PersonPresenceBadge(QWidget):
         painter.setFont(font(7, QFont.Black))
         name_rect = self.rect().adjusted(0, 41, 0, 0)
         painter.drawText(name_rect, Qt.AlignHCenter | Qt.AlignTop, self.name)
+
+    def _paint_glass_badge(self, painter: QPainter):
+        """Draw the frosted glass tile without changing the 68 x 58 layout."""
+        icon_color = QColor("#54ffc4" if self.home else "#ff667b")
+        cx = self.width() / 2.0
+
+        tile = QRectF(4, 1, self.width() - 8, self.height() - 2)
+        glass = QLinearGradient(tile.topLeft(), tile.bottomRight())
+        glass.setColorAt(0.0, QColor(182, 217, 220, 51))
+        glass.setColorAt(1.0, QColor(9, 26, 32, 140))
+
+        rim = QColor(icon_color)
+        rim.setAlpha(166)
+        painter.setPen(QPen(rim, 0.9))
+        painter.setBrush(QBrush(glass))
+        painter.drawRoundedRect(tile, 14, 14)
+
+        painter.setPen(QPen(QColor(255, 255, 255, 28), 0.6))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(tile.adjusted(3, 3, -3, -3), 11, 11)
+
+        # Solid status-colored profile with a softly tinted shoulder silhouette.
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(icon_color))
+        painter.drawEllipse(QPointF(cx, 17), 7, 7)
+        body_color = QColor(icon_color)
+        body_color.setAlpha(217)
+        painter.setBrush(QBrush(body_color))
+        body = QPainterPath()
+        body.moveTo(cx - 14, 37)
+        body.cubicTo(cx - 14, 22, cx + 14, 22, cx + 14, 37)
+        body.quadTo(cx, 41, cx - 14, 37)
+        body.closeSubpath()
+        painter.drawPath(body)
+
+        # Discrete home/away status light in the upper-right corner of the tile.
+        dot = QPointF(cx + 20, 11)
+        halo = QColor(icon_color)
+        halo.setAlpha(51)
+        painter.setBrush(QBrush(halo))
+        painter.drawEllipse(dot, 4, 4)
+        painter.setBrush(QBrush(icon_color))
+        painter.drawEllipse(dot, 2.5, 2.5)
+
+        # Keep names legible within the narrower glass tile; the tooltip retains
+        # the person's full name and state.
+        painter.setPen(QColor("#edf6ff"))
+        painter.setFont(font(7, QFont.DemiBold))
+        name_rect = QRectF(tile.left() + 3, 40, tile.width() - 6, 15)
+        name = painter.fontMetrics().elidedText(self.name, Qt.ElideRight, int(name_rect.width()))
+        painter.drawText(name_rect, Qt.AlignCenter, name)
 
 
 class PersonPresenceStrip(QWidget):
