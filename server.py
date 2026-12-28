@@ -6185,13 +6185,14 @@ def _photo_sync_once():
         except Exception:
             unavailable.append(name)
     count = len(_PHOTO_STORE.snapshot()["photos"])
-    result = f"Photo sync: {synced}/{len(peers)} panels synchronized; {count} local photos."
+    art_count = len(_PHOTO_STORE.artwork.snapshot()["photos"])
+    result = f"Photo sync: {synced}/{len(peers)} panels synchronized; {count} local photos, {art_count} artworks."
     # Use bounded labels instead of an ambiguous aggregate 'denied'. No
     # credentials, hashes, or private photo information are in diagnostics.
     def names(items):
         return ", ".join(items[:4]) + (f" +{len(items)-4} more" if len(items)>4 else "")
     if conflicts:
-        result += " Combined library exceeds 60; delete photos to resolve."
+        result += " A gallery exceeds 60 images; delete images from that gallery to resolve."
     if denied:
         result += " Settings PIN authentication rejected: " + names(denied) + "."
     if disabled:
@@ -6234,7 +6235,7 @@ def _photo_frame_payload(value=None):
     # Tombstones are internal; no photo or PIN credentials are exposed in status.
     settings = value["settings"]
     return {"ok": True, "settings": settings, "photos": value["photos"], "revision": value["revision"],
-            "maxPhotos": photo_frame.MAX_PHOTOS, "networkShare": _PHOTO_SHARE.status(_photo_share_enabled(settings), _photo_name()),
+            "artwork": _PHOTO_STORE.artwork.snapshot()["photos"], "maxPhotos": photo_frame.MAX_PHOTOS, "networkShare": _PHOTO_SHARE.status(_photo_share_enabled(settings), _photo_name()),
             "syncStatus": _PHOTO_SYNC_STATUS, "syncAuthentication": "automatic-settings-pin"}
 
 
@@ -6320,11 +6321,15 @@ def _photo_frame_web_post(handler, path):
         if not _mirror_authorized(handler, touch=True):
             return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
         if uploading:
-            value = _PHOTO_STORE.add(unquote(handler.headers.get("X-Photo-Name", "Photo")), raw)
+            _PHOTO_STORE.gallery(handler.headers.get("X-Photo-Gallery", "photos")).add(unquote(handler.headers.get("X-Photo-Name", "Photo")), raw)
+            value = _PHOTO_STORE.snapshot()
         else:
             payload = json.loads(raw)
             if path.endswith("/delete"):
-                value = _PHOTO_STORE.remove(payload.get("id") if isinstance(payload, dict) else None)
+                if not isinstance(payload, dict):
+                    raise ValueError("Invalid delete request")
+                _PHOTO_STORE.gallery(payload.get("gallery", "photos")).remove(payload.get("id"))
+                value = _PHOTO_STORE.snapshot()
             else:
                 return _json(handler, 404, {"ok": False})
         if uploading or path.endswith("/delete"):
@@ -18865,6 +18870,10 @@ def main() -> None:
 
     _initialize_motion_hardware()
     _start_thermostat_control_loop()
+    try:
+        _PHOTO_STORE.seed_artwork(Path(__file__).resolve().parent / "artwork")
+    except (OSError, ValueError, ImportError) as exc:
+        print("Artwork initialization failed:", type(exc).__name__, flush=True)
     threading.Thread(target=_photo_share_loop, name="photo-sharing-coordinator", daemon=True).start()
     threading.Thread(target=_photo_sync_loop, name="photo-sync-coordinator", daemon=True).start()
 

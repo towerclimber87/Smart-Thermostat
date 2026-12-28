@@ -95,6 +95,33 @@ class DirectNavigationTests(unittest.TestCase):
         for group in m.SETTINGS_GROUPS:
             self.run_category(group,equal)
 
+    def test_photo_gallery_settings_row_and_selector(self):
+        from PyQt5.QtCore import QPoint
+        panel=next(e["panel"] for e in self.dialog._section_entries if e["title"]=="Photo Frame")
+        errors=[]
+        def inspect():
+            try:
+                dialog=self.dialog._active_section_dialog
+                checks=[self.dialog.photo_frame_enabled,self.dialog.photo_frame_auto_sleep,
+                        self.dialog.photo_frame_shuffle,self.dialog.photo_frame_sync]
+                points=[w.mapToGlobal(QPoint(0,0)) for w in checks]
+                self.assertEqual(len({p.y() for p in points}),1)
+                self.assertEqual(sorted(p.x() for p in points),[p.x() for p in points])
+                for a,b in zip(checks,checks[1:]):
+                    self.assertLess(a.mapToGlobal(QPoint(a.width()-1,0)).x(),b.mapToGlobal(QPoint(0,0)).x())
+                self.assertTrue(self.dialog.photo_frame_network_share.isVisible())
+                self.dialog.photo_frame_gallery.setValue(1)
+                self.assertEqual(self.dialog.photo_frame_gallery.value(),1)
+                dialog.accept()
+            except BaseException as e:
+                errors.append(e)
+                self.dialog._active_section_dialog.reject()
+        with patch.object(self.dialog,"refresh_photo_frame_status"):
+            QTimer.singleShot(30,inspect)
+            self.dialog.open_section_dialog("Photo Frame",panel)
+        if errors:
+            raise errors[0]
+
     def test_direct_cancel_returns_to_category_and_writes_nothing(self):
         before=copy.deepcopy(self.state.config)
         for title, cls in (("Device Lockout",m.DeviceLockoutSelectionDialog),("Person Tracking",m.PeopleSelectionDialog)):

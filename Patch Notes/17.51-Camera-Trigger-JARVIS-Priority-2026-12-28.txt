@@ -1,0 +1,28 @@
+IHA Smart Thermostat 17.51
+December 28, 2026
+
+Camera trigger presentation priority
+- Configured automatic camera triggers continue monitoring while the JARVIS
+  assistant animation is visible; prior edge detection is not reset by JARVIS.
+- A matching event immediately dismisses the JARVIS overlay and opens the
+  selected camera(s), subject to existing touch/modal/safety/security guards.
+- Assistant status updates, including in-flight responses and new requests
+  received during triggered camera playback, cannot obscure that camera view.
+  The overlapping assistant presentation is ignored through completion instead
+  of replayed after timeout or dismissal. New requests then work normally.
+- Camera duration, repeated trigger handling, selected camera layout and return
+  page remain unchanged. Manually browsing Camera retains existing assistant behavior.
+- JARVIS backend command execution and audio playback are not cancelled.
+- Existing screen lock, sleep, thermal, alarm, Kid Mode and Web UI rules remain.
+- Includes all 17.50 photo/artwork, Samba, automatic gallery sync, icons, settings
+  and bundled paintings when deployed directly from 17.49.
+
+Deployment: this combined changed-files archive is relative to the 17.49
+source root; copy over existing files and commit to Development. Use the normal
+safe device update. The updated Samba supervisor is installed by that process.
+
+Validation: 259 unittest cases; 248 passed, 11 skipped (optional Excel
+dependency absent), zero failures. New offscreen Qt regression covers JARVIS
+first/camera first, uninterrupted full-screen camera, repeated status updates,
+timeout, dismissal, ignored request replay, new requests and safety guards.
+Physical panel and live network behavior remain to be verified.

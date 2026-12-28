@@ -381,6 +381,109 @@ class CameraQtTests(unittest.TestCase):
             page.hide();page.deleteLater()
             QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
 
+    def test_camera_trigger_preempts_jarvis_and_suppresses_overlapping_requests(self):
+        with ExitStack() as stack:
+            for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state","poll_visible_page_now",
+                        "refresh_alarm_state","update_sync_button_state","_ui_stall_watchdog","run_async"):
+                stack.enter_context(patch.object(main.MainWindow,name,lambda *a,**k:None))
+            stack.enter_context(patch.object(main.MainWindow,"read_screen_brightness_percent",return_value=100))
+            stack.enter_context(patch.object(main.Page,"run_async",lambda *a,**k:None))
+            stack.enter_context(patch.object(CameraController,"tick",lambda *a:None))
+            stack.enter_context(patch.object(CameraScreen,"poll",lambda *a:None))
+            window=main.MainWindow()
+            try:
+                for timer in window.findChildren(QTimer): timer.stop()
+                window.resize(1280,800);window.show();self.app.processEvents()
+                window.s.config["camera"]={**config(),"triggerCameras":[entry(50)]}
+                window.refresh_camera_feature()
+                ctrl=window.camera_controller
+                overlay=window.assistant_overlay
+                def assistant(request_id,stage):
+                    window._handle_assistant_status_completed({"data":{"assistant":{
+                        "active":stage!="idle","stage":stage,"requestId":request_id,
+                        "spokenResponse":"Test response","speechPlayed":True}}})
+                    self.app.processEvents()
+
+                # JARVIS first, then real matching camera edge: monitoring
+                # remains active and its baseline/generation is not lost.
+                ctrl.apply_states((ctrl._generation,{"binary_sensor.door":"off","event.doorbell":"old"}))
+                generation=ctrl._generation
+                assistant(101,"processing")
+                self.assertTrue(overlay.isVisible())
+                self.assertTrue(ctrl.allowed())
+                self.assertTrue(ctrl.monitor.isActive())
+                self.assertEqual(ctrl._generation,generation)
+                ctrl.apply_states((generation,{"binary_sensor.door":"on","event.doorbell":"old"}))
+                self.app.processEvents()
+                self.assertEqual(window.current_name,"Camera")
+                self.assertEqual(ctrl.prior,"Thermostat")
+                self.assertTrue(window.pages["Camera"].timer.isActive())
+                self.assertTrue(window.pages["Camera"].single_trigger_full_screen())
+                self.assertFalse(overlay.isVisible())
+                self.assertFalse(overlay.animation.isActive())
+                self.assertFalse(overlay.is_active())
+                self.assertEqual(ctrl.timeout.interval(),30000)
+
+                # Later JARVIS status and entirely new requests cannot cover
+                # the camera or reset its playback/return timeout.
+                for request,stage in ((101,"speaking"),(102,"processing"),(102,"speaking")):
+                    assistant(request,stage)
+                    window.position_sleep_controls()
+                    self.assertFalse(overlay.isVisible())
+                    self.assertFalse(overlay.animation.isActive())
+                    self.assertEqual(window.current_name,"Camera")
+                    self.assertTrue(ctrl.timeout.isActive())
+                    self.assertTrue(window.pages["Camera"].timer.isActive())
+                ctrl.timeout.timeout.emit()
+                self.app.processEvents()
+                self.assertEqual(window.current_name,"Thermostat")
+                self.assertIsNone(ctrl.prior)
+                assistant(102,"speaking")
+                self.assertFalse(overlay.isVisible())  # no delayed replay
+                assistant(102,"idle")
+                assistant(103,"processing")
+                self.assertTrue(overlay.isVisible())  # normal new request
+                assistant(103,"idle")
+
+                # Camera first, then assistant. Manual dismissal restores
+                # the prior screen without showing that ignored request.
+                window.set_page("Lights")
+                ctrl.apply_states((ctrl._generation,{"binary_sensor.door":"on","event.doorbell":"new"}))
+                self.app.processEvents()
+                self.assertEqual(window.current_name,"Camera")
+                assistant(104,"speaking")
+                self.assertFalse(overlay.isVisible())
+                QTest.mouseClick(window.pages["Camera"].tiles[entry(50)["entityId"]],Qt.LeftButton)
+                self.app.processEvents()
+                self.assertEqual(window.current_name,"Lights")
+                assistant(104,"speaking")
+                self.assertFalse(overlay.isVisible())
+                assistant(105,"processing")
+                self.assertTrue(overlay.isVisible())
+                assistant(105,"idle")
+
+                # Existing stronger guards and disabled triggers stay intact.
+                window.navigation_locked=True
+                self.assertFalse(ctrl.allowed())
+                ctrl.show_trigger()
+                self.assertNotEqual(window.current_name,"Camera")
+                window.navigation_locked=False
+                window.s.ha_actions_paused=True
+                self.assertFalse(ctrl.allowed())
+                ctrl.show_trigger()
+                self.assertNotEqual(window.current_name,"Camera")
+                window.s.ha_actions_paused=False
+                window.s.config["camera"]={**config(),"triggerEnabled":False}
+                window.refresh_camera_feature()
+                self.assertFalse(ctrl.allowed())
+                assistant(106,"processing")
+                self.assertTrue(overlay.isVisible())
+            finally:
+                self.app.removeEventFilter(window)
+                window.close();window.deleteLater()
+                QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+                self.app.processEvents()
+
     def test_main_navigation_trigger_timeout_and_disable(self):
         with ExitStack() as stack:
             for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state","poll_visible_page_now",

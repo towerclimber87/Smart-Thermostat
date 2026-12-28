@@ -269,14 +269,18 @@ def handle_request(store, key, raw):
         if payload.get("clockCorrection") is True:
             return seal(key, {"error": "clock", "serverTime": server_time}, aad)
         raise PeerClockError("Photo sync clock mismatch")
+    gallery = payload.get("gallery", "photos")
+    selected = store.gallery(gallery)
     if payload.get("op") == "manifest":
-        response = store.sync_manifest()
+        response = selected.sync_manifest()
+        if gallery == "photos":
+            response["galleries"] = ["photos", "artwork"]
     elif payload.get("op") == "photo":
         photo_id = payload.get("id")
-        snapshot = store.snapshot()
+        snapshot = selected.snapshot()
         if not valid_id(photo_id) or not any(p["id"] == photo_id for p in snapshot["photos"]):
             raise ValueError("Photo not found")
-        data = store.path_for(photo_id).read_bytes()
+        data = selected.path_for(photo_id).read_bytes()
         if not data or len(data) > MAX_STORED:
             raise ValueError("Invalid photo size")
         response = {"id":photo_id, "data":base64.b64encode(data).decode()}
@@ -339,7 +343,20 @@ def validate_manifest(manifest):
 
 
 def sync_peer(store, peer, key, *, transfer=fetch):
-    photos, deleted = validate_manifest(transfer(peer,key,{"op":"manifest"}))
+    manifest = transfer(peer,key,{"op":"manifest"})
+    photo_result = _merge_gallery(store, peer, key, manifest, transfer)
+    # Older firmware only understands photos. Never send artwork to it.
+    if "artwork" in manifest.get("galleries", []):
+        art_manifest = transfer(peer,key,{"op":"manifest","gallery":"artwork"})
+        art_result = _merge_gallery(store.artwork, peer, key, art_manifest,
+                                    lambda p,k,q: transfer(p,k,dict(q,gallery="artwork")))
+        if art_result != "Synced":
+            return art_result
+    return photo_result
+
+
+def _merge_gallery(store, peer, key, manifest, transfer):
+    photos, deleted = validate_manifest(manifest)
     value = store.apply_deletions(deleted)
     known = {p["id"] for p in value["photos"]}
     tombstones = set(value["deleted"])

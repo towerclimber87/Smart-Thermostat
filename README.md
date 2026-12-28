@@ -37,7 +37,7 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Camera (17.46)
+## Camera (17.51)
 
 **Comfort Setup → Features → Camera** enables an optional top navigation tab.
 Choose the Home Assistant camera entities (up to 30), assign their numbered
@@ -89,9 +89,16 @@ sensor or HA event/input_button timestamp is recommended for momentary triggers.
 Camera is disabled by default. When enabled, manual Camera navigation and
 automatic camera triggers remain available in Kid Mode without relaxing any
 Kid Mode controls. Web UI maintenance still pauses automatic camera triggers.
-Images and trigger polling are suspended when
-screen protection, sleep, assistant, alarm, or a settings modal takes
-priority; temporary views do not wake an explicitly sleeping panel.
+Configured camera triggers now take visual priority over JARVIS: the trigger
+monitor remains active while the assistant screen is showing. A matching event
+dismisses that animation and displays the configured camera(s) for their full
+timeout. Assistant status updates cannot obscure the triggered view, and an
+overlapping request is not replayed after the camera closes. Assistant backend
+commands and spoken audio continue unchanged; new requests after the trigger
+operate normally. Manual camera browsing retains the existing assistant behavior.
+Images and trigger polling are suspended when screen protection, sleep, alarm,
+a photo frame or a settings modal takes priority; temporary views do not wake
+an explicitly sleeping panel.
 Manual/HA sleep is always honored. No new service, streaming decoder, or
 package is required. Saved camera assignments are device-local panel
 configuration and survive the standard safe firmware update/JSON backup.
@@ -165,33 +172,32 @@ peers whose update start could not be confirmed. A launch
 acknowledgement is not a guarantee that installation has finished successfully.
 Each panel retains its own update checks, configuration, and rollback safeguards.
 
-## Photo Frame (17.38)
+## Photo Frame (17.50)
 
 Photo Frame is optional. In **Comfort Setup → Features → Photo Frame**, check
-**Enable Photo Frame** and save. The icon appears to the right of the sleep
-moon, and **Photo Frame Upload** appears in the temporary Web UI toolbar only
-while enabled. Select up to 60 photos in the browser upload dialog. Photos are
+**Enable Frame** and save. The modern Photos button appears to the right of the sleep
+moon; the artist-palette Artwork button appears to its right only when artwork exists. **Photo Frame Upload** appears in the temporary Web UI toolbar only
+while enabled. Select the Photos or Artwork gallery in the browser upload dialog; each holds up to 60 images. Three original paintings are bundled and imported once on upgrade. Images are
 stored as JPEGs, at most 1280 × 800 and 400 KiB each, preserving aspect ratio
-and stripping metadata. The 60-image library uses at most 23.44 MiB of image
-storage (plus the small manifest).
+and stripping metadata. Each 60-image library uses at most 23.44 MiB of image
+storage (plus its manifest).
 
 Set seconds per photo (5–300, default 15), total minutes (0 = continuous,
 maximum 1440) and random order. Random playback shuffles each complete cycle.
 During playback the display brightness is capped at 35%; a lower existing
 brightness remains lower. The previous brightness or current brightness
 automation target is restored on exit. Tap the subtle left/right arrows or the
-roughly half-inch black strip directly beside the photo to go backward/forward.
-A wide photo is fitted within small black side gutters so the arrows never
-cover the image. Tap the photo or anywhere outside the navigation strips to
+roughly half-inch transparent edge touch zone to go backward/forward.
+Images fill the entire display by center cropping, without stretching or black side gutters. Tap the photo or anywhere outside the navigation strips to
 exit. With one photo no navigation strips are shown. Manual navigation resets
 only the seconds-per-photo timer, not the total slideshow duration. HVAC continues
 running; explicit HA sleep, thermal protection, alarm and panel-lock behavior
 take priority. Uploads/deletions can update the active slideshow.
 
-**Replace Auto Sleep with Photo Frame** is an additional optional checkbox,
+**Replace Auto Sleep** is an additional optional checkbox,
 disabled by default. When both Photo Frame and this option are enabled, the
 existing touch-inactivity and no-motion auto-off timeouts start the photo
-slideshow instead of turning the display off. The manual sleep moon and any
+slideshow instead of turning the display off. Use the Photos / Artwork slider to select which gallery automatic sleep displays. The manual sleep moon and any
 Home Assistant entity rule configured to sleep the screen still turn the
 display completely off, even when a slideshow is already active. A tap outside
 the navigation strips exits the automatic frame without passing the touch to the thermostat controls.
@@ -202,7 +208,7 @@ returns to the thermostat). If the photo library is empty or unreadable,
 the inactivity timeout falls back to ordinary screen sleep. This option
 does not change time-of-day brightness settings or entity-rule ownership.
 
-### Network photo library (optional, 17.36)
+### Network galleries (optional, 17.50)
 
 Enable **Network Photo Sharing (SMB)** and save. On the thermostat, open the
 software/update icon to the left of Settings, then press **Photo Frame Link**.
@@ -215,10 +221,11 @@ and Mac. The address follows the thermostat's configured name. For example:
 - Windows File Explorer / Map Network Drive: `\\bedroom-photos.local\Photos`
 - Mac Finder → Connect to Server: same SMB URL.
 - Username: `iha-photos`; password: the thermostat's current Settings PIN.
+- For artwork use the same hostname and credentials with the `Artwork` share instead of `Photos`. Both addresses are listed in Photo Frame Link.
 - Use the displayed IP-address path if the device name does not resolve.
   A PIN change refreshes authentication; reconnect cached client sessions.
 
-The shared Photos folder now displays the **existing compressed library**,
+The separate Photos and Artwork shares both display their **existing compressed libraries**,
 not an empty upload inbox. Copy JPEG, PNG or WebP files (16 MiB maximum per
 original) directly into the folder. The importer processes a file at a time,
 then replaces the temporary original with a compressed JPEG copy named with
@@ -230,8 +237,8 @@ deletion propagates to the other panels. A rename within the folder does not
 delete the photo; the managed filename is reconstructed on service restart.
 Keep original photos elsewhere.
 
-The same 64 MiB bounded RAM filesystem holds the compressed copies (maximum
-23.44 MiB), pending originals and Samba runtime files, and is cleared when
+The 112 MiB bounded RAM filesystem holds compressed copies (maximum
+46.88 MiB combined), pending originals and Samba runtime files, and is cleared when
 the service stops or the Pi reboots. Use smaller batches if the inbox fills.
 Failed or oversized uploads remain temporary; the persistent library is
 unaffected. The library is repopulated automatically at startup, and missing
@@ -254,10 +261,10 @@ by its displayed IP address. Sync is independent of Samba.
 ### Synchronize photos (17.47)
 
 Photo sync is entirely independent of Home Assistant and SMB. Enable Photo
-Frame and **Sync photos across thermostats** on each participating panel and
+Frame and **Sync galleries** on each participating panel and
 save. The existing Settings Access PIN is automatically used to establish
 short-lived encrypted peer sessions: no new key, pairing screen, token, or
-manual entry is needed. Update all panels to 17.47 first. They must share
+manual entry is needed. Update all panels to 17.50 for artwork synchronization; older peers continue to synchronize photos only. They must share
 the same existing Settings PIN; the separate alarm and Room PINs are never
 used. Previous optional photo key files are left untouched for downgrade,
 but no longer used. Photos and tombstones remain intact. The protocol assumes
@@ -282,7 +289,7 @@ the conflict rather than silently deleting photos. Other feature preferences
 (duration, shuffle, share enablement and name) remain local. A peer with sync
 disabled neither sends nor accepts photos.
 
-Photos/settings/deletion history remain in device-local `data/photo-frame/`
+Photos/settings/deletion history remain in device-local `data/photo-frame/` (personal image files in `photos/`, artwork images and their manifest in `artwork/`)
 and are preserved by the safe updater. The standard JSON configuration backup
 does not include the photo library. Back up this directory separately if
 needed (it may contain a private derived sync key). Disabling the feature

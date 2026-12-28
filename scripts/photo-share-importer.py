@@ -293,4 +293,4 @@ def run(store,inbox,status):
 
 if __name__=="__main__":
     os.nice(15)
-    run(PhotoStore(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]))
+    run(PhotoStore(sys.argv[1]).gallery(sys.argv[4] if len(sys.argv)>4 else "photos"),Path(sys.argv[2]),Path(sys.argv[3]))

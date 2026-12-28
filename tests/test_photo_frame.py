@@ -29,6 +29,28 @@ class PhotoStorageTests(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.store = photo_frame.PhotoStore(Path(root.name) / "photos")
 
+    def test_bundled_artwork_idempotent_and_legacy_photo_retained(self):
+        record=self.store.add("family.jpg",jpeg(40,30))
+        photo_id=record["photos"][0]["id"]
+        # Emulate 17.49 layout.
+        self.store.path_for(photo_id).rename(self.store.directory/(photo_id+".jpg"))
+        folder=Path(__file__).resolve().parents[1]/"artwork"
+        self.store.seed_artwork(folder)
+        self.assertEqual(len(self.store.artwork.snapshot()["photos"]),3)
+        self.assertEqual(self.store.path_for(photo_id).parent.name,"photos")
+        self.assertTrue(self.store.path_for(photo_id).exists())
+        ids=[p["id"] for p in self.store.artwork.snapshot()["photos"]]
+        second=photo_frame.PhotoStore(self.store.directory.parent/"second")
+        second.seed_artwork(folder)
+        self.assertEqual(ids,[p["id"] for p in second.artwork.snapshot()["photos"]])
+        self.store.artwork.remove(ids[0])
+        self.store.seed_artwork(folder)
+        self.assertEqual(len(self.store.artwork.snapshot()["photos"]),2)
+        self.store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,autoSleepGallery="artwork"))
+        self.assertEqual(self.store.artwork.snapshot()["settings"]["autoSleepGallery"],"artwork")
+        with self.assertRaises(ValueError):
+            self.store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,autoSleepGallery="invalid"))
+
     def test_default_does_not_write_and_settings_persist(self):
         snapshot = self.store.snapshot()
         self.assertFalse(snapshot["settings"]["enabled"])
@@ -121,6 +143,29 @@ class PhotoStorageTests(unittest.TestCase):
             h.send_response.assert_called_once_with(200)
             self.assertEqual(json.loads(h.wfile.getvalue())["photos"],[])
             self.assertEqual(self.store.snapshot()["photos"],[])
+
+    def test_web_gallery_upload_delete(self):
+        attrs={"_CONFIG_WEB_PORTAL_ENABLED_UNTIL":0.0,"_CONFIG_WEB_PORTAL_STARTED_AT":0.0,
+               "_CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT":0.0,"_CONFIG_WEB_PORTAL_TOKEN":"","_PHOTO_STORE":self.store}
+        self.store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True))
+        with patch.multiple(server,**attrs):
+            server._config_web_portal_activate()
+            token=server._CONFIG_WEB_PORTAL_TOKEN
+            h=handler(token)
+            raw=jpeg(80,50);h.rfile=io.BytesIO(raw)
+            h.headers.replace_header("Content-Type","image/jpeg")
+            h.headers.replace_header("Content-Length",str(len(raw)))
+            h.headers["X-Photo-Gallery"]="artwork"
+            h.headers["X-Photo-Name"]="Painting.jpg"
+            server._web_mirror_post(h,"/api/web-mirror/photo-frame/upload")
+            h.send_response.assert_called_once_with(200)
+            record=json.loads(h.wfile.getvalue())
+            self.assertFalse(record["photos"])
+            self.assertEqual(record["artwork"][0]["name"],"Painting.jpg")
+            h=handler(token,payload={"gallery":"artwork","id":record["artwork"][0]["id"]})
+            server._web_mirror_post(h,"/api/web-mirror/photo-frame/delete")
+            h.send_response.assert_called_once_with(200)
+            self.assertFalse(json.loads(h.wfile.getvalue())["artwork"])
 
     def test_sync_now_is_local_opt_in_only(self):
         from threading import Event
@@ -380,6 +425,30 @@ class PhotoUiTests(unittest.TestCase):
                 window.photo_frame_button.click();self.app.processEvents()
                 self.assertTrue(window.photo_frame_active())
                 window.close_photo_frame()
+                self.assertFalse(window.artwork_button.isVisible())
+                art=store.artwork.add("painting.jpg",jpeg(1280,800,"blue"))
+                window.refresh_photo_frame()
+                window.resize(1280,800);self.app.processEvents()
+                window.position_sleep_controls();self.app.processEvents()
+                self.assertTrue(window.artwork_button.isVisible())
+                self.assertTrue(window.artwork_button.isEnabled())  # Kid Mode
+                self.assertLess(right(window.sleep_button),left(window.photo_frame_button))
+                self.assertLess(right(window.photo_frame_button),left(window.artwork_button))
+                self.assertLess(right(window.pages["Thermostat"].mode_rail),left(window.pages["Thermostat"].fan_status_button))
+                self.assertLess(right(window.pages["Thermostat"].fan_status_button),left(window.sleep_button))
+                window.artwork_button.click()
+                self.assertTrue(window.photo_frame_active())
+                self.assertEqual(window.photo_frame_overlay._previous,art["photos"][0]["id"])
+                window.close_photo_frame()
+                store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True,replaceAutoSleep=True,autoSleepGallery="artwork"))
+                self.assertTrue(window.open_photo_frame(automatic=True))
+                self.assertEqual(window._active_gallery,"artwork")
+                self.assertEqual(window.photo_frame_overlay._previous,art["photos"][0]["id"])
+                window.close_photo_frame()
+                store.artwork.remove(art["photos"][0]["id"])
+                window.refresh_photo_frame()
+                self.assertFalse(window.artwork_button.isVisible())
+                self.assertFalse(window.open_photo_frame(automatic=True))
                 store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=False))
                 window.refresh_photo_frame()
                 self.assertFalse(window.photo_frame_button.isVisible())

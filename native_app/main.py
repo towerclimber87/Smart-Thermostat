@@ -16980,9 +16980,10 @@ class SettingsDialog(QDialog):
             self.photo_frame_network_share.setChecked(settings["networkShareEnabled"])
             self.photo_frame_sync.setChecked(settings["syncEnabled"])
             self.photo_frame_auto_sleep.setChecked(settings["replaceAutoSleep"])
+            self.photo_frame_gallery.setValue(int(settings["autoSleepGallery"]=="artwork"))
             self.photo_frame_interval.setValue(settings["intervalSeconds"])
             self.photo_frame_duration.setValue(settings["durationMinutes"])
-            self.photo_frame_count.setText(f'{len(data["photos"])} of 60 photos stored. Use Photo Frame Upload in the Web UI to manage photos.')
+            self.photo_frame_count.setText(f'{len(data["photos"])} / 60 photos · {len(PHOTO_STORE.artwork.snapshot()["photos"])} / 60 artworks. Manage both galleries in Web UI or Samba.')
         except Exception:
             self.photo_frame_count.setText("Photo library could not be read.")
 
@@ -16994,6 +16995,7 @@ class SettingsDialog(QDialog):
         lines = [str(share.get("message") or "Network sharing is disabled")]
         if share.get("enabled"):
             lines.extend([str(share.get("windows") or ""), str(share.get("smbUrl") or ""),
+                          str(share.get("artworkWindows") or ""), str(share.get("artworkSmbUrl") or ""),
                           "Username: iha-photos · Password: Settings PIN"])
             if share.get("lastImport"):
                 lines.append(str(share["lastImport"]))
@@ -17007,7 +17009,7 @@ class SettingsDialog(QDialog):
             self.display_photo_frame_status(data)
             # Refresh counts, but preserve any unsaved checkbox changes.
             if isinstance(data, dict) and isinstance(data.get("photos"), list):
-                self.photo_frame_count.setText(f'{len(data["photos"])} of 60 photos stored. Use Photo Frame Upload in the Web UI to manage photos.')
+                self.photo_frame_count.setText(f'{len(data["photos"])} / 60 photos · {len(PHOTO_STORE.artwork.snapshot()["photos"])} / 60 artworks. Manage both galleries in Web UI or Samba.')
         worker = (lambda: self.s.api.post("/api/photo-frame/sync-now", {}, timeout=3)) if sync_now else (lambda: self.s.api.get("/api/photo-frame/status"))
         self.run_settings_async("photo-frame-status", worker, done,
                                 lambda _error: self.photo_frame_status.setText("Photo Frame status unavailable"))
@@ -17020,6 +17022,7 @@ class SettingsDialog(QDialog):
                     "networkShareEnabled": self.photo_frame_network_share.isChecked(),
                     "syncEnabled": self.photo_frame_sync.isChecked(),
                     "replaceAutoSleep": self.photo_frame_auto_sleep.isChecked(),
+                    "autoSleepGallery": "artwork" if self.photo_frame_gallery.value() else "photos",
                     "intervalSeconds": self.photo_frame_interval.value(),
                     "durationMinutes": self.photo_frame_duration.value()}
         self.photo_frame_save.setEnabled(False)
@@ -19069,13 +19072,28 @@ class SettingsDialog(QDialog):
         camera.layout().addWidget(self.camera_settings_editor)
 
         photo = self.add_section("Photo Frame", -1, 0, 1, 4)
-        self.photo_frame_enabled = PhotoOptionCheckBox("Enable Photo Frame")
-        self.photo_frame_shuffle = PhotoOptionCheckBox("Random photo order")
+        self.photo_frame_enabled = PhotoOptionCheckBox("Enable Frame")
+        self.photo_frame_shuffle = PhotoOptionCheckBox("Shuffle")
         self.photo_frame_network_share = PhotoOptionCheckBox("Network Photo Sharing (SMB)")
-        self.photo_frame_sync = PhotoOptionCheckBox("Sync photos across thermostats")
-        self.photo_frame_auto_sleep = PhotoOptionCheckBox("Replace Auto Sleep with Photo Frame")
-        for option in (self.photo_frame_enabled,self.photo_frame_auto_sleep,self.photo_frame_shuffle,self.photo_frame_network_share,self.photo_frame_sync):
-            photo.layout().addWidget(option)
+        self.photo_frame_sync = PhotoOptionCheckBox("Sync galleries")
+        self.photo_frame_auto_sleep = PhotoOptionCheckBox("Replace Auto Sleep")
+        toggles = QHBoxLayout()
+        for option in (self.photo_frame_enabled,self.photo_frame_auto_sleep,self.photo_frame_shuffle,self.photo_frame_sync):
+            option.setMinimumHeight(64)
+            toggles.addWidget(option,1)
+        photo.layout().addLayout(toggles)
+        photo.layout().addWidget(self.photo_frame_network_share)
+        source = QHBoxLayout()
+        source.addWidget(QLabel("Auto sleep source:"))
+        source.addWidget(QLabel("Photos"))
+        self.photo_frame_gallery = TouchFriendlySlider(Qt.Horizontal)
+        self.photo_frame_gallery.setRange(0,1)
+        self.photo_frame_gallery.setSingleStep(1)
+        self.photo_frame_gallery.setMinimumHeight(44)
+        self.photo_frame_gallery.setAccessibleName("Automatic sleep gallery: Photos or Artwork")
+        source.addWidget(self.photo_frame_gallery,1)
+        source.addWidget(QLabel("Artwork"))
+        photo.layout().addLayout(source)
         notice = QLabel("Photo playback is limited to 35% brightness. Replace Auto Sleep applies to inactivity and no-motion timeouts only; manual and HA device sleep always turn the display off. A finite photo duration then turns the screen off. Sharing and sync require Photo Frame to be enabled on each panel. Photo sync automatically discovers other enabled panels on the private LAN, using the existing Settings PIN with no separate setup. Home Assistant and SMB are not required.")
         notice.setWordWrap(True)
         notice.setStyleSheet("color:#acc2d8; background:transparent; border:0;")
@@ -20941,10 +20959,16 @@ class MainWindow(Background):
         self.thermal_overlay = ThermalProtectionOverlay(self)
         self.assistant_overlay = AssistantOverlay(self)
         self._assistant_status_running = False
+        self._camera_ignored_assistant_request = None
         self.sleep_button = SleepButton(self)
         self.photo_frame_button = PhotoFrameButton(self)
         self.photo_frame_button.hide()
         self.photo_frame_button.clicked.connect(self.open_photo_frame)
+        self.artwork_button = PhotoFrameButton(self, artwork=True)
+        self.artwork_button.hide()
+        self.artwork_button.clicked.connect(lambda: self.open_photo_frame(gallery="artwork"))
+        self._artwork_snapshot = {"photos": [], "revision": ""}
+        self._active_gallery = "photos"
         self.photo_frame_overlay = PhotoFrameOverlay(PHOTO_STORE, self)
         self.photo_frame_overlay.finished.connect(self.close_photo_frame)
         self.photo_frame_overlay.playbackEnded.connect(self.finish_photo_frame_playback)
@@ -21295,17 +21319,20 @@ class MainWindow(Background):
             return
         try:
             data = PHOTO_STORE.snapshot()
+            art = PHOTO_STORE.artwork.snapshot()
         except Exception:
             data = {"settings": dict(DEFAULT_SETTINGS), "photos": [], "revision": ""}
-        changed = data != self._photo_snapshot
+            art = dict(data)
+        changed = data != self._photo_snapshot or art != self._artwork_snapshot
         self._photo_snapshot = data
+        self._artwork_snapshot = art
         if self.photo_frame_active():
             if self.photo_frame_interrupted():
                 self.close_photo_frame()
             elif (getattr(self, "_photo_frame_auto_sleep", False)
                   and not data["settings"]["replaceAutoSleep"]):
                 self.finish_photo_frame_playback()
-            elif not self.photo_frame_overlay.reconcile(data):
+            elif not self.photo_frame_overlay.reconcile(art if self._active_gallery=="artwork" else data):
                 if getattr(self, "_photo_frame_auto_sleep", False):
                     self.finish_photo_frame_playback()
                 else:
@@ -21315,7 +21342,7 @@ class MainWindow(Background):
             self._photo_layout_kid_mode = kid_mode
             self.position_sleep_controls()
 
-    def open_photo_frame(self, *, automatic=False):
+    def open_photo_frame(self, *, automatic=False, gallery="photos"):
         self.refresh_photo_frame()
         if self.photo_frame_active():
             return True
@@ -21324,7 +21351,10 @@ class MainWindow(Background):
             return False
         if automatic and not settings["replaceAutoSleep"]:
             return False
-        if not self._photo_snapshot["photos"]:
+        if automatic:
+            gallery = settings["autoSleepGallery"]
+        snapshot = self._artwork_snapshot if gallery == "artwork" else self._photo_snapshot
+        if not snapshot["photos"]:
             if not automatic:
                 if settings["syncEnabled"]:
                     self.toast.show_message("No local photos yet. Checking synced thermostats…", 4000)
@@ -21342,7 +21372,9 @@ class MainWindow(Background):
                     self.toast.show_message("No photos. Enable Sync photos across thermostats or upload in the Web UI.", 5000)
             return False
         self.photo_frame_overlay.setGeometry(self.rect())
-        if not self.photo_frame_overlay.start(self._photo_snapshot):
+        self._active_gallery = gallery
+        self.photo_frame_overlay.store = PHOTO_STORE.gallery(gallery)
+        if not self.photo_frame_overlay.start(snapshot):
             if not automatic:
                 self.toast.show_message("No readable photos. Check the photo library.")
             return False
@@ -21407,6 +21439,8 @@ class MainWindow(Background):
 
     def position_sleep_controls(self):
         try:
+            if self.camera_trigger_active():
+                self.suppress_assistant_for_camera()
             assistant_active = bool(
                 hasattr(self, "assistant_overlay")
                 and self.assistant_overlay.is_active()
@@ -21429,6 +21463,13 @@ class MainWindow(Background):
                 if self.photo_frame_active() and self.photo_frame_interrupted():
                     self.close_photo_frame()
                 self.photo_frame_overlay.setGeometry(self.rect())
+                show_art = show_photo and bool(self._artwork_snapshot["photos"])
+                self.artwork_button.move(sleep_x, sleep_y)
+                self.artwork_button.setVisible(show_art)
+                self.artwork_button.setEnabled(not self.navigation_locked)
+                if show_art:
+                    sleep_x -= self.artwork_button.width() + 8
+                    self.artwork_button.raise_()
                 self.photo_frame_button.move(sleep_x, sleep_y)
                 self.photo_frame_button.setVisible(show_photo)
                 self.photo_frame_button.setEnabled(not self.navigation_locked)
@@ -21437,10 +21478,10 @@ class MainWindow(Background):
                     self.photo_frame_button.raise_()
                 page = self.pages.get("Thermostat")
                 if isinstance(page, ThermostatScreen):
-                    right = 48 + (66 if photo_enabled else 0)
+                    right = 48 + (66 if photo_enabled else 0) + (66 if show_art else 0)
                     if page.fan_lay.contentsMargins().right() != right:
                         page.fan_lay.setContentsMargins(0, 0, right, 0)
-                    compact_photo_controls = photo_enabled and (self.width() < 1200 or (not page.mode_buttons["babysitter"].isHidden() and self.width() < 1400))
+                    compact_photo_controls = photo_enabled and (show_art or self.width() < 1200 or (not page.mode_buttons["babysitter"].isHidden() and self.width() < 1400))
                     page.fan_caption.setVisible(not compact_photo_controls)
                     fan_width = 54 if compact_photo_controls else 86
                     if page.fan_status_button.width() != fan_width:
@@ -23074,14 +23115,28 @@ class MainWindow(Background):
         except Exception:
             pass
 
-    def camera_view_allowed(self):
+    def camera_trigger_active(self):
+        controller = getattr(self, "camera_controller", None)
+        # prior is set before navigating, so the trigger owns presentation
+        # even during the page transition, and for its entire configured timeout.
+        return controller is not None and controller.prior is not None
+
+    def suppress_assistant_for_camera(self):
+        """Dismiss visual JARVIS only; never stop backend commands or audio."""
+        overlay = getattr(self, "assistant_overlay", None)
+        if overlay is not None and overlay.is_active():
+            self._camera_ignored_assistant_request = overlay.request_id
+            overlay.set_status({"stage": "idle", "active": False})
+
+    def camera_view_allowed(self, *, for_trigger=False):
         # Kid Mode restricts appliance controls, not authorized read-only
         # camera views or their automatic trigger. The separate screen lock
         # and priority/safety conditions below still apply.
         if (getattr(self, "_display_sleeping", False) or getattr(self, "navigation_locked", False)
                 or getattr(self, "_thermal_protection_active", False) or getattr(self, "_web_restore_in_progress", False)
                 or self.photo_frame_active() or self.modal_interaction_active()
-                or (hasattr(self, "assistant_overlay") and self.assistant_overlay.is_active())):
+                or (not (for_trigger or self.camera_trigger_active())
+                    and hasattr(self, "assistant_overlay") and self.assistant_overlay.is_active())):
             return False
         t = self.s.thermostat or {}
         safety = str(t.get("safetyMode") or (t.get("outputs") or {}).get("safetyMode") or "").lower()
@@ -23380,6 +23435,7 @@ class MainWindow(Background):
         if self.navigation_locked:
             self.close_photo_frame()
         self.photo_frame_button.setEnabled(not self.navigation_locked)
+        self.artwork_button.setEnabled(not self.navigation_locked)
         self.sleep_button.setEnabled(not self.navigation_locked)
         self.sync_button.setEnabled(not self.navigation_locked)
         self.intimacy_button.setEnabled(not self.navigation_locked)
@@ -23592,6 +23648,24 @@ class MainWindow(Background):
         assistant = result.get("assistant") if isinstance(result.get("assistant"), dict) else {}
         active = bool(assistant.get("active")) and str(assistant.get("stage") or "idle").lower() != "idle"
         self._update_assistant_poll_interval(active)
+        # Camera events and assistant status arrive independently. Suppress
+        # before wake/activity or overlay changes, including in-flight results
+        # received after a camera trigger. Ignore the overlapping request
+        # through completion, rather than replaying it when the camera closes.
+        try:
+            request_id = int(assistant.get("requestId") or 0)
+        except (TypeError, ValueError, OverflowError):
+            request_id = 0
+        if self.camera_trigger_active():
+            self.suppress_assistant_for_camera()
+            self._camera_ignored_assistant_request = request_id if active else None
+            return
+        if not active:
+            self._camera_ignored_assistant_request = None
+        elif self._camera_ignored_assistant_request == request_id:
+            return
+        else:
+            self._camera_ignored_assistant_request = None
         if active:
             # Assistant activity may wake an automatically sleeping panel. A
             # manual Sleep-button lock remains touch-only and ignores this path.

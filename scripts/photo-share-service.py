@@ -21,6 +21,7 @@ CONTROL=Path("/run/smart-thermostat-backend/photo-share-control.json")
 USER="iha-photos"
 CONFIG=RAM/"private"/"smb.conf"
 INBOX=RAM/"Photos"
+ARTBOX=RAM/"Artwork"
 STOP=False
 RANGES=tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"))
 
@@ -59,7 +60,7 @@ def read_control(uid):
 
 def samba_config(ip, alias):
     netbios=re.sub(r"[^A-Z0-9-]","-",alias.upper().split(".")[0])[:15]
-    return f"""[global]
+    config = f"""[global]
 server role = standalone server
 workgroup = WORKGROUP
 netbios name = {netbios}
@@ -113,6 +114,7 @@ force directory mode = 0770
 force group = {USER}
 max connections = 4
 """
+    return config + "\n[Artwork]"+config.split("[Photos]",1)[1].replace(str(INBOX),str(ARTBOX))
 
 
 def command(args, input_data=None):
@@ -175,9 +177,10 @@ def run(app_user,app_dir):
         directory.mkdir(mode=0o700,exist_ok=True)
         # Samba browsing requires traversable runtime directories; passdb stays private.
         os.chmod(directory,0o700 if name=="private" else 0o755)
-    INBOX.mkdir(mode=0o770,exist_ok=True)
-    os.chown(INBOX,app.pw_uid,account.pw_gid)
-    os.chmod(INBOX,0o2770)
+    for inbox in (INBOX, ARTBOX):
+        inbox.mkdir(mode=0o770,exist_ok=True)
+        os.chown(inbox,app.pw_uid,account.pw_gid)
+        os.chmod(inbox,0o2770)
     # Allow the SMB account to traverse the RAM root, but never the root-only
     # Samba config and password databases.
     os.chmod(RAM,0o711)
@@ -186,7 +189,8 @@ def run(app_user,app_dir):
     os.chown(import_dir,app.pw_uid,app.pw_gid)
     os.chmod(import_dir,0o755)
     (import_dir/"status.json").unlink(missing_ok=True)
-    smb=alias=worker=None
+    smb=alias=None
+    workers=[]
     previous=None
     failed_id=None
     retry_at=0.0
@@ -201,17 +205,23 @@ def run(app_user,app_dir):
                     stop_child(alias);alias=None
                     stop_child(smb);smb=None
                     configure(req,previous["pin"] if previous else None)
-                    if worker is None or worker.poll() is not None:
-                        (import_dir/"status.json").unlink(missing_ok=True)
-                        worker=subprocess.Popen(["/usr/bin/python3",str(Path(app_dir)/"scripts/photo-share-importer.py"),
-                            str(Path(app_dir)/"data/photo-frame"),str(INBOX),str(import_dir/"status.json")],
-                            user=app.pw_uid,group=app.pw_gid,extra_groups=[account.pw_gid],
-                            stdout=subprocess.DEVNULL,stderr=None,start_new_session=True)
-                        for _ in range(300):
-                            if (import_dir/"status.json").exists() or worker.poll() is not None:break
-                            time.sleep(.1)
-                        if worker.poll() is not None or not (import_dir/"status.json").exists():
-                            raise RuntimeError("Photo importer could not start")
+                    if not workers or any(w.poll() is not None for w in workers):
+                        for w in workers:
+                            stop_child(w)
+                        workers=[]
+                        for gallery,inbox,status_name in (("photos",INBOX,"status.json"),("artwork",ARTBOX,"artwork.json")):
+                            worker_status=import_dir/status_name
+                            worker_status.unlink(missing_ok=True)
+                            worker=subprocess.Popen(["/usr/bin/python3",str(Path(app_dir)/"scripts/photo-share-importer.py"),
+                                str(Path(app_dir)/"data/photo-frame"),str(inbox),str(worker_status),gallery],
+                                user=app.pw_uid,group=app.pw_gid,extra_groups=[account.pw_gid],
+                                stdout=subprocess.DEVNULL,stderr=None,start_new_session=True)
+                            workers.append(worker)
+                            for _ in range(300):
+                                if worker_status.exists() or worker.poll() is not None:break
+                                time.sleep(.1)
+                            if worker.poll() is not None or not worker_status.exists():
+                                raise RuntimeError(gallery+" importer could not start")
                     if port_ready(req["ip"]) or port_ready("127.0.0.1"):
                         raise RuntimeError("Port 445 already in use; existing SMB server was not changed")
                     smb=subprocess.Popen(["/usr/sbin/smbd","--foreground","--no-process-group","--configfile="+str(CONFIG)],
@@ -237,7 +247,7 @@ def run(app_user,app_dir):
                     status(req["id"],"ready" if ready else "ip-only",
                            "Network share ready" if ready else "Name unavailable; connect using the IP address")
                 elif previous==req:
-                    if smb is None or smb.poll() is not None or worker is None or worker.poll() is not None:
+                    if smb is None or smb.poll() is not None or not workers or any(w.poll() is not None for w in workers):
                         raise RuntimeError("Photo sharing stopped unexpectedly")
                     if time.monotonic()-heartbeat>=15:
                         ready=alias is not None and alias.poll() is None
@@ -248,7 +258,8 @@ def run(app_user,app_dir):
             except (ValueError,OSError,subprocess.SubprocessError,RuntimeError) as exc:
                 stop_child(alias);alias=None
                 stop_child(smb);smb=None
-                stop_child(worker);worker=None
+                for w in workers: stop_child(w)
+                workers=[]
                 # Do not log subprocess arguments, PIN or sensitive config.
                 identifier=req.get("id","") if isinstance(locals().get("req"),dict) else ""
                 status(identifier,"error",str(exc) if isinstance(exc,(ValueError,RuntimeError)) else
@@ -258,7 +269,8 @@ def run(app_user,app_dir):
                 previous=None
                 time.sleep(3)
     finally:
-        stop_child(alias);stop_child(smb);stop_child(worker)
+        stop_child(alias);stop_child(smb)
+        for w in workers: stop_child(w)
         if previous:
             status(previous["id"],"stopped","Network sharing stopped")
 

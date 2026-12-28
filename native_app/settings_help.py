@@ -37,13 +37,15 @@ SECTIONS = {
         "One assigned camera is fullscreen; tap it to return. With multiple cameras, tap a tile to expand it and tap again to restore the same grid. Auto-Navigate uses three times the usual inactivity delay for Camera. "
         "Visible snapshots refresh once a second when available. Optional trigger entries use new state changes; "
         "any matching entry opens the selected one or two cameras for the configured timeout (one camera uses the full screen), then returns to the previous tab. "
-        "Camera viewing and triggers remain available in Kid Mode. Sleep, screen lock, alarms, thermal protection and JARVIS take priority. Automatic triggers pause during Web UI maintenance. Save Camera Settings to apply."
+        "Camera viewing and triggers remain available in Kid Mode. Configured camera triggers take visual priority over JARVIS; overlapping assistant animations are ignored without stopping voice audio. Sleep, screen lock, alarms and thermal protection still take priority. Automatic triggers pause during Web UI maintenance. Save Camera Settings to apply."
     ),
     "Photo Frame": (
-        "Photo Frame", "Display your photos as a fullscreen slideshow.",
-        "Enable the feature to show a photo icon beside the sleep moon and Photo Frame Upload in the Web UI. "
-        "Store up to 60 photos. Set seconds per photo, total duration and random order. Playback is capped at 35% brightness. Tap the subtle left/right arrows or the black strips beside the photo to go backward/forward. Tap anywhere else to exit. "
-        "Replace Auto Sleep with Photo Frame substitutes the slideshow for inactivity and no-motion timeouts. A finite automatic slideshow ends in real sleep; the moon button and HA device sleep always turn off the display. Optional Network Photo Sharing uses your Settings PIN. Find iPhone, Android, Windows and Mac addresses via the software/update icon → Photo Frame Link. The shared folder displays compressed photos; deleting one removes it from the library and opted-in synced panels. Enable Sync Photos on each participating panel. No new key or pairing is needed: panels securely connect on the trusted private LAN using the existing Settings PIN. Photo sync is independent of Home Assistant and SMB. Kid Mode allows the Photo Frame shortcut. Sleep, alarm, thermal protection and screen lock take priority."
+        "Photo Frame", "Display photos or artwork as an edge-to-edge slideshow.",
+        "Enable Frame to show Photos beside the sleep moon; Artwork appears when artwork exists. Each gallery holds up to 60 images. "
+        "Set seconds per image, total duration and shuffle. Playback is capped at 35% brightness. Tap the overlaid side arrows to navigate and elsewhere to exit. "
+        "Replace Auto Sleep substitutes your selected Photos or Artwork gallery for inactivity and no-motion timeouts. A finite automatic slideshow ends in real sleep; the moon and HA sleep still turn off the screen. "
+        "Network Photo Sharing provides separate Photos and Artwork Samba shares using the Settings PIN; find addresses in Photo Frame Link. Delete a managed image to remove it from its gallery and opted-in synced panels. Enable Sync galleries on each participating panel. No new key or pairing is required. "
+        "Sync is independent of Home Assistant and SMB. Kid Mode allows both galleries. Sleep, alarm, thermal protection and screen lock take priority."
     ),
     "Home Assistant Connection": (
         "Connection", "Enter the server address and long-lived access token.",

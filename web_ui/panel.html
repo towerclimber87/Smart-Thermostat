@@ -153,7 +153,7 @@ body.original button:not(.danger):hover { background:#294e75; }
   <p class="muted" id="photo-sync-status"></p>
   <button id="refresh-photo-library" class="secondary" type="button">Refresh Library</button>
   <hr>
-  <h2>Photo library <span id="photo-count">0 / 60</span></h2>
+  <h2>Gallery <select id="photo-gallery"><option value="photos">Photos</option><option value="artwork">Artwork</option></select> <span id="photo-count">0 / 60</span></h2>
   <p class="muted" id="photo-space"></p>
   <input type="file" id="photo-files" accept="image/*" multiple>
   <button id="upload-photos" type="button">Upload Selected Photos</button>
@@ -573,37 +573,39 @@ function photoMessage(message,type="") {
 }
 function photoBusyState(busy) {
   photoBusy=busy;
-  for(const id of ["close-photos","refresh-photo-library","photo-files","upload-photos"])
+  for(const id of ["close-photos","refresh-photo-library","photo-files","upload-photos","photo-gallery"])
     $(id).disabled=busy || (!photoData && id!=="close-photos");
   for(const b of $("photo-list").querySelectorAll("button")) b.disabled=busy;
 }
 function renderPhotos(data,updateSettings=false) {
   photoData=data;
+  const gallery=$("photo-gallery").value, entries=data[gallery]||[];
   const share=data.networkShare||{};
   $("photo-share-info").hidden=!share.enabled;
   $("photo-share-status").textContent=share.message||"";
-  $("photo-share-windows").textContent=share.enabled?"Windows: "+share.windows:"";
-  $("photo-share-phone").textContent=share.enabled?"iPhone/iPad Files / Android SMB3 / Mac: "+share.smbUrl:"";
+  $("photo-share-windows").textContent=share.enabled?"Windows: "+share.windows+" · "+(share.artworkWindows||""):"";
+  $("photo-share-phone").textContent=share.enabled?"iPhone/iPad Files / Android SMB3 / Mac: "+share.smbUrl+" · "+(share.artworkSmbUrl||""):"";
   $("photo-share-ip").textContent=share.enabled?(share.ipWindows?"IP fallback: "+share.ipWindows+" · "+share.ipSmbUrl+" · Username: "+share.username+" · Password: Settings PIN":"Username: "+share.username+" · Password: Settings PIN"):"";
-  $("photo-share-import").textContent=(share.lastImport?share.lastImport+" · ":"")+"The Photos folder shows compressed library photos. Copy JPEG, PNG or WebP files here to import; deleting a managed photo removes it from the library and opted-in synced units. Keep original files elsewhere.";
+  $("photo-share-import").textContent=(share.lastImport?share.lastImport+" · ":"")+"The Photos and Artwork shares show their respective compressed galleries. Copy JPEG, PNG or WebP files here to import; deleting a managed photo removes it from the library and opted-in synced units. Keep original files elsewhere.";
   $("photo-sync-status").textContent=data.settings.syncEnabled?(data.syncStatus||"Photo sync enabled"):"";
-  $("photo-count").textContent=data.photos.length+" / "+data.maxPhotos;
-  $("photo-space").textContent=(data.photos.reduce((n,p)=>n+p.bytes,0)/1024/1024).toFixed(2)+" MB stored locally";
+  $("photo-count").textContent=entries.length+" / "+data.maxPhotos;
+  $("photo-space").textContent=(entries.reduce((n,p)=>n+p.bytes,0)/1024/1024).toFixed(2)+" MB stored locally";
   const list=$("photo-list"); list.replaceChildren();
-  for(const photo of data.photos){
+  for(const photo of entries){
     const li=document.createElement("li"), name=document.createElement("span"), remove=document.createElement("button");
     name.textContent=photo.name+" · "+Math.ceil(photo.bytes/1024)+" KB";
     remove.textContent="Delete"; remove.type="button"; remove.className="danger"; remove.disabled=photoBusy;
     remove.addEventListener("click",async()=>{
       if(photoBusy||!confirm("Delete "+photo.name+(data.settings.syncEnabled?" from all synchronized thermostats?":" from this thermostat?")))return;
       photoBusyState(true);
-      try { renderPhotos(await post("photo-frame/delete",{id:photo.id})); photoMessage("Photo deleted.","good"); }
+      try { renderPhotos(await post("photo-frame/delete",{id:photo.id,gallery})); photoMessage("Photo deleted.","good"); }
       catch(e){photoMessage(e.message||String(e),"bad");}
       finally{photoBusyState(false);}
     });
     li.append(name,remove); list.append(li);
   }
 }
+$("photo-gallery").addEventListener("change",()=>{if(photoData)renderPhotos(photoData);});
 $("photo-features").addEventListener("click",async()=>{
   cancelGesture(); clearTimeout(frameTimer); photoData=null; $("photo-list").replaceChildren();
   photos.showModal(); photoBusyState(true); photoMessage("Loading photo library…");
@@ -649,7 +651,7 @@ $("upload-photos").addEventListener("click",async()=>{
   if(photoBusy||!photoData)return;
   const files=Array.from($("photo-files").files);
   if(!files.length){photoMessage("Choose photos first.","bad");return;}
-  if(files.length>photoData.maxPhotos-photoData.photos.length){photoMessage("Only "+(photoData.maxPhotos-photoData.photos.length)+" more photos can be uploaded. Select fewer files or delete some existing photos.","bad");return;}
+  if(files.length>photoData.maxPhotos-(photoData[$("photo-gallery").value]||[]).length){photoMessage("Only "+(photoData.maxPhotos-(photoData[$("photo-gallery").value]||[]).length)+" more photos can be uploaded. Select fewer files or delete some existing photos.","bad");return;}
   photoBusyState(true);
   let success=0;const failures=[];
   try{
@@ -657,7 +659,7 @@ $("upload-photos").addEventListener("click",async()=>{
       const file=files[i];photoMessage("Processing "+(i+1)+" of "+files.length+": "+file.name);
       try{
         const blob=await resizePhoto(file);
-        renderPhotos(await result(await api("photo-frame/upload",{method:"POST",headers:{"Content-Type":"image/jpeg","X-Photo-Name":encodeURIComponent(file.name.slice(0,180))},body:blob},30000)));
+        renderPhotos(await result(await api("photo-frame/upload",{method:"POST",headers:{"Content-Type":"image/jpeg","X-Photo-Gallery":$("photo-gallery").value,"X-Photo-Name":encodeURIComponent(file.name.slice(0,180))},body:blob},30000)));
         success++;
       }catch(e){failures.push(file.name+": "+(e.message||String(e)));}
     }

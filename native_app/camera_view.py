@@ -475,7 +475,7 @@ class CameraController(QObject):
 
     def allowed(self):
         return (self.settings["enabled"] and self.settings["triggerEnabled"] and self.window.isVisible()
-                and self.window.camera_view_allowed() and not self.window.s.ha_actions_paused)
+                and self.window.camera_view_allowed(for_trigger=True) and not self.window.s.ha_actions_paused)
 
     def reconcile(self):
         if self.allowed():
@@ -543,6 +543,7 @@ class CameraController(QObject):
             return
         if self.prior is None:
             self.prior = self.window.current_name
+            self.window.suppress_assistant_for_camera()
             self.page.set_temporary(True)
             self.window.set_page("Camera", force=True, camera_internal=True)
         self.timeout.start(self.settings["timeoutSeconds"] * 1000)

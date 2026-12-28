@@ -1,6 +1,6 @@
 """Touchscreen photo frame. One decoded image, two inactive-when-closed timers."""
 from PyQt5.QtCore import QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF, QFont
+from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF, QFont, QPainterPath
 from PyQt5.QtCore import QPointF
 from PyQt5.QtWidgets import QAbstractButton, QCheckBox, QSizePolicy
 from photo_frame import MAX_PHOTOS, shuffled_cycle
@@ -25,6 +25,8 @@ def photo_share_connection_text(share):
             lines.append(str(ip_smb_url))
     elif ip_smb_url and ip_smb_url != smb_url:
         lines.extend(["IP fallback:", str(ip_smb_url)])
+    for label,key in (("Artwork (Windows):","artworkWindows"),("Artwork (SMB):","artworkSmbUrl"),("Artwork IP fallback:","artworkIpWindows"),("Artwork IP (SMB):","artworkIpSmbUrl")):
+        if share.get(key): lines.extend([label, str(share[key])])
     lines.append("Username: " + str(share.get("username") or "iha-photos"))
     lines.append("Password: Settings PIN")
     return "\n".join(lines)
@@ -40,12 +42,17 @@ def photo_share_platform_rows(share):
     ip_unc=str(share.get("ipWindows") or "")
     def values(primary,fallback):
         return primary, fallback if fallback and fallback!=primary else ""
-    return [
+    rows = [
         ("iPhone / iPad","Files → Browse → Connect to Server",*values(smb,ip_smb)),
         ("Android","SMB3-capable file manager → Add network storage (SMB)",*values(smb,ip_smb)),
         ("Windows PC","File Explorer → Map network drive",*values(unc,ip_unc)),
         ("Mac","Finder → Go → Connect to Server",*values(smb,ip_smb)),
     ]
+    if share.get("artworkWindows"):
+        rows.append(("Artwork / Windows", "File Explorer", *values(share["artworkWindows"],share.get("artworkIpWindows",""))))
+    if share.get("artworkSmbUrl"):
+        rows.append(("Artwork / SMB", "iPhone, Android, Mac", *values(share["artworkSmbUrl"],share.get("artworkIpSmbUrl",""))))
+    return rows
 
 
 class PhotoOptionCheckBox(QCheckBox):
@@ -81,30 +88,47 @@ class PhotoOptionCheckBox(QCheckBox):
             p.drawPolyline(QPolygonF([QPointF(20,box.center().y()),QPointF(25,box.bottom()-7),QPointF(35,box.top()+7)]))
         p.setFont(QFont("Arial",14,QFont.Bold))
         p.setPen(QColor(247,251,255) if enabled else QColor(140,160,170))
-        p.drawText(QRectF(53,0,max(0,self.width()-65),self.height()),Qt.AlignVCenter|Qt.AlignLeft,self.text())
+        p.drawText(QRectF(48,0,max(0,self.width()-54),self.height()),Qt.AlignVCenter|Qt.AlignLeft|Qt.TextWordWrap,self.text())
 
 
 class PhotoFrameButton(QAbstractButton):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, artwork=False):
         super().__init__(parent)
+        self.artwork = artwork
         self.setFixedSize(58, 58)
         self.setCursor(Qt.PointingHandCursor)
-        self.setAccessibleName("Photo Frame")
-        self.setToolTip("Start Photo Frame")
+        self.setAccessibleName("Artwork" if artwork else "Photos")
+        self.setToolTip("View Artwork" if artwork else "View Photos")
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         opacity = 255 if self.isEnabled() else 105
-        p.setPen(QPen(QColor(186, 226, 220, 140), 1.4))
-        p.setBrush(QColor(32, 57, 65, 235))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5), 20, 20)
-        p.setPen(QPen(QColor(235, 246, 255, opacity), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(QRectF(13, 15, 32, 28), 4, 4)
-        p.drawEllipse(QRectF(20, 20, 6, 6))
-        p.drawPolyline(QPolygonF([QPointF(15, 38), QPointF(24, 29), QPointF(30, 35),
-                                  QPointF(37, 27), QPointF(43, 33)]))
+        p.setPen(QPen(QColor(110, 150, 175, opacity), 1.2))
+        p.setBrush(QColor(23, 43, 59, 245))
+        p.drawEllipse(QRectF(self.rect()).adjusted(1,1,-1,-1))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(213,230,239,opacity))
+        if self.artwork:
+            palette=QPainterPath(QPointF(29,12))
+            palette.cubicTo(6,12,8,45,27,46)
+            palette.cubicTo(34,47,36,41,32,37)
+            palette.cubicTo(28,31,36,29,42,31)
+            palette.cubicTo(54,29,46,12,29,12)
+            palette.closeSubpath()
+            p.drawPath(palette)
+            p.setBrush(QColor(52,83,103,opacity))
+            for x,y in ((21,20),(30,18),(39,22),(17,29)):
+                p.drawEllipse(QPointF(x,y),3,3)
+        else:
+            p.drawRoundedRect(QRectF(14,11,30,36),5,5)
+            p.setBrush(QColor(37,67,86,opacity))
+            p.drawRoundedRect(QRectF(18,15,22,23),2,2)
+            p.setBrush(QColor(180,208,223,opacity))
+            p.drawPolygon(QPolygonF([QPointF(18,36),QPointF(26,24),QPointF(32,31),QPointF(36,27),QPointF(40,36)]))
+            p.drawEllipse(QPointF(35,21),3,3)
+            p.setPen(QPen(QColor(71,109,131,opacity),2,Qt.SolidLine,Qt.RoundCap))
+            p.drawLine(24,42,34,42)
 
 
 class PhotoNavigationButton(QAbstractButton):

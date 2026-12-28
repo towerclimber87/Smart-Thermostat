@@ -195,6 +195,41 @@ class SharingTests(unittest.TestCase):
         self.assertIn("disabled",mirror.apply_removals(3)[0])
         self.assertEqual(len(self.a.snapshot()["photos"]),1)
 
+    def test_artwork_share_import_and_removal(self):
+        importer=load_script("photo-share-importer")
+        self.a.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True,networkShareEnabled=True,syncEnabled=True))
+        inbox=self.root/"artwork";inbox.mkdir()
+        (inbox/"painting.jpg").write_bytes(jpeg(100,64))
+        self.assertTrue(importer.import_file(self.a.artwork,inbox,"painting.jpg")[1])
+        self.assertFalse(self.a.snapshot()["photos"])
+        mirror=importer.PhotoMirror(self.a.artwork,inbox)
+        self.assertTrue(mirror.refresh())
+        name=next(iter(mirror.entries))
+        (inbox/name).unlink()
+        mirror.observe_remove(name,1)
+        mirror.apply_removals(4)
+        self.assertFalse(self.a.artwork.snapshot()["photos"])
+        self.assertFalse(self.a.snapshot()["deleted"])
+        config=load_script("photo-share-service").samba_config("192.168.1.12","livingroom-photos.local")
+        self.assertIn("[Photos]",config)
+        self.assertIn("[Artwork]",config)
+        self.assertIn("path = /run/smart-thermostat-photo-inbox/Artwork",config)
+        self.assertEqual(config.count("guest ok = no"),2)
+
+    def test_legacy_peer_does_not_receive_artwork(self):
+        self.a.artwork.add("painting.jpg",jpeg(40,30))
+        self.a.add("family.jpg",jpeg(40,30))
+        requests=[]
+        def old_transfer(peer,key,payload):
+            requests.append(payload)
+            self.assertNotIn("gallery",payload)
+            result=self.transfer(peer,key,payload)
+            result.pop("galleries",None)
+            return result
+        self.assertEqual(photo_sync.sync_peer(self.b,self.a,self.key,transfer=old_transfer),"Synced")
+        self.assertEqual(len(self.b.snapshot()["photos"]),1)
+        self.assertFalse(self.b.artwork.snapshot()["photos"])
+
     def test_samba_config_contains_permanent_device_fixes(self):
         service=load_script("photo-share-service")
         config=service.samba_config("192.168.1.12","livingroom-photos.local")

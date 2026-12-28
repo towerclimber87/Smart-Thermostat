@@ -110,6 +110,23 @@ class AutomaticPhotoTests(unittest.TestCase):
                 self.assertNotIn(b"family.jpg", raw)
                 self.assertNotIn(b'"op"', raw)
 
+    def test_artwork_and_photos_sync_independently(self):
+        photos, art = self.stores[0], self.stores[0].artwork
+        photo_id = photos.add("family.jpg",jpeg(40,30))["photos"][0]["id"]
+        art_id = art.add("painting.jpg",jpeg(40,30,"blue"))["photos"][0]["id"]
+        self.assertEqual(self.pull(1,0),"Synced")
+        self.assertEqual(self.pull(2,1),"Synced")
+        for store in self.stores:
+            self.assertEqual([p["id"] for p in store.snapshot()["photos"]],[photo_id])
+            self.assertEqual([p["id"] for p in store.artwork.snapshot()["photos"]],[art_id])
+        self.stores[1].artwork.remove(art_id)
+        self.pull(0,1)
+        self.pull(2,0)
+        for store in self.stores:
+            self.assertFalse(store.artwork.snapshot()["photos"])
+            self.assertIn(art_id,store.artwork.snapshot()["deleted"])
+            self.assertEqual(len(store.snapshot()["photos"]),1)
+
     def test_automatic_session_handles_skew_without_changing_system_clock(self):
         self.stores[0].add("clock.jpg", jpeg(40,30))
         self.clock_offset = 7200

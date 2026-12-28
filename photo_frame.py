@@ -22,8 +22,8 @@ MAX_IMPORT = 16 * 1024 * 1024
 MAX_STORED = 400 * 1024
 MAX_SYNC_TOMBSTONES = 20000
 DEFAULT_SETTINGS = {"enabled": False, "intervalSeconds": 15, "durationMinutes": 0, "shuffle": True,
-                    "networkShareEnabled": False, "syncEnabled": False, "replaceAutoSleep": False}
-OPTIONAL_SETTINGS = {"networkShareEnabled", "syncEnabled", "replaceAutoSleep"}
+                    "networkShareEnabled": False, "syncEnabled": False, "replaceAutoSleep": False, "autoSleepGallery": "photos"}
+OPTIONAL_SETTINGS = {"networkShareEnabled", "syncEnabled", "replaceAutoSleep", "autoSleepGallery"}
 ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 
 
@@ -34,6 +34,8 @@ def validate_settings(value):
     for key in ("enabled", "shuffle", "networkShareEnabled", "syncEnabled", "replaceAutoSleep"):
         if type(result[key]) is not bool:
             raise ValueError("Invalid " + key)
+    if result["autoSleepGallery"] not in ("photos", "artwork"):
+        raise ValueError("Invalid auto sleep gallery")
     for key, low, high in (("intervalSeconds", 5, 300), ("durationMinutes", 0, 1440)):
         if type(result[key]) is not int or not low <= result[key] <= high:
             raise ValueError(f"{key} must be between {low} and {high}")
@@ -107,13 +109,37 @@ def shuffled_cycle(ids, shuffle, previous=None):
 
 
 class PhotoStore:
-    def __init__(self, directory):
+    def __init__(self, directory, *, parent=None):
         self.directory = Path(directory)
+        self.parent = parent
+        self._artwork = None
         self.manifest = self.directory / "manifest.json"
         self._lock = threading.RLock()
         self._signature = None
         self._cached = self._empty()
         self._loaded = False
+
+    @property
+    def artwork(self):
+        if self.parent is not None:
+            raise ValueError("Nested gallery")
+        with self._lock:
+            if self._artwork is None:
+                self._artwork = PhotoStore(self.directory / "artwork", parent=self)
+            return self._artwork
+
+    def gallery(self, name):
+        if name == "photos":
+            return self
+        if name == "artwork":
+            return self.artwork
+        raise ValueError("Invalid gallery")
+
+    def _with_settings(self, value):
+        result = copy.deepcopy(value)
+        if self.parent is not None:
+            result["settings"] = self.parent.snapshot()["settings"]
+        return result
 
     @staticmethod
     def _empty():
@@ -141,7 +167,7 @@ class PhotoStore:
             except OSError:
                 signature = None
             if self._loaded and signature == self._signature:
-                return copy.deepcopy(self._cached)
+                return self._with_settings(self._cached)
             value = self._empty()
             if signature is not None:
                 with self.manifest.open(encoding="utf-8") as file:
@@ -157,11 +183,12 @@ class PhotoStore:
                 if not isinstance(value["deleted"], list) or not all(valid_id(p) for p in value["deleted"]):
                     raise ValueError("Invalid saved photo deletion log")
             self._cached, self._signature, self._loaded = value, signature, True
-            return copy.deepcopy(value)
+            return self._with_settings(value)
 
     def _atomic(self, path, data):
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        temporary = self.directory / (".tmp-" + uuid.uuid4().hex)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = path.parent / (".tmp-" + uuid.uuid4().hex)
         try:
             with temporary.open("xb") as file:
                 os.chmod(temporary, 0o600)
@@ -169,7 +196,7 @@ class PhotoStore:
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(temporary, path)
-            fd = os.open(self.directory, os.O_RDONLY)
+            fd = os.open(path.parent, os.O_RDONLY)
             try:
                 os.fsync(fd)
             finally:
@@ -186,7 +213,10 @@ class PhotoStore:
     def path_for(self, photo_id):
         if not valid_id(photo_id):
             raise ValueError("Invalid photo ID")
-        return self.directory / (photo_id + ".jpg")
+        legacy = self.directory / (photo_id + ".jpg")
+        if self.parent is not None or legacy.exists():
+            return legacy
+        return self.directory / "photos" / legacy.name
 
     def save_settings(self, settings):
         with self._mutating():
@@ -203,7 +233,10 @@ class PhotoStore:
 
     def _cleanup_orphans(self, value):
         keep = {p["id"] + ".jpg" for p in value["photos"]}
-        for path in self.directory.iterdir():
+        paths = list(self.directory.iterdir())
+        if self.parent is None and (self.directory / "photos").is_dir():
+            paths.extend((self.directory / "photos").iterdir())
+        for path in paths:
             if ((re.fullmatch(r"[0-9a-f]{32}\.jpg", path.name) and path.name not in keep)
                     or re.fullmatch(r"\.tmp-[0-9a-f]{32}", path.name)):
                 path.unlink(missing_ok=True)
@@ -228,6 +261,35 @@ class PhotoStore:
             if original_file and not (value["settings"]["enabled"] and value["settings"]["networkShareEnabled"]):
                 raise ValueError("Network Photo Sharing is disabled")
             return self._append(value, uuid.uuid4().hex, name, data)
+
+    def seed_artwork(self, folder):
+        # Keep legacy manifests and IDs intact. Move legacy image files only
+        # when the new location is empty; path_for supports both during upgrades.
+        with self._mutating():
+            photos_dir = self.directory / "photos"
+            photos_dir.mkdir(mode=0o700, exist_ok=True)
+            for photo in self.snapshot()["photos"]:
+                old = self.directory / (photo["id"] + ".jpg")
+                new = photos_dir / old.name
+                if old.is_file() and not new.exists():
+                    os.replace(old, new)
+        art = self.artwork
+        marker = art.directory / ".bundled-v1"
+        if marker.exists():
+            return
+        with art._mutating():
+            if marker.exists():
+                return
+            value = art.snapshot()
+            for path in sorted(Path(folder).glob("*.jpg")):
+                data = compress_photo(path.read_bytes(), original_file=True)
+                photo_id = hashlib.sha256(b"IHA-bundled-artwork-v1:" + path.name.encode()).hexdigest()[:32]
+                if photo_id in value["deleted"] or any(p["id"] == photo_id for p in value["photos"]):
+                    continue
+                if len(value["photos"]) >= MAX_PHOTOS:
+                    break
+                value = art._append(value, photo_id, path.name, data)
+            art._atomic(marker, b"1")
 
     def add_synced(self, photo_id, name, data, expected_hash):
         if not valid_id(photo_id) or hashlib.sha256(data).hexdigest() != expected_hash:

@@ -1,0 +1,33 @@
+IHA Smart Thermostat 17.50
+December 28, 2026
+
+Photo Frame — Photos and Artwork galleries
+- Modern solid Polaroid and artist's palette shortcuts in Sleep, Photos, Artwork order.
+  Artwork appears only when the enabled local artwork gallery contains images.
+  Both shortcuts are available in Kid Mode; lock/sleep/alarm/thermal rules still apply.
+- Preserve 17.49 full-screen center-crop rendering and overlaid arrows.
+- Separate local data/photo-frame/photos and data/photo-frame/artwork galleries,
+  each with a 60-image limit. Existing personal images retain IDs, settings and history.
+  Three 1280x800 paintings are bundled and seeded once with stable IDs; deleting
+  a starter artwork does not cause it to reappear on reboot.
+- Four playback/sync toggles in one horizontal row. Independent SMB sharing
+  checkbox remains below. Photos/Artwork slider selects automatic sleep playback;
+  an empty or unreadable selected gallery falls back to normal sleep.
+- Separate Photos and Artwork network shares, same hostname and Settings PIN,
+  encrypted SMB3, private LAN only. Both are shown in Photo Frame Link and Web UI.
+  The bounded RAM projection is expanded to 112 MiB for two galleries.
+- Automatic encrypted peer sync merges each gallery independently, including
+  deletion tombstones. Older peers continue personal-photo sync only; upgrade
+  participating panels to 17.50 to exchange artwork. No Home Assistant dependency.
+- Web UI upload, deletion, capacity and gallery counts follow the selected gallery.
+- Existing safe update installs the updated Samba supervisor/unit; no manual
+  Samba setup should be needed. Enable sharing/sync on the desired panels as before.
+
+Validation: 258 unittest cases, 247 passed, 11 skipped (optional openpyxl absent);
+no failures. Includes offscreen Qt navigation/layout tests, authenticated simulated
+peer HTTP sync, gallery-specific storage/deletion, seed and legacy migration,
+Samba config and importer tests, Web UI upload/delete. Browser JS syntax checked.
+Physical Raspberry Pi touchscreen, real Samba clients and LAN peers not exercised.
+
+Install with the normal full package/GitHub safe update process. Keep runtime
+data/ on each panel. No user configuration or device-local data is included here.

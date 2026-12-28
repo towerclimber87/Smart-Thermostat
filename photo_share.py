@@ -142,6 +142,7 @@ class ShareController:
         with self._lock:
             info = read_runtime(self.status_dir/"service.json")
             worker = read_runtime(self.status_dir/"import"/"status.json")
+            art_worker = read_runtime(self.status_dir/"import"/"artwork.json")
             req = self.request or {}
             alias = req.get("alias") or share_alias(name)
             ip = req.get("ip","")
@@ -159,4 +160,6 @@ class ShareController:
                     "windows":"\\\\"+host+"\\Photos","smbUrl":"smb://"+host+"/Photos",
                     "ipWindows":"\\\\"+ip+"\\Photos" if ip else "",
                     "ipSmbUrl":"smb://"+ip+"/Photos" if ip else "",
-                    "lastImport":worker.get("message","") if active else ""}
+                    "artworkWindows":"\\\\"+host+"\\Artwork", "artworkSmbUrl":"smb://"+host+"/Artwork",
+                    "artworkIpWindows":"\\\\"+ip+"\\Artwork" if ip else "", "artworkIpSmbUrl":"smb://"+ip+"/Artwork" if ip else "",
+                    "lastImport":" · ".join(filter(None,(worker.get("message",""),art_worker.get("message","")))) if active else ""}
