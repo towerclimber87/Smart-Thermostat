@@ -1,0 +1,46 @@
+IHA Smart Thermostat — 17.34
+December 28, 2026
+Base: 17.33
+
+Photo Frame — automatic sleep
+- Added the touch-friendly Replace Auto Sleep with Photo Frame checkbox under
+  Comfort Setup → Features → Photo Frame. Defaults to unchecked, including on
+  existing 17.32/17.33 installations; existing preferences and images remain.
+- When both Photo Frame and this checkbox are enabled, the existing local
+  inactivity auto-off and no-motion auto-off timeouts start the slideshow
+  rather than switching off the display. No new polling loop is required.
+- The moon button still switches the display completely off, touch-only.
+  Explicit Home Assistant entity sleep rules always take priority, including
+  during the automatically started slideshow. Existing HA rule ownership,
+  latching, and wake behavior are unchanged; time-based dimming is unchanged.
+- Automatic photo playback retains the 50% brightness cap, random order,
+  seconds per photo, and configured total duration. A tap restores normal
+  panel display and resets inactivity timers; with Motion auto on enabled,
+  a new motion detection also exits an automatically started frame.
+- A finite automatic slideshow ends in real display sleep rather than
+  repeatedly relaunching; a 0-minute duration is continuous. Manual photo
+  playback still returns to the thermostat after its duration. An empty,
+  unavailable, or unreadable photo library falls back to normal auto-off.
+  Alarm, safety, thermal and lock interruptions retain priority.
+
+Panel Information / software popup
+- The existing software/update button fetches live local SMB share status
+  together with system information. Network Photo Sharing now shows the
+  actual Windows UNC path, iPhone/iPad Files SMB URL, IP-address fallback,
+  share username and Settings PIN reminder. The PIN itself is never shown.
+- Disabled/pending/unavailable sharing is clearly identified. If the share
+  status request fails, normal update, restart and Web UI controls continue
+  to work. Addresses use existing share status, so they follow the unit name
+  and current LAN address without hard-coded device details.
+- No changes to the Samba service, importer, sync protocol, existing photos,
+  or HA integration files.
+
+Deployment / validation
+- Changed files only, relative to application root. Apply over 17.33 using
+  the existing native update process; no additional dependencies introduced.
+- Regression tests cover legacy settings, enable/disable behavior, idle and
+  no-motion paths, motion wake, tap wake, finite-duration power-off,
+  manual moon sleep, HA sleep override and wake, empty-library fallback,
+  live address formatting and popup layout.
+- Physical Pi display power, actual SMB connections and LAN behavior need
+  on-device confirmation. Tests use offscreen Qt and simulated hardware.

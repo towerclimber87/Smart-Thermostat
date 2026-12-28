@@ -44,6 +44,14 @@ class PhotoStorageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.store.save_settings(bad)
 
+    def test_legacy_settings_default_and_preserve_sleep_replacement(self):
+        old={k:v for k,v in photo_frame.DEFAULT_SETTINGS.items() if k!="replaceAutoSleep"}
+        self.assertFalse(self.store.save_settings(old)["settings"]["replaceAutoSleep"])
+        self.assertTrue(self.store.save_settings(dict(old,replaceAutoSleep=True))["settings"]["replaceAutoSleep"])
+        self.assertTrue(self.store.save_settings(dict(old,shuffle=False))["settings"]["replaceAutoSleep"])
+        with self.assertRaises(ValueError):
+            self.store.save_settings(dict(old,replaceAutoSleep=1))
+
     def test_compression_cap_and_path_safety(self):
         record = self.store.add("../../holiday.jpg", jpeg(1600,1000))
         photo = record["photos"][0]
@@ -216,6 +224,176 @@ class PhotoUiTests(unittest.TestCase):
                 self.assertFalse(window.photo_frame_button.isVisible())
             finally:
                 main.set_ui_theme("glass")
+                self.app.removeEventFilter(window)
+                window.close();window.deleteLater()
+                QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+                self.app.processEvents()
+
+    def test_optional_auto_sleep_uses_photos_and_preserves_manual_device_sleep(self):
+        from contextlib import ExitStack
+        from PyQt5.QtCore import QTimer,QCoreApplication,QEvent,Qt
+        from PyQt5.QtTest import QTest
+        from unittest.mock import Mock
+        import main
+        import time
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            store=photo_frame.PhotoStore(root)
+            stack.enter_context(patch.object(main,"PHOTO_STORE",store))
+            for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state",
+                         "poll_visible_page_now","refresh_alarm_state","update_sync_button_state","_ui_stall_watchdog","run_async",
+                         "_run_display_power_command"):
+                stack.enter_context(patch.object(main.MainWindow,name,Mock()))
+            stack.enter_context(patch.object(main.MainWindow,"read_screen_brightness_percent",return_value=100))
+            stack.enter_context(patch.object(main.Page,"run_async",lambda *a,**k:None))
+            window=main.MainWindow()
+            try:
+                for owner in (window,*window.pages.values()):
+                    for value in vars(owner).values():
+                        if isinstance(value,QTimer):value.stop()
+                window.header.clock.stop()
+                window.resize(1280,800);window.show();self.app.processEvents()
+                window.s.thermostat={"currentTemp":70,"targetTemp":72,"mode":"cool","fan":"auto"}
+                window.s.config["display"]={"inactivityAutoOffEnabled":True,"inactivityAutoOffMinutes":1,
+                    "motionAutoSleepEnabled":True,"motionAutoSleepMinutes":1,"motionAutoWakeEnabled":True}
+                store.add("a.jpg",jpeg(90,60))
+                def settings(**changes):
+                    store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,**changes))
+                    window.refresh_photo_frame()
+                def idle():
+                    window._last_user_activity_at=time.monotonic()-120
+                    window.check_display_sleep_idle()
+                def wake():
+                    window.wake_display_screen(source="touch")
+                    window._display_wake_block_until=0
+                settings(enabled=True)
+                idle()
+                self.assertTrue(window._display_sleeping)  # opt-in only
+                self.assertFalse(window.photo_frame_active())
+                wake()
+                settings(enabled=True,replaceAutoSleep=True,durationMinutes=1)
+                idle()
+                self.assertTrue(window.photo_frame_active())
+                self.assertTrue(window._photo_frame_auto_sleep)
+                self.assertFalse(window._display_sleeping)
+                self.assertEqual(window._screen_brightness_pct,50)
+                # Tap wakes the frame without allowing the tap through to HVAC.
+                QTest.mouseClick(window.photo_frame_overlay,Qt.LeftButton)
+                self.assertFalse(window.photo_frame_active())
+                self.assertFalse(window._display_sleeping)
+                self.assertEqual(window._screen_brightness_pct,100)
+                window.check_display_sleep_idle()
+                self.assertFalse(window.photo_frame_active())
+                # Duration expiration performs actual sleep, not a new slideshow.
+                idle()
+                window.photo_frame_overlay._duration_timer.timeout.emit()
+                self.assertTrue(window._display_sleeping)
+                self.assertFalse(window.photo_frame_active())
+                wake()
+                # The moon is still a real touch-only sleep.
+                window.sleep_button.click()
+                self.assertTrue(window._display_sleeping)
+                self.assertEqual(window._display_sleep_source,"manual")
+                self.assertFalse(window.photo_frame_active())
+                window.wake_display_screen(source="motion")
+                self.assertTrue(window._display_sleeping)
+                wake()
+                # Local no-motion timeout is also an inactivity path.
+                window._last_motion_activity_at=time.monotonic()-120
+                window.handle_screen_motion_completed({"result":{"available":True,"motion":False}})
+                self.assertTrue(window.photo_frame_active())
+                window.handle_screen_motion_completed({"result":{"available":True,"motion":True}})
+                self.assertFalse(window.photo_frame_active())
+                self.assertFalse(window._display_sleeping)
+                # An HA sleep-by-device rule takes over an automatic slideshow,
+                # remains touch-only and restores its normal rule-owned wake.
+                idle()
+                self.assertTrue(window.photo_frame_active())
+                window.s.config["display"]["brightnessEntityRules"]=[{"entityId":"switch.sleep","state":"on","sleepScreen":True,"brightnessPercent":40}]
+                window._screen_brightness_rule_states={"switch.sleep":"on"}
+                window._display_wake_block_until=0
+                window.evaluate_screen_brightness_automation(fresh_entity_states=True)
+                self.assertTrue(window._display_sleeping)
+                self.assertEqual(window._display_sleep_source,"ha_rule")
+                self.assertFalse(window.photo_frame_active())
+                window.wake_display_screen(source="motion")
+                self.assertTrue(window._display_sleeping)
+                window._screen_brightness_rule_states={"switch.sleep":"off"}
+                window.evaluate_screen_brightness_automation(fresh_entity_states=True)
+                self.assertFalse(window._display_sleeping)
+                # The manual photo icon still returns to the thermostat when
+                # its timer ends, even with replacement enabled.
+                window.open_photo_frame()
+                self.assertTrue(window.photo_frame_active())
+                self.assertFalse(window._photo_frame_auto_sleep)
+                window.photo_frame_overlay._duration_timer.timeout.emit()
+                self.assertFalse(window._display_sleeping)
+                self.assertFalse(window.photo_frame_active())
+                # No stored images => auto-off, not a black/empty photo frame.
+                store.remove(store.snapshot()["photos"][0]["id"])
+                idle()
+                self.assertTrue(window._display_sleeping)
+                self.assertFalse(window.photo_frame_active())
+                wake()
+            finally:
+                self.app.removeEventFilter(window)
+                window.close();window.deleteLater()
+                QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+                self.app.processEvents()
+
+    def test_panel_information_shows_live_share_addresses(self):
+        from contextlib import ExitStack
+        from PyQt5.QtCore import QTimer,QCoreApplication,QEvent
+        from PyQt5.QtWidgets import QDialog,QLabel
+        from unittest.mock import Mock
+        from photo_frame_ui import photo_share_connection_text
+        import main
+        share={"enabled":True,"active":True,"message":"Network share ready",
+               "windows":r"\\bedroom-david-photos.local\Photos","smbUrl":"smb://bedroom-david-photos.local/Photos",
+               "ipWindows":r"\\192.168.4.49\Photos","ipSmbUrl":"smb://192.168.4.49/Photos","username":"iha-photos"}
+        for path in ("windows","smbUrl","ipWindows","ipSmbUrl"):
+            self.assertIn(share[path],photo_share_connection_text(share))
+        self.assertIn("Settings PIN",photo_share_connection_text(share))
+        self.assertIn("Disabled",photo_share_connection_text({"enabled":False}))
+        self.assertNotIn("smb://",photo_share_connection_text({"enabled":False}))
+        self.assertIn("unavailable",photo_share_connection_text(None))
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            stack.enter_context(patch.object(main,"PHOTO_STORE",photo_frame.PhotoStore(root)))
+            for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state",
+                         "poll_visible_page_now","refresh_alarm_state","update_sync_button_state","_ui_stall_watchdog","run_async"):
+                stack.enter_context(patch.object(main.MainWindow,name,Mock()))
+            stack.enter_context(patch.object(main.MainWindow,"read_screen_brightness_percent",return_value=100))
+            stack.enter_context(patch.object(main.Page,"run_async",lambda *a,**k:None))
+            window=main.MainWindow()
+            try:
+                for owner in (window,*window.pages.values()):
+                    for value in vars(owner).values():
+                        if isinstance(value,QTimer):value.stop()
+                window.header.clock.stop()
+                window.resize(1280,800);window.show();self.app.processEvents()
+                api=Mock()
+                api.get.side_effect=[{"thermostatName":"Bedroom David","address":"192.168.4.49:8080","version":"17.34",
+                                      "uptime":"System 13 days 22 hours • App 3 days 5 hours","thermal":"51.3°C / 124.3°F • OK"}, {"networkShare":share}]
+                with patch.object(window.s,"api",api):
+                    info=window.load_panel_info()
+                self.assertEqual(info["networkPhotoShare"],share)
+                self.assertEqual(api.get.call_args_list[1].args,("/api/photo-frame/status",))
+                inspected=[]
+                def inspect_dialog(dialog):
+                    dialog.show();self.app.processEvents()
+                    label=dialog.findChild(QLabel,"networkPhotoShareDetails")
+                    if label is not None:
+                        inspected.append((label.text(),label.height(),label.heightForWidth(label.width()),
+                                          label.mapTo(dialog,label.rect().bottomRight()).y(),dialog.height()))
+                    dialog.accept()
+                    return QDialog.Accepted
+                with patch.object(QDialog,"exec_",inspect_dialog):
+                    window._open_info_dialog(info)
+                self.assertEqual(len(inspected),1)
+                displayed,height,needed,bottom,dialog_height=inspected[0]
+                self.assertIn(share["smbUrl"],displayed)
+                self.assertGreaterEqual(height,needed)
+                self.assertLess(bottom,dialog_height)
+            finally:
                 self.app.removeEventFilter(window)
                 window.close();window.deleteLater()
                 QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)

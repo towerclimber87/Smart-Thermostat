@@ -21,8 +21,8 @@ MAX_IMPORT = 16 * 1024 * 1024
 MAX_STORED = 400 * 1024
 MAX_SYNC_TOMBSTONES = 20000
 DEFAULT_SETTINGS = {"enabled": False, "intervalSeconds": 15, "durationMinutes": 0, "shuffle": True,
-                    "networkShareEnabled": False, "syncEnabled": False}
-OPTIONAL_SETTINGS = {"networkShareEnabled", "syncEnabled"}
+                    "networkShareEnabled": False, "syncEnabled": False, "replaceAutoSleep": False}
+OPTIONAL_SETTINGS = {"networkShareEnabled", "syncEnabled", "replaceAutoSleep"}
 ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 
 
@@ -30,7 +30,7 @@ def validate_settings(value):
     if not isinstance(value, dict) or set(value) - set(DEFAULT_SETTINGS) or set(DEFAULT_SETTINGS) - OPTIONAL_SETTINGS - set(value):
         raise ValueError("Invalid photo frame settings")
     result = {**DEFAULT_SETTINGS, **value}
-    for key in ("enabled", "shuffle", "networkShareEnabled", "syncEnabled"):
+    for key in ("enabled", "shuffle", "networkShareEnabled", "syncEnabled", "replaceAutoSleep"):
         if type(result[key]) is not bool:
             raise ValueError("Invalid " + key)
     for key, low, high in (("intervalSeconds", 5, 300), ("durationMinutes", 0, 1440)):
@@ -192,7 +192,7 @@ class PhotoStore:
             value = self.snapshot()
             if not isinstance(settings, dict):
                 raise ValueError("Invalid photo frame settings")
-            # Old 17.32 clients can still save their original four settings
+            # Older clients can still save their original settings
             # without accidentally changing new optional local preferences.
             settings = validate_settings({**{k: value["settings"][k] for k in OPTIONAL_SETTINGS}, **settings})
             if value["settings"] == settings:

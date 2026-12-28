@@ -6,6 +6,30 @@ from PyQt5.QtWidgets import QAbstractButton, QCheckBox, QSizePolicy
 from photo_frame import shuffled_cycle
 
 
+def photo_share_connection_text(share):
+    """Display backend-reported connection paths without constructing guesses."""
+    if not isinstance(share, dict):
+        return "Network photo sharing status unavailable."
+    if not share.get("enabled"):
+        return "Disabled. Enable Network Photo Sharing under Features → Photo Frame."
+    lines = [str(share.get("message") or ("Network share ready" if share.get("active") else "Share not ready"))]
+    windows, smb_url = share.get("windows"), share.get("smbUrl")
+    if windows:
+        lines.extend(["Windows:", str(windows)])
+    if smb_url:
+        lines.extend(["iPhone / iPad Files:", str(smb_url)])
+    ip_windows, ip_smb_url = share.get("ipWindows"), share.get("ipSmbUrl")
+    if ip_windows and ip_windows != windows:
+        lines.extend(["IP fallback:", str(ip_windows)])
+        if ip_smb_url and ip_smb_url != smb_url:
+            lines.append(str(ip_smb_url))
+    elif ip_smb_url and ip_smb_url != smb_url:
+        lines.extend(["IP fallback:", str(ip_smb_url)])
+    lines.append("Username: " + str(share.get("username") or "iha-photos"))
+    lines.append("Password: Settings PIN")
+    return "\n".join(lines)
+
+
 class PhotoOptionCheckBox(QCheckBox):
     """Large, full-row touch target with explicit tick and selected state."""
     def __init__(self, label, parent=None):
@@ -67,6 +91,7 @@ class PhotoFrameButton(QAbstractButton):
 
 class PhotoFrameOverlay(QAbstractButton):
     finished = pyqtSignal()
+    playbackEnded = pyqtSignal()  # duration elapsed or all images unreadable
 
     def __init__(self, store, parent=None):
         super().__init__(parent)
@@ -85,7 +110,7 @@ class PhotoFrameOverlay(QAbstractButton):
         self._slide_timer.timeout.connect(self._advance)
         self._duration_timer = QTimer(self)
         self._duration_timer.setSingleShot(True)
-        self._duration_timer.timeout.connect(self.finished)
+        self._duration_timer.timeout.connect(self.playbackEnded)
         self.clicked.connect(self.finished)
         self.hide()
 
@@ -129,7 +154,7 @@ class PhotoFrameOverlay(QAbstractButton):
         if not self.active():
             return
         if not self._load_next():
-            self.finished.emit()
+            self.playbackEnded.emit()
             return
         self._slide_timer.start(self._settings["intervalSeconds"] * 1000)
 

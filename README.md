@@ -37,7 +37,7 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Photo Frame (17.33)
+## Photo Frame (17.34)
 
 Photo Frame is optional. In **Comfort Setup → Features → Photo Frame**, check
 **Enable Photo Frame** and save. The icon appears to the right of the sleep
@@ -55,10 +55,28 @@ automation target is restored on exit. Tap the screen to exit. HVAC continues
 running; explicit HA sleep, thermal protection, alarm and panel-lock behavior
 take priority. Uploads/deletions can update the active slideshow.
 
+**Replace Auto Sleep with Photo Frame** is an additional optional checkbox,
+disabled by default. When both Photo Frame and this option are enabled, the
+existing touch-inactivity and no-motion auto-off timeouts start the photo
+slideshow instead of turning the display off. The manual sleep moon and any
+Home Assistant entity rule configured to sleep the screen still turn the
+display completely off, even when a slideshow is already active. A tap exits
+the automatic frame without passing the touch to the thermostat controls.
+If Motion auto on is enabled, a new motion detection also exits an automatic
+frame. The configured total photo duration applies: 0 runs continuously;
+a finite duration ends in actual screen sleep (manual photo playback still
+returns to the thermostat). If the photo library is empty or unreadable,
+the inactivity timeout falls back to ordinary screen sleep. This option
+does not change time-of-day brightness settings or entity-rule ownership.
+
 ### Network photo upload (optional)
 
 Enable **Network Photo Sharing (SMB)** and save. The connection addresses
 appear in the Photo Frame settings/status or Photo Frame Upload dialog.
+They also appear under **Panel Information** (the software/update button to
+the left of Settings): Windows path, iPhone/iPad SMB URL, IP fallback,
+username and Settings PIN reminder, based on the live local share status.
+No PIN value is displayed. Disabled/unavailable shares are labeled.
 For example, a thermostat named Bedroom publishes `bedroom-photos.local`.
 
 - Windows File Explorer / Map Network Drive: `\\bedroom-photos.local\Photos`

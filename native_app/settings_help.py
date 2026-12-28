@@ -35,7 +35,7 @@ SECTIONS = {
         "Photo Frame", "Display your photos as a fullscreen slideshow.",
         "Enable the feature to show a photo icon beside the sleep moon and Photo Frame Upload in the Web UI. "
         "Store up to 60 photos. Set seconds per photo, total duration and random order. Playback is capped at 50% brightness. Tap anywhere to exit. "
-        "Optional Network Photo Sharing uses your Settings PIN. Enable Sync Photos on each panel with matching HA tokens or a common sync key to share uploads and deletions. Sleep, alarm, thermal protection and screen lock take priority."
+        "Replace Auto Sleep with Photo Frame substitutes the slideshow for inactivity and no-motion timeouts. A finite automatic slideshow ends in real sleep; the moon button and HA device sleep always turn off the display. Optional Network Photo Sharing uses your Settings PIN. Enable Sync Photos on each panel with matching HA tokens or a common sync key to share uploads and deletions. Sleep, alarm, thermal protection and screen lock take priority."
     ),
     "Home Assistant Connection": (
         "Connection", "Enter the server address and long-lived access token.",

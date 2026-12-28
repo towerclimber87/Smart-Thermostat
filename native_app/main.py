@@ -141,7 +141,7 @@ from PyQt5.QtWidgets import (
 
 from api import ApiClient, ApiError
 from photo_frame import PhotoStore, DEFAULT_SETTINGS
-from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox
+from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, photo_share_connection_text
 
 PHOTO_STORE = PhotoStore(ROOT_DIR / "data" / "photo-frame")
 
@@ -17598,6 +17598,7 @@ class SettingsDialog(QDialog):
             self.photo_frame_shuffle.setChecked(settings["shuffle"])
             self.photo_frame_network_share.setChecked(settings["networkShareEnabled"])
             self.photo_frame_sync.setChecked(settings["syncEnabled"])
+            self.photo_frame_auto_sleep.setChecked(settings["replaceAutoSleep"])
             self.photo_frame_interval.setValue(settings["intervalSeconds"])
             self.photo_frame_duration.setValue(settings["durationMinutes"])
             self.photo_frame_count.setText(f'{len(data["photos"])} of 60 photos stored. Use Photo Frame Upload in the Web UI to manage photos.')
@@ -17650,6 +17651,7 @@ class SettingsDialog(QDialog):
                     "shuffle": self.photo_frame_shuffle.isChecked(),
                     "networkShareEnabled": self.photo_frame_network_share.isChecked(),
                     "syncEnabled": self.photo_frame_sync.isChecked(),
+                    "replaceAutoSleep": self.photo_frame_auto_sleep.isChecked(),
                     "intervalSeconds": self.photo_frame_interval.value(),
                     "durationMinutes": self.photo_frame_duration.value()}
         self.photo_frame_save.setEnabled(False)
@@ -19699,9 +19701,10 @@ class SettingsDialog(QDialog):
         self.photo_frame_shuffle = PhotoOptionCheckBox("Random photo order")
         self.photo_frame_network_share = PhotoOptionCheckBox("Network Photo Sharing (SMB)")
         self.photo_frame_sync = PhotoOptionCheckBox("Sync photos across thermostats")
-        for option in (self.photo_frame_enabled,self.photo_frame_shuffle,self.photo_frame_network_share,self.photo_frame_sync):
+        self.photo_frame_auto_sleep = PhotoOptionCheckBox("Replace Auto Sleep with Photo Frame")
+        for option in (self.photo_frame_enabled,self.photo_frame_auto_sleep,self.photo_frame_shuffle,self.photo_frame_network_share,self.photo_frame_sync):
             photo.layout().addWidget(option)
-        notice = QLabel("Photo playback is limited to 50% screen brightness. Sharing and sync run only when Photo Frame is enabled. Sync requires the same HA token or shared key on opted-in panels.")
+        notice = QLabel("Photo playback is limited to 50% brightness. Replace Auto Sleep applies to inactivity and no-motion timeouts only; manual and HA device sleep always turn the display off. A finite photo duration then turns the screen off. Sharing and sync require Photo Frame to be enabled. Sync needs matching HA tokens or a shared key.")
         notice.setWordWrap(True)
         notice.setStyleSheet("color:#acc2d8; background:transparent; border:0;")
         photo.layout().addWidget(notice)
@@ -21569,6 +21572,8 @@ class MainWindow(Background):
         self.photo_frame_button.clicked.connect(self.open_photo_frame)
         self.photo_frame_overlay = PhotoFrameOverlay(PHOTO_STORE, self)
         self.photo_frame_overlay.finished.connect(self.close_photo_frame)
+        self.photo_frame_overlay.playbackEnded.connect(self.finish_photo_frame_playback)
+        self._photo_frame_auto_sleep = False
         self._photo_snapshot = {"settings": dict(DEFAULT_SETTINGS), "photos": [], "revision": ""}
         self.sleep_button.clicked.connect(lambda: self.enter_display_sleep(manual=True))
         self.sync_button = SyncButton(self)
@@ -21915,32 +21920,80 @@ class MainWindow(Background):
             data = {"settings": dict(DEFAULT_SETTINGS), "photos": [], "revision": ""}
         changed = data != self._photo_snapshot
         self._photo_snapshot = data
-        if self.photo_frame_active() and (self.photo_frame_interrupted() or not self.photo_frame_overlay.reconcile(data)):
-            self.close_photo_frame()
+        if self.photo_frame_active():
+            if self.photo_frame_interrupted():
+                self.close_photo_frame()
+            elif (getattr(self, "_photo_frame_auto_sleep", False)
+                  and not data["settings"]["replaceAutoSleep"]):
+                self.finish_photo_frame_playback()
+            elif not self.photo_frame_overlay.reconcile(data):
+                if getattr(self, "_photo_frame_auto_sleep", False):
+                    self.finish_photo_frame_playback()
+                else:
+                    self.close_photo_frame()
         if changed:
             self.position_sleep_controls()
 
-    def open_photo_frame(self):
+    def open_photo_frame(self, *, automatic=False):
         self.refresh_photo_frame()
-        if self.photo_frame_interrupted() or not self._photo_snapshot["settings"]["enabled"]:
-            return
+        if self.photo_frame_active():
+            return True
+        settings = self._photo_snapshot["settings"]
+        if self.photo_frame_interrupted() or not settings["enabled"]:
+            return False
+        if automatic and not settings["replaceAutoSleep"]:
+            return False
         if not self._photo_snapshot["photos"]:
-            self.toast.show_message("Upload photos using Photo Frame Upload in the Web UI")
-            return
+            if not automatic:
+                self.toast.show_message("Upload photos using Photo Frame Upload in the Web UI")
+            return False
         self.photo_frame_overlay.setGeometry(self.rect())
         if not self.photo_frame_overlay.start(self._photo_snapshot):
-            self.toast.show_message("No readable photos. Check the photo library.")
-            return
+            if not automatic:
+                self.toast.show_message("No readable photos. Check the photo library.")
+            return False
+        self._photo_frame_auto_sleep = bool(automatic)
         self._photo_frame_previous_brightness = int(getattr(self,"_screen_brightness_pct",SCREEN_BRIGHTNESS_DEFAULT_PERCENT))
         if self._photo_frame_previous_brightness > 50:
             self.set_screen_brightness_percent(50)
         self.toast.hide()
         self.position_sleep_controls()
+        return self.photo_frame_active()
+
+    def enter_automatic_display_sleep(self):
+        """Only local timeout callers may substitute a slideshow for sleep."""
+        if self._display_sleeping or self.photo_frame_active():
+            return
+        # Avoid reading the photo library or attempting playback during a touch,
+        # protected screen, modal, or assistant interaction.
+        if self.background_interaction_busy() or self._thermal_protection_active:
+            return
+        try:
+            snapshot = PHOTO_STORE.snapshot()
+            settings = snapshot["settings"]
+            if settings["enabled"] and settings["replaceAutoSleep"]:
+                if self.open_photo_frame(automatic=True):
+                    return
+        except (OSError, ValueError, KeyError):
+            pass
+        # Disabled/empty/unreadable library: retain actual screen sleep.
+        self.enter_display_sleep(manual=False)
+
+    def finish_photo_frame_playback(self):
+        """Finite or unreadable automatic playback ends in real sleep, not a loop."""
+        if not self.photo_frame_active():
+            return
+        if getattr(self, "_photo_frame_auto_sleep", False) and not self.photo_frame_interrupted():
+            # Direct call deliberately bypasses the inactivity replacement.
+            self.enter_display_sleep(manual=False)
+        else:
+            self.close_photo_frame()
 
     def close_photo_frame(self):
         if not self.photo_frame_active():
             return
         self.photo_frame_overlay.stop()
+        self._photo_frame_auto_sleep = False
         previous = getattr(self,"_photo_frame_previous_brightness",None)
         self._photo_frame_previous_brightness = None
         target = getattr(self,"_screen_brightness_automation_target",None)
@@ -23387,6 +23440,7 @@ class MainWindow(Background):
         result = data.get("result") if isinstance(data.get("result"), dict) else {}
         available = bool(result.get("available"))
         motion = bool(result.get("motion")) if available else False
+        was_motion_active = self._screen_motion_active
         self._screen_motion_available = available
         self._screen_motion_active = motion
         if not available:
@@ -23396,6 +23450,10 @@ class MainWindow(Background):
         settings = self.current_screen_display_settings()
         if motion:
             self._last_motion_activity_at = now
+            if (bool(settings.get("motionAutoWakeEnabled")) and not was_motion_active
+                    and getattr(self, "_photo_frame_auto_sleep", False) and self.photo_frame_active()):
+                self.close_photo_frame()
+                return
             if (
                 bool(settings.get("motionAutoWakeEnabled"))
                 and getattr(self, "_display_sleeping", False)
@@ -23416,7 +23474,7 @@ class MainWindow(Background):
             return
         timeout_seconds = max(60, int(settings.get("motionAutoSleepMinutes", 5)) * 60)
         if now - float(getattr(self, "_last_motion_activity_at", now)) >= timeout_seconds:
-            self.enter_display_sleep(manual=False)
+            self.enter_automatic_display_sleep()
 
     def check_display_sleep_idle(self):
         try:
@@ -23435,7 +23493,7 @@ class MainWindow(Background):
                 return
             timeout_seconds = max(60, int(settings.get("inactivityAutoOffMinutes", DEFAULT_SCREEN_INACTIVITY_MINUTES)) * 60)
             if time.monotonic() - getattr(self, "_last_user_activity_at", time.monotonic()) >= timeout_seconds:
-                self.enter_display_sleep(manual=False)
+                self.enter_automatic_display_sleep()
         except Exception:
             pass
 
@@ -24116,6 +24174,8 @@ class MainWindow(Background):
         if getattr(self, "_thermal_protection_active", False):
             return
         self._thermal_protection_active = True
+        if self.photo_frame_active():
+            self.close_photo_frame()
         mirror = getattr(self, "_panel_mirror", None)
         if mirror is not None:
             mirror._release()  # Do not leave a synthetic button held during protection.
@@ -24668,10 +24728,23 @@ class MainWindow(Background):
         self.toast.show_message("Loading panel information…", 1800)
         self.run_async(
             "info-load",
-            lambda: self.s.api.get("/api/system/info"),
+            self.load_panel_info,
             self._open_info_dialog,
             self._info_load_failed,
         )
+
+    def load_panel_info(self):
+        """Read the live local share status once when opening the info popup."""
+        info = self.s.api.get("/api/system/info")
+        if not isinstance(info, dict):
+            info = {}
+        try:
+            data = self.s.api.get("/api/photo-frame/status", timeout=2.5)
+            info["networkPhotoShare"] = data.get("networkShare") if isinstance(data, dict) else None
+        except Exception:
+            # A failed share query must not prevent restart/update/Web UI controls.
+            info["networkPhotoShare"] = None
+        return info
 
     def _info_load_failed(self, error: str):
         self._info_dialog_open = False
@@ -24734,6 +24807,20 @@ class MainWindow(Background):
                 v.setWordWrap(True)
                 grid.addWidget(l, row, 0)
                 grid.addWidget(v, row, 1)
+            share_title = QLabel("NETWORK PHOTO SHARING")
+            share_title.setFont(font(9, QFont.Black))
+            share_title.setStyleSheet("color:#46e8ff; letter-spacing:1px;")
+            grid.addWidget(share_title, len(rows), 0, 1, 2)
+            share_details = QLabel(photo_share_connection_text(info.get("networkPhotoShare")))
+            share_details.setObjectName("networkPhotoShareDetails")
+            share_details.setTextFormat(Qt.PlainText)
+            share_details.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            share_details.setWordWrap(True)
+            share_details.setFont(font(10, QFont.DemiBold))
+            share_details.setStyleSheet("color:#f7fbff;")
+            share_details.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+            grid.addWidget(share_details, len(rows)+1, 0, 1, 2)
+            grid.setRowStretch(len(rows)+1, 1)
             content.addWidget(grid_panel, 4)
 
             motion_panel = GlassPanel(radius=22)
