@@ -1,6 +1,10 @@
-## Current bundled IHA integration (10.20.4)
+## Current bundled IHA integration (10.20.5)
 
-The included `Supporting/iha.zip` contains IHA integration version **10.20.4**. Install/merge this package into Home Assistant's existing `/config/custom_components/iha/` directory and restart Home Assistant after updating.
+The included `Supporting/iha.zip` contains IHA integration version **10.20.5**. Install/merge this package into Home Assistant's existing `/config/custom_components/iha/` directory and restart Home Assistant after updating.
+
+## JARVIS queued announcements and Alexa timing (10.20.5)
+
+The integration serializes announcements to the same selected media player until playback cleanup, restoring volume before the next message. Native Alexa uses a minimum 14-second playback estimate plus a one-second recovery interval (longer for longer speech); redundant Echo volume commands are skipped. Separate speakers use independent queues. The dashboard allows successive submissions without waiting for earlier calls to finish and shows the pending dispatch count, while the thermostat displays each queued announcement when dispatch begins. Both JARVIS speech paths share the queue, and media-player detection remains automatic. The queue is in-memory; a restart can interrupt it. Playback completion on Alexa is estimated, not confirmed. Restart Home Assistant and refresh the dashboard after installing. No thermostat software, helpers or YAML changes are necessary for the existing storage-mode dashboard.
 
 ## JARVIS automatic Alexa Devices speech routing (10.20.4)
 

@@ -1,0 +1,44 @@
+IHA Smart Thermostat — Home Assistant integration 10.20.5
+December 27, 2026
+
+JARVIS Announcement Queue / Alexa Timing Fix
+
+The direct Alexa test succeeded after a delay of roughly 15 seconds. The
+10.20.4 integration could dispatch a second message while the previous
+message's background playback cleanup and volume restoration were still
+active. This can cause speech overlap or interruptions.
+
+Changes:
+- FIFO playback queue per selected media player; registered Alexa aliases
+  for the same device share a queue. Separate devices proceed independently.
+- Hold the queue lock until playback and volume restore finish. Alexa
+  uses a minimum 14-second playback window + one-second recovery pause,
+  with text-based longer estimates for longer announcements.
+- Skip redundant native Echo volume commands. Allow one second to settle
+  when changing Echo volume.
+- Preserve native Alexa Devices, Alexa Media Player and Sonos/standard
+  TTS routes and per-thermostat media settings.
+- Dashboard accepts successive submissions without waiting for earlier
+  sends, shows dispatch-pending count, preserves draft text and reports
+  actual action result. The card supports up to 20 outstanding requests.
+- Queue the announcement display with its playback; unique request IDs
+  and ordered processing/response/started/finished callbacks.
+- Queued actions are runtime-only and may be interrupted by HA restart.
+  Alexa completion is estimated; actual speech delivery is not confirmed.
+
+Installation:
+1. Extract this ZIP into the root of the Smart-Thermostat Development repo,
+   overwriting matching files. Commit/push the changes as usual.
+2. Extract the updated Supporting/iha.zip into /config/custom_components/
+   so the included iha directory merges with the installed integration.
+   Do not delete other existing integration files.
+3. Restart Home Assistant and refresh (or hard refresh) the dashboard.
+   For YAML-managed resources only, update the URL query to v=10.20.5.
+4. Send three different messages to one Alexa room back-to-back, then
+   send to another room while the first queue is active.
+
+No thermostat software changes. Integration version 10.20.5.
+Validation: Python/JSON/JavaScript syntax and mocked tests of FIFO timing,
+parallel rooms, target routing, failure/cancellation, volume restoration,
+display ordering and concurrent UI submissions passed. Live Echo/Sonos
+testing remains necessary.
