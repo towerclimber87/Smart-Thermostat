@@ -34,6 +34,7 @@ SECTIONS = {
     "Camera": (
         "Camera", "View assigned Home Assistant cameras and optional trigger views.",
         "Enable Camera, select the cameras you want, set each numbered display position, and choose 2, 4, 6, 8 or 10 per page. "
+        "One assigned camera is fullscreen; tap it to return. With multiple cameras, tap a tile to expand it and tap again to restore the same grid. Auto-Navigate uses three times the usual inactivity delay for Camera. "
         "Visible snapshots refresh once a second when available. Optional trigger entries use new state changes; "
         "any matching entry opens the selected one or two cameras for the configured timeout (one camera uses the full screen), then returns to the previous tab. "
         "Camera viewing and triggers remain available in Kid Mode. Sleep, screen lock, alarms, thermal protection and JARVIS take priority. Automatic triggers pause during Web UI maintenance. Save Camera Settings to apply."

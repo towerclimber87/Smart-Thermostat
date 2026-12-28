@@ -145,6 +145,7 @@ from photo_frame import PhotoStore, DEFAULT_SETTINGS, PHOTO_FRAME_BRIGHTNESS_CAP
 from camera_view import CameraScreen, CameraController
 from camera_settings import CameraSettingsEditor
 from pin_signal import PinSignalEdit, RoundedPinDialog
+from peer_updates import discovered_update_peers, fetch_peer_updates
 import camera_config
 from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, photo_share_connection_text, photo_share_platform_rows
 
@@ -517,6 +518,7 @@ AUDIO_PRESET_ORDER: list[tuple[str, str, str, str]] = [
     ("max", "Max", "max", "danger"),
 ]
 AUDIO_IDLE_SECONDS = 120.0
+CAMERA_IDLE_MULTIPLIER = 3
 AUDIO_FAST_NAV_POLL_SECONDS = 2.0
 # These Home Assistant media-player states mean the Audio page is no longer
 # actively playing. Track their duration directly so a paused player cannot
@@ -15282,7 +15284,7 @@ class AudioSettingsDialog(QDialog):
         self.auto_nav.setChecked(bool(current.get("autoNavigate", False)))
         nav_lay.addWidget(self.auto_nav)
         desc = QLabel(
-            "Real music jumps to Audio quickly. If you leave Audio while music keeps playing, the panel returns after 2 minutes without touch. Paused, idle, or stopped audio returns to Thermostat after 2 minutes based on the player state itself. TV audio is ignored."
+            "Real music jumps to Audio quickly. If you leave Audio while music keeps playing, the panel returns after 2 minutes without touch. Paused, idle, or stopped audio returns to Thermostat after 2 minutes based on the player state itself. Camera gets three times the normal inactivity delay; automatic camera triggers keep their own timeout. TV audio is ignored."
         )
         desc.setWordWrap(True)
         desc.setFont(font(11, QFont.Black))
@@ -23106,7 +23108,11 @@ class MainWindow(Background):
         self.pages["House"].populate(peers)
 
     def check_auto_navigation(self):
-        if self.current_name == "Camera" or self.photo_frame_active():
+        if self.photo_frame_active():
+            return
+        # The trigger has its own configured timeout and must not be cut
+        # short by the general idle-navigation timer.
+        if self.current_name == "Camera" and self.camera_controller.prior is not None:
             return
         if getattr(self, "_web_restore_in_progress", False) or getattr(self.s, "ha_actions_paused", False):
             return
@@ -23148,7 +23154,11 @@ class MainWindow(Background):
                 else:
                     self._audio_page_inactive_since = 0.0
 
-            if now - getattr(self, "_last_user_activity_at", now) < AUDIO_IDLE_SECONDS:
+            idle_limit = AUDIO_IDLE_SECONDS * (CAMERA_IDLE_MULTIPLIER if self.current_name == "Camera" else 1)
+            last_activity = getattr(self, "_last_user_activity_at", now)
+            if self.current_name == "Camera":
+                last_activity = max(last_activity, getattr(self, "_last_page_change_at", now))
+            if now - last_activity < idle_limit:
                 return
             if now - getattr(self, "_last_auto_nav_at", 0.0) < 15.0:
                 return
@@ -23175,7 +23185,7 @@ class MainWindow(Background):
 
     def single_camera_full_screen(self):
         camera = self.pages.get("Camera")
-        return bool(self.current_name == "Camera" and camera is not None and camera.single_trigger_full_screen())
+        return bool(self.current_name == "Camera" and camera is not None and camera.full_screen_active())
 
     def update_camera_chrome(self):
         full = self.single_camera_full_screen()
@@ -23184,6 +23194,16 @@ class MainWindow(Background):
             self.sleep_button.hide()
         else:
             QTimer.singleShot(0, self.position_sleep_controls)
+
+    def leave_single_camera(self):
+        if self.current_name != "Camera":
+            return
+        prior = getattr(self, "_camera_manual_return_page", "Thermostat")
+        if (prior not in self.pages or prior == "Camera" or self.navigation_locked
+                or getattr(self, "_thermal_protection_active", False)
+                or (prior == "House" and self.header.nav.buttons["House"].isHidden())):
+            prior = "Thermostat"
+        self.set_page(prior, force=True)
 
     def refresh_camera_feature(self):
         controller = getattr(self, "camera_controller", None)
@@ -23194,7 +23214,8 @@ class MainWindow(Background):
         controller.configure(self.s.config)
         t = self.s.thermostat or {}
         safety = str(t.get("safetyMode") or (t.get("outputs") or {}).get("safetyMode") or "").lower()
-        if self.current_name == "Camera" and (not enabled or safety in {"heat", "cool"}):
+        alarm = str(self.s.live_alarm_entity().get("state") or "").lower()
+        if self.current_name == "Camera" and (not enabled or safety in {"heat", "cool"} or alarm in {"pending", "triggered"}):
             self.set_page("Thermostat", force=True)
 
     def set_page(self, name: str, force: bool = False, camera_internal: bool = False):
@@ -23215,10 +23236,16 @@ class MainWindow(Background):
             self.current_name = "Thermostat"
             self.stack.setCurrentWidget(self.pages["Thermostat"])
             self.header.set_page("Thermostat")
+            self.pages["Camera"].reset_manual_focus()
+            self.update_camera_chrome()
             self.toast.show_message(self.lock_restriction_message())
             QTimer.singleShot(60, lambda: self.sync_visible_page("Thermostat"))
             return
         previous_name = self.current_name
+        if name == "Camera" and previous_name != "Camera" and not camera_internal:
+            self._camera_manual_return_page = previous_name
+        if previous_name == "Camera" and name != "Camera":
+            self.pages["Camera"].reset_manual_focus()
         if previous_name == "Thermostat" and name != previous_name:
             thermostat_page = self.pages.get("Thermostat")
             if isinstance(thermostat_page, ThermostatScreen):
@@ -23528,6 +23555,8 @@ class MainWindow(Background):
         if not callbacks:
             return
         if getattr(self, "_thermal_protection_active", False) and not job_id.startswith("device-lockout-"):
+            if job_id.startswith("fetch-update-"):
+                self._fetch_update_flow_busy = False
             self.position_sleep_controls()
             return
         on_success, on_error = callbacks
@@ -24773,7 +24802,7 @@ class MainWindow(Background):
                 button.clicked.connect(lambda _checked=False, value=seconds: request_motion_save({"onTimeSeconds": value}))
             motion_timer.timeout.connect(refresh_motion)
 
-            fetch.clicked.connect(lambda: (dlg.accept(), self.do_fetch_update()))
+            fetch.clicked.connect(lambda: (dlg.accept(), QTimer.singleShot(0, self.do_fetch_update)))
             reboot.clicked.connect(lambda: (dlg.accept(), self.do_restart()))
             backup.clicked.connect(lambda: (dlg.accept(), self.backup_config()))
             close.clicked.connect(dlg.accept)
@@ -24790,19 +24819,100 @@ class MainWindow(Background):
             self._info_dialog_open = False
             self._info_reopen_block_until = time.monotonic() + 1.5
 
-    def do_fetch_update(self):
-        self.toast.show_message("Starting fetch update...", 3500)
-
-        def done(data):
-            data = data if isinstance(data, dict) else {}
-            self.toast.show_message(data.get("message") or "Fetch update started. Panel will restart.", 6500)
-
-        self.run_async(
-            "fetch-update",
-            lambda: self.s.api.post("/api/system/fetch-update", {}, timeout=8.0),
-            done,
-            lambda err: self.toast.show_message(f"Fetch update failed: {err}", 6500),
+    def confirm_fetch_all(self, peers):
+        dlg = QMessageBox(self)
+        dlg.setWindowTitle("Fetch Update")
+        dlg.setIcon(QMessageBox.Question)
+        dlg.setTextFormat(Qt.PlainText)
+        dlg.setText("Do you want to update all devices?")
+        names = ", ".join(peer["name"] for peer in peers[:8])
+        if len(peers) > 8:
+            names += f" and {len(peers)-8} more"
+        dlg.setInformativeText(
+            f"Found {len(peers)+1} thermostat screens, including this one.\n\n"
+            f"Other screens: {names}\n\nYes: Update all devices.\nNo: Update this device only."
         )
+        dlg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        dlg.setDefaultButton(QMessageBox.No)
+        return dlg.exec_() == QMessageBox.Yes
+
+    def do_fetch_update(self):
+        if getattr(self, "_fetch_update_flow_busy", False):
+            self.toast.show_message("Fetch Update is already being processed.", 3500)
+            return
+        if self.navigation_locked or getattr(self, "_thermal_protection_active", False):
+            return
+        self._fetch_update_flow_busy = True
+        self.toast.show_message("Looking for thermostat screens…", 3500)
+
+        def start_local(peer_summary=""):
+            # This panel can restart as soon as the updater starts, so dispatch
+            # and collect every peer result before sending the local request.
+            prefix = peer_summary + "\n" if peer_summary else ""
+            self.toast.show_message(prefix + "Starting update on this screen…", 6500)
+            def done(data):
+                self._fetch_update_flow_busy = False
+                data = data if isinstance(data, dict) else {}
+                if data.get("ok") is not True or not any(data.get(key) is True for key in ("alreadyRunning", "started", "inProgress")):
+                    self.toast.show_message(prefix + "Local update did not confirm its start.", 6500)
+                    return
+                message = ("This screen is already updating." if data.get("alreadyRunning")
+                           else "This screen update started. Panel will restart.")
+                self.toast.show_message(prefix + message, 6500)
+            def failed(err):
+                self._fetch_update_flow_busy = False
+                self.toast.show_message(prefix + f"Local update start not confirmed: {err}", 6500)
+            self.run_async("fetch-update-local", lambda: self.s.api.post("/api/system/fetch-update", {}, timeout=8.0),
+                           done, failed)
+
+        def received_peers(results):
+            good = sum(item.get("ok") is True for item in results)
+            bad = [item for item in results if not item.get("ok")]
+            # Record which peers accepted the request or did not confirm it.
+            # These are launch acknowledgements, not installation completion.
+            for item in results:
+                trace_runtime(f"peer update {item['name']}: {item['status']}" + (f" ({item.get('error')})" if not item.get("ok") else ""))
+            summary = f"{good}/{len(results)} other screens accepted or already updating."
+            if bad:
+                names = ", ".join(item["name"] for item in bad[:3])
+                if len(bad) > 3:
+                    names += f" +{len(bad)-3} more"
+                summary += f"\nNot confirmed: {names}."
+            start_local(summary)
+
+        def discovery_failed(err):
+            if self.navigation_locked or getattr(self, "_thermal_protection_active", False):
+                self._fetch_update_flow_busy = False
+                return
+            if QMessageBox.question(self, "Fetch Update",
+                    "Could not discover other screens. Update this device only?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                start_local()
+            else:
+                self._fetch_update_flow_busy = False
+
+        def discovered(data):
+            if self.navigation_locked or getattr(self, "_thermal_protection_active", False):
+                self._fetch_update_flow_busy = False
+                return
+            try:
+                peers = discovered_update_peers(data)
+            except ValueError as exc:
+                discovery_failed(str(exc))
+                return
+            update_all = bool(peers and self.confirm_fetch_all(peers))
+            if self.navigation_locked or getattr(self, "_thermal_protection_active", False):
+                self._fetch_update_flow_busy = False
+                return
+            if update_all:
+                self.toast.show_message(f"Starting updates on {len(peers)} other screens…", 6500)
+                self.run_async("fetch-update-peers", lambda: fetch_peer_updates(peers), received_peers,
+                               lambda err: start_local(f"Peer update results not confirmed: {err}"))
+            else:
+                start_local()
+
+        self.run_async("fetch-update-discover", lambda: self.s.api.get("/api/house/peers", timeout=4.0),
+                       discovered, discovery_failed)
 
     def do_restart(self):
         if QMessageBox.question(self, "Restart", "Restart the thermostat service?") != QMessageBox.Yes:

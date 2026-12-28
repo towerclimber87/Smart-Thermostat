@@ -18256,6 +18256,14 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                 return _json(self, 200 if result.get("ok") else 400, result)
 
             if path == "/api/system/fetch-update":
+                # House update requests are scoped to the freshly discovered
+                # peer instance. Ordinary local and HA firmware requests keep
+                # their existing behavior; a peer must never fan out again.
+                if isinstance(payload, dict) and "houseId" in payload:
+                    if not _request_client_is_private_network(self):
+                        return _json(self, 403, {"ok": False, "error": "Peer updates are local network only."})
+                    if payload["houseId"] != _HOUSE_ID:
+                        return _json(self, 409, {"ok": False, "error": "Thermostat instance changed. Scan again."})
                 result = _fetch_update_payload()
                 return _json(self, 200 if result.get("ok") else 500, result)
 

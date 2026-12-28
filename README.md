@@ -37,7 +37,7 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Camera (17.42)
+## Camera (17.43)
 
 **Comfort Setup → Features → Camera** enables an optional top navigation tab.
 Choose the Home Assistant camera entities (up to 30), assign their numbered
@@ -46,7 +46,17 @@ display positions, select **2, 4, 6, 8 or
 when disabled. The editor reads the saved backend configuration when opened
 and verifies the persisted settings before reporting success. The grid fits the available touchscreen area without cropping
 camera images, and the previous/next arrows only appear when the corresponding
-page exists.
+page exists. If only one camera is assigned, Camera opens directly in
+fullscreen with no navigation bar or return button; tap the image to go back
+to the previous tab. With multiple cameras, tap any tile to expand it, then
+tap the fullscreen image again to restore the same grid page. Only the
+visible camera refreshes in fullscreen.
+
+With the existing Audio Settings Auto-Navigate option enabled, manual Camera
+views use three times the normal two-minute inactivity interval (six minutes).
+Touching the screen resets inactivity. The existing automatic destination
+(Audio when music is playing, Thermostat otherwise) is unchanged. Trigger
+timeouts and screen sleep settings are independent of this interval.
 
 Like Motorized Screen v1.0.177, camera playback uses the connected Home
 Assistant server's authenticated `/api/camera_proxy/<entity_id>` snapshots
@@ -62,7 +72,8 @@ cadence depends on Home Assistant and camera latency; it is not a video stream.
 choose a state for each (e.g. On for a binary sensor or Any change for a doorbell
 event). The entries are OR conditions: a new matching state change on any
 one opens the same one or two chosen trigger cameras. A single trigger camera
-uses the entire screen with a small return button; two cameras use the grid.
+uses the entire screen; tap it to return. Two cameras use the grid and support
+the same tap-to-expand/tap-to-restore behavior.
 The timeout is 5–300
 seconds (default 30). A new matching event restarts the timeout without
 forgetting the original tab; after timeout the previous tab/page returns.
@@ -83,7 +94,20 @@ package is required. Saved camera assignments are device-local panel
 configuration and survive the standard safe firmware update/JSON backup.
 House Sync copies the complete Camera section, including ordering and triggers,
 alongside Blinds, Lights and Room. Older peers without Camera sync leave local
-Camera settings untouched. Update both panels to 17.41 for Camera sync.
+Camera settings untouched. Use 17.41 or later on both panels for Camera sync.
+
+## Fetch Update for multiple panels (17.43)
+
+From the panel's Info screen, **Fetch Update** scans the same local network as
+House. If other thermostat screens respond, a confirmation lists the detected
+devices and asks whether to update all devices. **Yes** starts the existing safe
+firmware updater on each discovered, reachable peer before starting it on this
+panel. **No** updates only this panel. When no peer is found, the local update
+starts without an extra confirmation. A discovery error instead asks whether
+to update locally. Offline or non-discoverable panels are not updated; the
+status reports peers whose update start could not be confirmed. A launch
+acknowledgement is not a guarantee that installation has finished successfully.
+Each panel retains its own update checks, configuration, and rollback safeguards.
 
 ## Photo Frame (17.38)
 

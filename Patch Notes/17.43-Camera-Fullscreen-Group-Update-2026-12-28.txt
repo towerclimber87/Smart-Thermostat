@@ -1,0 +1,31 @@
+IHA Smart Thermostat — 17.43
+December 28, 2026
+Base: Smart-Thermostat-Development(20261228-183139).zip (17.42)
+
+- Camera: one assigned camera always opens fullscreen. A tap on the
+  fullscreen image returns to the prior screen. With multiple assigned
+  cameras, tapping a tile expands it and tapping the image again restores
+  the same grid/page. Fullscreen hides navigation, pagination, and sleep
+  controls; no X or return button is needed. Only visible camera images
+  are refreshed; image aspect ratio is maintained.
+- Trigger views: one triggered camera uses the full screen and tapping
+  returns to the previous view. Two triggered cameras can be expanded
+  and restored without restarting or overriding their configured timeout.
+  Existing Kid Mode, security, sleep, alarm and thermal protections remain.
+- Auto-Navigate, when enabled, uses three times the existing inactivity
+  duration on the manually opened Camera tab (currently 6 vs 2 minutes).
+  Existing automatic destination behavior is preserved; trigger timeout
+  and screen sleep remain independent.
+- Fetch Update: discover current House peers and present a Yes/No prompt
+  when other panels are found. Yes requests the safe firmware update on
+  every discovered peer before starting the initiating panel's update;
+  No (or no peers found) keeps the update local. Identity is checked
+  before each peer request, with no retry of an unconfirmed updater POST.
+  An unavailable peer does not prevent other updates. Launch status is
+  not installation completion; offline or undiscoverable panels cannot
+  be updated by this command. The existing local updater and HA endpoints
+  continue to work, including peers on compatible prior versions.
+- Validation: 211 tests discovered, 200 passed, 11 existing skips.
+  Full regression suite used offscreen Qt and mocked network/update calls;
+  actual Raspberry Pi screen and LAN firmware deployment remain to be
+  verified on the installed panels.

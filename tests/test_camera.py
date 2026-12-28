@@ -19,9 +19,10 @@ from test_web_mirror import handler
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "native_app"))
-from PyQt5.QtCore import QTimer, QCoreApplication, QEvent
+from PyQt5.QtCore import QTimer, QCoreApplication, QEvent, Qt
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication, QDialog, QWidget, QComboBox
+from PyQt5.QtTest import QTest
 import main
 from camera_view import CameraScreen, CameraController, download_frame
 from test_photo_frame import jpeg
@@ -444,6 +445,20 @@ class CameraQtTests(unittest.TestCase):
                 self.assertEqual(set(camera.tiles),{"camera.camera_50","camera.camera_51"})
                 self.assertTrue(camera.previous.isHidden() and camera.next.isHidden())
                 self.assertEqual(ctrl.timeout.interval(),30000)
+                # Two-trigger grid can be expanded and collapsed without
+                # changing its origin, trigger timeout or selected cameras.
+                camera.tiles[entry(50)["entityId"]].click()
+                self.app.processEvents()
+                self.assertTrue(camera.full_screen_active())
+                self.assertTrue(window.header.isHidden())
+                self.assertEqual(list(camera.tiles), [entry(50)["entityId"]])
+                camera.tiles[entry(50)["entityId"]].click()
+                self.app.processEvents()
+                self.assertFalse(camera.full_screen_active())
+                self.assertFalse(window.header.isHidden())
+                self.assertTrue(ctrl.timeout.isActive())
+                self.assertEqual(ctrl.prior,"Audio")
+                self.assertEqual(ctrl.timeout.interval(),30000)
                 ctrl.apply_states((ctrl._generation,{"binary_sensor.door":"on","event.doorbell":"new"}))
                 self.assertEqual(ctrl.prior,"Audio")
                 ctrl.timeout.timeout.emit()
@@ -476,12 +491,75 @@ class CameraQtTests(unittest.TestCase):
                 self.assertTrue(camera.footer.isHidden())
                 tile=camera.tiles[entry(50)["entityId"]]
                 self.assertEqual(tile.size(),camera.size())
-                self.assertTrue(camera.dismiss.isVisible())
-                camera.dismiss.click()
+                self.assertFalse(hasattr(camera, "dismiss"))
+                QTest.mouseClick(tile, Qt.LeftButton)
                 self.app.processEvents()
                 self.assertEqual(window.current_name,"Lights")
                 self.assertFalse(window.header.isHidden())
                 self.assertFalse(camera.single_trigger_full_screen())
+                # A normal singleton opens in full screen every time.
+                window.s.config["camera"]=config(1)
+                window.refresh_camera_feature()
+                window.set_page("Camera")
+                self.app.processEvents()
+                self.assertTrue(camera.full_screen_active())
+                self.assertTrue(window.header.isHidden())
+                tile=camera.tiles[entry(0)["entityId"]]
+                self.assertEqual(tile.size(),camera.size())
+                tile.click()
+                self.app.processEvents()
+                self.assertEqual(window.current_name,"Lights")
+                self.assertFalse(window.header.isHidden())
+                # Multi-camera page expands a tile and restores the precise
+                # previous page; a last page with one leftover tile still
+                # has navigation arrows until the tile is tapped.
+                window.s.config["camera"]=config(5,4)
+                window.refresh_camera_feature()
+                window.set_page("Camera")
+                camera.navigate(1)
+                self.app.processEvents()
+                self.assertFalse(camera.full_screen_active())
+                self.assertFalse(camera.previous.isHidden())
+                self.assertEqual(camera.page_index,1)
+                tile=camera.tiles[entry(4)["entityId"]]
+                tile.set_frame(QImage(80,60,QImage.Format_RGB32))
+                tile.click()
+                self.app.processEvents()
+                self.assertTrue(camera.full_screen_active())
+                self.assertEqual(camera.tiles[entry(4)["entityId"]].size(),camera.size())
+                self.assertFalse(camera.tiles[entry(4)["entityId"]].image.isNull())
+                self.assertTrue(window.header.isHidden())
+                self.assertTrue(camera.previous.isHidden())
+                camera.tiles[entry(4)["entityId"]].click()
+                self.app.processEvents()
+                self.assertEqual(camera.page_index,1)
+                self.assertFalse(camera.full_screen_active())
+                self.assertFalse(window.header.isHidden())
+                self.assertFalse(camera.previous.isHidden())
+
+                # Idle auto-navigation uses the regular 120-second base x3
+                # for Camera only; new triggers have their independent timer.
+                window.s.config["audio"]={"autoNavigate":True}
+                window._last_auto_nav_at=0
+                with patch.object(window,"poll_audio_for_auto_navigation"), patch.object(window,"audio_page_is_music_playing",return_value=False):
+                    window._last_page_change_at=time.monotonic()-400
+                    window._last_user_activity_at=time.monotonic()-359
+                    window.check_auto_navigation()
+                    self.assertEqual(window.current_name,"Camera")
+                    window._last_user_activity_at=time.monotonic()-361
+                    ctrl.show_trigger()
+                    window._last_page_change_at=time.monotonic()-400
+                    window.check_auto_navigation()
+                    self.assertEqual(window.current_name,"Camera")
+                    ctrl.finish()
+                    self.assertEqual(window.current_name,"Camera")
+                    window.check_auto_navigation()
+                    self.assertEqual(window.current_name,"Thermostat")
+                    window.set_page("Lights")
+                    window._last_auto_nav_at=0
+                    window._last_user_activity_at=time.monotonic()-121
+                    window.check_auto_navigation()
+                    self.assertEqual(window.current_name,"Thermostat")
                 window.set_page("Camera")
                 window.s.config["camera"]={**config(),"enabled":False}
                 window.refresh_camera_feature()

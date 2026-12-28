@@ -8,7 +8,7 @@ from urllib.request import Request, urlopen
 
 from PyQt5.QtCore import QObject, QTimer, Qt, QRectF, QSize, QBuffer, QByteArray, QIODevice, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QImage, QImageReader, QPainter, QPen, QFontMetrics
-from PyQt5.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QLabel, QSizePolicy
+from PyQt5.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QLabel, QSizePolicy, QAbstractButton
 from widgets import RoundButton
 from theme import font
 import camera_config as cc
@@ -39,7 +39,7 @@ def download_frame(base_url, eid, size):
     return reader.read()
 
 
-class CameraTile(QWidget):
+class CameraTile(QAbstractButton):
     def __init__(self, entry, parent=None, *, full_screen=False):
         super().__init__(parent)
         self.entry = entry
@@ -49,6 +49,8 @@ class CameraTile(QWidget):
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.setMinimumSize(0, 0)
         self.setAccessibleName(entry["name"])
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Tap to return" if full_screen else "Tap to expand")
 
     def clear_frame(self, message="Waiting for image…"):
         self.image = QImage()
@@ -100,6 +102,7 @@ class CameraScreen(QWidget):
     frameCompleted = pyqtSignal(object)
     namesCompleted = pyqtSignal(object)
     dismissRequested = pyqtSignal()
+    viewChanged = pyqtSignal()
 
     def __init__(self, state, parent=None):
         super().__init__(parent)
@@ -107,6 +110,8 @@ class CameraScreen(QWidget):
         self.settings = cc.get({})
         self.page_index = 0
         self.temporary = False
+        self._manual_focus = None
+        self._trigger_focus = None
         self.tiles = {}
         self._generation = 0
         self._due = {}
@@ -154,12 +159,6 @@ class CameraScreen(QWidget):
         self.footer.setStyleSheet("color:#d7e9ed; font-weight:700; font-size:14px; background:transparent;")
         self.footer.setFixedHeight(54)  # keep the global sleep button clear
         outer.addWidget(self.footer)
-        self.dismiss = RoundButton("×", min_h=44, parent=self)
-        self.dismiss.setFixedSize(44, 44)
-        self.dismiss.setAccessibleName("Return to previous screen")
-        self.dismiss.setToolTip("Return to previous screen")
-        self.dismiss.clicked.connect(self.dismissRequested)
-        self.dismiss.hide()
         self._rebuild()
 
     def sync(self, config, thermostat=None):
@@ -167,6 +166,8 @@ class CameraScreen(QWidget):
         if settings == self.settings:
             return
         self.settings = settings
+        self._manual_focus = None
+        self._trigger_focus = None
         self._names = {}
         self._names_due = 0.0
         self._names_epoch += 1
@@ -175,13 +176,55 @@ class CameraScreen(QWidget):
             self.temporary = False
         self._rebuild()
 
-    def _entries(self):
+    def _base_entries(self):
         if self.temporary:
             return self.settings["triggerCameras"]
         return cc.page_entries(self.settings["cameras"], self.settings["pageSize"], self.page_index)
 
-    def navigate(self, delta):
+    def _focus(self):
+        return self._trigger_focus if self.temporary else self._manual_focus
+
+    def _set_focus(self, eid):
         if self.temporary:
+            self._trigger_focus = eid
+        else:
+            self._manual_focus = eid
+
+    def _entries(self):
+        entries = self._base_entries()
+        focused = self._focus()
+        return [row for row in entries if row["entityId"] == focused] if focused else entries
+
+    def full_screen_active(self):
+        entries = self.settings["triggerCameras"] if self.temporary else self.settings["cameras"]
+        return bool(self.settings["enabled"] and (len(entries) == 1 or self._focus()))
+
+    def single_trigger_full_screen(self):
+        return bool(self.temporary and self.settings["enabled"] and len(self.settings["triggerCameras"]) == 1)
+
+    def tap_camera(self, eid):
+        if not self.settings["enabled"] or not self.isVisible() or eid not in self.tiles:
+            return
+        if self.full_screen_active():
+            if self._focus():
+                self._set_focus(None)
+                self._rebuild(preserve_frames=True)
+            else:
+                # There is no multi-camera grid for a single selected camera.
+                # The same tap exits to the screen from which it was opened.
+                self.dismissRequested.emit()
+        elif self.guard():
+            self._set_focus(eid)
+            self._rebuild(preserve_frames=True)
+
+    def reset_manual_focus(self):
+        if self._manual_focus is not None:
+            self._manual_focus = None
+            if not self.temporary:
+                self._rebuild()
+
+    def navigate(self, delta):
+        if self.temporary or self.full_screen_active():
             return
         page = min(max(0, self.page_index+delta), cc.page_count(len(self.settings["cameras"]), self.settings["pageSize"])-1)
         if page != self.page_index:
@@ -191,15 +234,8 @@ class CameraScreen(QWidget):
     def set_temporary(self, active):
         if self.temporary != bool(active):
             self.temporary = bool(active)
+            self._trigger_focus = None
             self._rebuild()
-
-    def single_trigger_full_screen(self):
-        return bool(self.temporary and self.settings["enabled"] and len(self.settings["triggerCameras"]) == 1)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.dismiss.move(max(0, self.width()-56), 12)
-        self.dismiss.raise_()
 
     def _invalidate(self):
         self._generation += 1
@@ -207,7 +243,8 @@ class CameraScreen(QWidget):
         for tile in self.tiles.values():
             tile.clear_frame()
 
-    def _rebuild(self):
+    def _rebuild(self, *, preserve_frames=False):
+        frames = {eid: tile.image for eid, tile in self.tiles.items() if not tile.image.isNull()} if preserve_frames else {}
         self._invalidate()
         while self.grid.count():
             item = self.grid.takeAt(0)
@@ -221,7 +258,7 @@ class CameraScreen(QWidget):
             self.grid.setRowStretch(i, 0)
         self.tiles.clear()
         entries = self._entries() if self.settings["enabled"] else []
-        full = self.single_trigger_full_screen()
+        full = self.full_screen_active()
         self.outer.setContentsMargins(0, 0, 0, 0) if full else self.outer.setContentsMargins(18, 8, 18, 8)
         self.outer.setSpacing(0 if full else 6)
         self.camera_row.setSpacing(0 if full else 8)
@@ -230,8 +267,6 @@ class CameraScreen(QWidget):
             policy.setRetainSizeWhenHidden(not full)
             button.setSizePolicy(policy)
         self.footer.setVisible(not full)
-        self.dismiss.setVisible(full)
-        self.dismiss.raise_()
         rows, cols = cc.grid_shape(len(entries))
         for i in range(cols):
             self.grid.setColumnStretch(i, 1)
@@ -241,6 +276,9 @@ class CameraScreen(QWidget):
             name = self._names.get(entry["entityId"], entry["name"])
             tile = CameraTile({**entry, "name": name}, self.grid_host, full_screen=full)
             self.tiles[entry["entityId"]] = tile
+            tile.clicked.connect(lambda _checked=False, eid=entry["entityId"]: self.tap_camera(eid))
+            if entry["entityId"] in frames:
+                tile.set_frame(frames[entry["entityId"]])
             row, col = divmod(index, cols)
             # Center a short final row when possible (e.g. 10 = 4+4+2).
             if row == rows-1:
@@ -248,10 +286,11 @@ class CameraScreen(QWidget):
                 col += (cols-remaining)//2
             self.grid.addWidget(tile, row, col)
         total = cc.page_count(len(self.settings["cameras"]), self.settings["pageSize"])
-        self.previous.setVisible(not self.temporary and self.page_index > 0)
-        self.next.setVisible(not self.temporary and self.page_index < total-1)
+        self.previous.setVisible(not full and not self.temporary and self.page_index > 0)
+        self.next.setVisible(not full and not self.temporary and self.page_index < total-1)
         self.footer.setText("Triggered camera view" if self.temporary else
                             f"Page {self.page_index+1} of {total}" if entries else "No cameras configured")
+        self.viewChanged.emit()
         self.reconcile()
 
     def showEvent(self, event):
@@ -394,7 +433,8 @@ class CameraController(QObject):
         self.pending_until = 0.0
         self.prior = None
         self.page.guard = window.camera_view_allowed
-        self.page.dismissRequested.connect(self.finish)
+        self.page.dismissRequested.connect(self.dismiss_view)
+        self.page.viewChanged.connect(window.update_camera_chrome)
 
     def configure(self, config):
         settings = cc.get(config)
@@ -490,6 +530,12 @@ class CameraController(QObject):
             self.page.set_temporary(True)
             self.window.set_page("Camera", force=True, camera_internal=True)
         self.timeout.start(self.settings["timeoutSeconds"] * 1000)
+
+    def dismiss_view(self):
+        if self.prior is not None:
+            self.finish()
+        else:
+            self.window.leave_single_camera()
 
     def cancel(self):
         self.prior = None
