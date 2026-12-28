@@ -144,6 +144,25 @@ _CONFIG_WEB_PORTAL_ENABLED_UNTIL = 0.0
 _CONFIG_WEB_PORTAL_STARTED_AT = 0.0
 _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT = 0.0
 _CONFIG_WEB_PORTAL_TOKEN = ""
+# Monotonic across service restarts on the same boot; rejects out-of-order UI
+# status replies without a new persisted state or additional SD-card writes.
+_CONFIG_WEB_PORTAL_REVISION = time.monotonic_ns()
+WEB_MAINTENANCE_MESSAGE = "Home Assistant actions paused. Shut Down Web UI to resume normal operation."
+_WEB_MAINTENANCE_ACTION_PATHS = frozenset({
+    "/api/ha/cover/action", "/api/ha/light/action", "/api/ha/room/action",
+    "/api/ha/alarm/action", "/api/ha/media/action", "/api/ha/media/group",
+    "/api/ha/audio/control/action", "/api/ha/audio/switch/action",
+    "/api/ha/device-lockout/action", "/api/sync/arm", "/api/sync/dispatch",
+    "/api/sync/apply", "/api/assistant/process",
+})
+# These POSTs only read information or administer configuration. They neither
+# actuate entities nor run a voice command/automation.
+_WEB_MAINTENANCE_CONFIG_HA_POSTS = frozenset({
+    "/api/template", "/api/services/weather/get_forecasts",
+    "/api/services/iha/get_knowledge", "/api/services/iha/get_jarvis_profile",
+    "/api/services/iha/set_jarvis_profile", "/api/services/iha/remember_knowledge",
+    "/api/services/iha/forget_knowledge",
+})
 _WEB_MIRROR_FRAME_LOCK = threading.Lock()
 _WEB_MIRROR_RESTORE_LOCK = threading.Lock()
 _EXCEL_PREVIEW_KEY = secrets.token_bytes(32)
@@ -3700,14 +3719,26 @@ def _config_portal_url(server_port: int | str | None = None) -> str:
 def _config_web_portal_activate() -> dict:
     now = time.monotonic()
     with _CONFIG_WEB_PORTAL_LOCK:
-        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_STARTED_AT, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT, _CONFIG_WEB_PORTAL_TOKEN
+        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_STARTED_AT, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT, _CONFIG_WEB_PORTAL_TOKEN, _CONFIG_WEB_PORTAL_REVISION
+        global _SYNC_ARMED_UNTIL, _SYNC_ARM_SOURCE, _SYNC_LAST_REQUEST_SIGNATURE, _SYNC_LAST_REQUEST_AT
         if _CONFIG_WEB_PORTAL_ENABLED_UNTIL <= now or not _CONFIG_WEB_PORTAL_TOKEN:
             _CONFIG_WEB_PORTAL_TOKEN = secrets.token_urlsafe(32)
+            _CONFIG_WEB_PORTAL_REVISION = time.monotonic_ns()
+            # A temperature edit in maintenance mode must not fan out to peers,
+            # and a previous armed Sync must not spring back on after shutdown.
+            with _SYNC_ARM_LOCK:
+                _SYNC_ARMED_UNTIL = 0.0
+                _SYNC_ARM_SOURCE = ""
+                _SYNC_LAST_REQUEST_SIGNATURE = ""
+                _SYNC_LAST_REQUEST_AT = 0.0
         _CONFIG_WEB_PORTAL_STARTED_AT = now
         _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT = now
         _CONFIG_WEB_PORTAL_ENABLED_UNTIL = now + CONFIG_WEB_PORTAL_TIMEOUT_SECONDS
         return {
             "active": True,
+            "haActionsPaused": True,
+            "revision": _CONFIG_WEB_PORTAL_REVISION,
+            "maintenanceMessage": WEB_MAINTENANCE_MESSAGE,
             "timeoutSeconds": int(CONFIG_WEB_PORTAL_TIMEOUT_SECONDS),
         }
 
@@ -3715,8 +3746,10 @@ def _config_web_portal_activate() -> dict:
 def _config_web_portal_active(touch: bool = False) -> bool:
     now = time.monotonic()
     with _CONFIG_WEB_PORTAL_LOCK:
-        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT, _CONFIG_WEB_PORTAL_TOKEN
+        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT, _CONFIG_WEB_PORTAL_TOKEN, _CONFIG_WEB_PORTAL_REVISION
         if _CONFIG_WEB_PORTAL_ENABLED_UNTIL <= now:
+            if _CONFIG_WEB_PORTAL_TOKEN or _CONFIG_WEB_PORTAL_ENABLED_UNTIL:
+                _CONFIG_WEB_PORTAL_REVISION = time.monotonic_ns()
             _CONFIG_WEB_PORTAL_ENABLED_UNTIL = 0.0
             _CONFIG_WEB_PORTAL_TOKEN = ""
             return False
@@ -3726,10 +3759,38 @@ def _config_web_portal_active(touch: bool = False) -> bool:
         return True
 
 
+class WebMaintenanceError(RuntimeError):
+    """An attempted device action was rejected, not queued for later."""
+
+
+def _require_ha_actions_available():
+    # Only check the existing memory-only portal lease, never extend it.
+    if _config_web_portal_active(touch=False):
+        raise WebMaintenanceError(WEB_MAINTENANCE_MESSAGE)
+
+
+def _web_maintenance_state() -> dict:
+    with _CONFIG_WEB_PORTAL_LOCK:
+        active = _config_web_portal_active(touch=False)
+        return {"active": active, "haActionsPaused": active,
+                "revision": _CONFIG_WEB_PORTAL_REVISION,
+                "maintenanceMessage": WEB_MAINTENANCE_MESSAGE if active else ""}
+
+
+def _ha_request_requires_action_permission(method, path):
+    method = str(method or "").upper()
+    return method not in {"GET", "HEAD"} and not (
+        method == "POST" and urlparse(str(path)).path in _WEB_MAINTENANCE_CONFIG_HA_POSTS
+    )
+
+
 def _config_web_portal_stop_payload() -> dict:
     with _CONFIG_WEB_PORTAL_LOCK:
-        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_STARTED_AT, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT, _CONFIG_WEB_PORTAL_TOKEN
+        global _CONFIG_WEB_PORTAL_ENABLED_UNTIL, _CONFIG_WEB_PORTAL_STARTED_AT, _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT, _CONFIG_WEB_PORTAL_TOKEN, _CONFIG_WEB_PORTAL_REVISION
         was_active = _CONFIG_WEB_PORTAL_ENABLED_UNTIL > time.monotonic()
+        if _CONFIG_WEB_PORTAL_TOKEN or _CONFIG_WEB_PORTAL_ENABLED_UNTIL:
+            _CONFIG_WEB_PORTAL_REVISION = time.monotonic_ns()
+        revision = _CONFIG_WEB_PORTAL_REVISION
         _CONFIG_WEB_PORTAL_ENABLED_UNTIL = 0.0
         _CONFIG_WEB_PORTAL_STARTED_AT = 0.0
         _CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT = 0.0
@@ -3743,21 +3804,24 @@ def _config_web_portal_stop_payload() -> dict:
         "ok": True,
         "active": False,
         "wasActive": was_active,
-        "message": "Web UI stopped.",
+        "haActionsPaused": False,
+        "revision": revision,
+        "message": "Web UI stopped. Home Assistant actions resumed.",
     }
 
 
 def _config_web_portal_status_payload(server_port: int | str | None = None) -> dict:
     """Return the temporary Backup / Settings portal state without extending it."""
-    active = _config_web_portal_active(touch=False)
     now = time.monotonic()
     with _CONFIG_WEB_PORTAL_LOCK:
+        maintenance = _web_maintenance_state()
+        active = maintenance["active"]
         enabled_until = float(_CONFIG_WEB_PORTAL_ENABLED_UNTIL or 0.0)
         started_at = float(_CONFIG_WEB_PORTAL_STARTED_AT or 0.0)
         last_activity_at = float(_CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT or 0.0)
     remaining = max(0, int(round(enabled_until - now))) if active else 0
     return {
-        "active": bool(active),
+        **maintenance,
         "url": _config_portal_url(server_port) if active else None,
         "timeoutSeconds": int(CONFIG_WEB_PORTAL_TIMEOUT_SECONDS),
         "remainingSeconds": remaining,
@@ -3811,6 +3875,9 @@ def _config_web_portal_payload(server_port: int | str | None = None) -> dict:
         "note": "Open this address from a computer on the same network. The portal closes after its inactivity timeout, or when Shut Down Web UI is selected on the panel, in the browser, or through Home Assistant.",
         "resourceMode": "temporary-live-panel-mirror",
         "active": portal.get("active"),
+        "haActionsPaused": portal.get("haActionsPaused"),
+        "revision": portal.get("revision"),
+        "maintenanceMessage": portal.get("maintenanceMessage"),
         "timeoutSeconds": portal.get("timeoutSeconds"),
     }
 
@@ -5120,7 +5187,7 @@ def _legacy_config_transfer_html(server_port: int | str | None = None) -> str:
 <body>
 <main class="wrap">
   <section class="hero">
-    <div><div class="eyebrow">Smart Thermostat Web UI</div><h1>{name}</h1><div class="muted">Legacy configuration forms. Return to the live touchscreen for normal panel controls. The portal closes on shutdown or inactivity.</div></div>
+    <div><div class="eyebrow">Smart Thermostat Web UI</div><h1>{name}</h1><div class="muted">Legacy configuration forms. Home Assistant actions are paused. Shut Down Web UI to resume normal operation. Local thermostat control remains active.</div></div>
     <div class="pill">{address}</div>
   </section>
   <div class="portal-controls"><a class="button" href="/">Return to Live Screen</a><button id="shutdown-web-ui" class="portal-close" type="button">Shut Down Web UI</button></div>
@@ -5268,7 +5335,7 @@ def _legacy_config_transfer_html(server_port: int | str | None = None) -> str:
         <div id="va-knowledge-status" class="status muted">Open this tab to load the shared Home Assistant knowledge file.</div>
       </div>
       <div class="button-row"><button id="va-save" type="button">Save JARVIS Settings</button></div>
-      <div class="test-row"><input id="va-test-text" type="text" value="Tell me the current thermostat temperature in one short sentence."><button id="va-test" type="button" class="secondary">Run Test</button></div>
+      <div class="test-row"><input id="va-test-text" type="text" value="Tell me the current thermostat temperature in one short sentence."><button id="va-test" type="button" class="secondary" disabled title="Shut Down Web UI to run JARVIS commands">Run Test</button></div>
       <div id="va-status" class="status muted">Save the settings, then run a typed test.</div>
     </div>
   </section>
@@ -12073,7 +12140,13 @@ def _fetch_ha_cover_states_for_entities(ha_url: str, token: str, entity_ids: lis
     return [by_id[entity_id] for entity_id in wanted if entity_id in by_id]
 
 
-def _ha_json_request(ha_url: str, token: str, method: str, path: str, payload: dict | None = None, *, timeout: float | None = None) -> object:
+def _ha_json_request(ha_url: str, token: str, method: str, path: str, payload: dict | None = None, *, timeout: float | None = None, authoritative_hvac: bool = False) -> object:
+    # The only bypass is a trusted internal thermostat-output reconciliation
+    # call. HTTP request bodies cannot select this keyword. Never block reads,
+    # HVAC output ON/OFF (including thermal/safety shutdown), or setup/catalogs.
+    needs_permission = not authoritative_hvac and _ha_request_requires_action_permission(method, path)
+    if needs_permission:
+        _require_ha_actions_available()
     # Diagnostic trace for the nursery AC switch.  Every Home Assistant service
     # call in this backend passes through this helper, so logging here tells us
     # the exact code path that issued a turn_on/turn_off/toggle command.
@@ -12115,6 +12188,10 @@ def _ha_json_request(ha_url: str, token: str, method: str, path: str, payload: d
     if not acquired:
         raise RuntimeError("Home Assistant requests are backed up; try again in a moment")
     try:
+        # A queued action may have waited for an HA connection while the
+        # portal was opened. Reject at the final network-dispatch boundary too.
+        if needs_permission:
+            _require_ha_actions_available()
         with request.urlopen(req, timeout=request_timeout) as resp:
             raw = resp.read()
     except error.HTTPError as exc:
@@ -14552,6 +14629,8 @@ def _assistant_knowledge_admin_update(payload: dict) -> dict:
 
 
 def _assistant_process_payload(payload: dict) -> dict:
+    if _config_web_portal_active(touch=False):
+        return {"ok": False, "haActionsPaused": True, "error": WEB_MAINTENANCE_MESSAGE}
     request_started = time.monotonic()
     thermal_protection = _thermal_protection_status()
     if thermal_protection.get("active"):
@@ -15375,6 +15454,7 @@ def _call_alarm_service(
     confirmation: dict | None = None,
     source: str = "",
 ) -> dict:
+    _require_ha_actions_available()
     entity_id = (entity_id or "").strip()
     source = str(source or "unknown").strip() or "unknown"
     if not entity_id.startswith("alarm_control_panel."):
@@ -15897,6 +15977,7 @@ def _call_direct_iha_peer(
     entity-id rename problems and HA service calls that return successfully while
     the destination never receives an Arriving or temperature command.
     """
+    _require_ha_actions_available()
     base_url = _normalize_sync_panel_url(panel_url)
     if not base_url:
         raise ValueError("Destination thermostat does not expose a valid panel URL")
@@ -15938,6 +16019,7 @@ def _call_direct_iha_peer(
         method="POST",
     )
     try:
+        _require_ha_actions_available()
         with request.urlopen(req, timeout=max(2.0, HA_REQUEST_TIMEOUT_SECONDS)) as resp:
             raw = resp.read()
     except error.HTTPError as exc:
@@ -15975,6 +16057,9 @@ def _call_ha_sync_thermostat_services(
     climate entities expose ``iha_panel_url`` so the source panel can address the
     destination directly and receive a real HTTP success/failure response.
     """
+    if _config_web_portal_active(touch=False):
+        return {"ok": False, "error": WEB_MAINTENANCE_MESSAGE,
+                "haActionsPaused": True, "synced": [], "skipped": [], "errors": [], "count": 0}
     # Recheck at delivery in case Kid Mode began after Sync was armed.
     if _read_thermostat_record()["thermostat"].get("kidMode"):
         return {"ok": False, "error": "Kid Mode blocks outgoing Sync",
@@ -16236,7 +16321,10 @@ def _set_sync_arm(payload: dict | None = None) -> dict:
         duration = SYNC_ARM_DURATION_SECONDS
     duration = max(5.0, min(120.0, duration))
 
-    with _SYNC_ARM_LOCK:
+    with _CONFIG_WEB_PORTAL_LOCK, _SYNC_ARM_LOCK:
+        if _config_web_portal_active(touch=False):
+            return {"ok": False, "active": False, "armed": False, "haActionsPaused": True,
+                    "remainingSeconds": 0, "error": WEB_MAINTENANCE_MESSAGE}
         currently_active = time.monotonic() < float(_SYNC_ARMED_UNTIL or 0.0)
         if action in {"off", "disable", "disarm", "cancel"} or (action == "toggle" and currently_active):
             _SYNC_ARMED_UNTIL = 0.0
@@ -16302,6 +16390,9 @@ def _schedule_armed_thermostat_sync(changes: dict) -> dict:
     user action reaches each destination exactly once.
     """
     global _SYNC_LAST_RESULT, _SYNC_LAST_REQUEST_SIGNATURE, _SYNC_LAST_REQUEST_AT
+    if _config_web_portal_active(touch=False):
+        return {"ok": False, "queued": False, "active": False,
+                "haActionsPaused": True, "error": WEB_MAINTENANCE_MESSAGE}
     status = _sync_status_payload()
     if not isinstance(changes, dict) or not changes:
         return {"ok": False, "queued": False, "active": bool(status.get("active")), "error": "Nothing to sync"}
@@ -16535,6 +16626,7 @@ def _block_external_hvac_off_if_owned(entity_id: str, action: str, source: str) 
 
 
 def _call_switch_service(ha_url: str, token: str, entity_id: str, action: str) -> dict:
+    _require_ha_actions_available()
     entity_id = (entity_id or "").strip()
     domain = entity_id.split(".", 1)[0] if "." in entity_id else ""
     if domain not in {"switch", "input_boolean"}:
@@ -16701,6 +16793,7 @@ def _save_panel_feature_config(payload: dict) -> dict:
 
 
 def _device_lockout_action(payload: dict) -> dict:
+    _require_ha_actions_available()
     from native_app.device_lockout import records as lockout_records
     entity_id = str(payload.get("entityId") or "").strip()
     action = str(payload.get("action") or "").strip().lower()
@@ -16726,6 +16819,8 @@ def _device_lockout_action(payload: dict) -> dict:
 
 
 def _call_room_control_service(ha_url: str, token: str, entity_id: str, action: str, code: str | None = None, position: int | float | str | None = None, *, authoritative_hvac: bool = False) -> dict:
+    if not authoritative_hvac:
+        _require_ha_actions_available()
     entity_id = (entity_id or "").strip()
     domain = _room_control_domain(entity_id)
     action = (action or "toggle").strip().lower()
@@ -16767,7 +16862,8 @@ def _call_room_control_service(ha_url: str, token: str, entity_id: str, action: 
         except (TypeError, ValueError):
             raise ValueError("Missing cover position")
         service_payload["position"] = position_value
-    _ha_json_request(ha_url, token, "POST", f"/api/services/{service_domain}/{service}", service_payload)
+    _ha_json_request(ha_url, token, "POST", f"/api/services/{service_domain}/{service}", service_payload,
+                     **({"authoritative_hvac": True} if authoritative_hvac else {}))
     _invalidate_ha_state_cache(ha_url, token)
     try:
         item = _ha_json_request(ha_url, token, "GET", f"/api/states/{entity_id}")
@@ -16904,6 +17000,7 @@ def _fetch_ha_light_states_for_entities(ha_url: str, token: str, entity_ids: lis
 
 
 def _call_light_service(ha_url: str, token: str, entity_id: str, action: str, brightness: int | float | None = None, color: str | None = None, transition: int | float | None = None, refresh: bool = True) -> dict:
+    _require_ha_actions_available()
     entity_id = (entity_id or "").strip()
     if not entity_id.startswith(("light.", "switch.")):
         raise ValueError("Entity must be a light.* or switch.* entity")
@@ -17174,6 +17271,7 @@ def _fetch_ha_audio_control_states(ha_url: str, token: str, controls: dict) -> d
 
 
 def _call_number_service(ha_url: str, token: str, entity_id: str, value: int | float) -> dict:
+    _require_ha_actions_available()
     entity_id = (entity_id or "").strip()
     if not entity_id.startswith("number."):
         raise ValueError("Entity must be a number.* entity")
@@ -17194,6 +17292,7 @@ def _call_number_service(ha_url: str, token: str, entity_id: str, value: int | f
         return {"entityId": entity_id, "name": entity_id, "value": numeric_value, "state": str(numeric_value)}
 
 def _call_media_service(ha_url: str, token: str, entity_id: str, action: str, value: int | float | None = None) -> dict:
+    _require_ha_actions_available()
     entity_id = (entity_id or "").strip()
     if not entity_id.startswith("media_player."):
         raise ValueError("Entity must be a media_player.* entity")
@@ -17237,6 +17336,7 @@ def _call_media_service(ha_url: str, token: str, entity_id: str, action: str, va
 
 
 def _call_media_group_service(ha_url: str, token: str, members: list[str], coordinator_id: str = "", action: str = "toggle") -> dict:
+    _require_ha_actions_available()
     normalized: list[str] = []
     for value in members if isinstance(members, list) else []:
         entity_id = str(value or "").strip()
@@ -17310,6 +17410,7 @@ def _fetch_ha_state(ha_url: str, token: str, entity_id: str) -> dict:
 
 
 def _call_cover_service(ha_url: str, token: str, entity_id: str, action: str, position: int | None = None) -> dict:
+    _require_ha_actions_available()
     entity_id = (entity_id or "").strip()
     if not entity_id.startswith("cover."):
         raise ValueError("Entity must be a cover.* entity")
@@ -17520,7 +17621,9 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
         if path == "/api/screen/lock-command":
             if not _request_client_is_loopback(self):
                 return _json(self, 403, {"ok": False, "error": "Screen lock commands can only be consumed by the local panel."})
-            return _json(self, 200, {"ok": True, "command": _screen_lock_command_payload(), "screenLock": _screen_lock_status_payload()})
+            return _json(self, 200, {"ok": True, "command": _screen_lock_command_payload(),
+                                     "screenLock": _screen_lock_status_payload(),
+                                     "webMaintenance": _web_maintenance_state()})
         if path == "/api/hardware/temperature-sensors":
             refresh = str((query.get("refresh") or [""])[0]).strip().lower() in {"1", "true", "yes", "on"}
             return _json(self, 200, _temperature_sensor_configuration_payload(force=refresh))
@@ -17635,6 +17738,9 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+
+            if path in _WEB_MAINTENANCE_ACTION_PATHS:
+                _require_ha_actions_available()
 
             if path in {"/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync"}:
                 if not (_request_client_is_loopback(self) if path.endswith("/shared") else _request_client_is_private_network(self)):
@@ -18057,6 +18163,8 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                 payload.get("position"),
             )
             return _json(self, 200, {"ok": True, "state": state})
+        except WebMaintenanceError:
+            _json(self, 409, {"ok": False, "haActionsPaused": True, "error": WEB_MAINTENANCE_MESSAGE})
         except Exception as exc:
             _json(self, 502, {"ok": False, "error": str(exc)})
 

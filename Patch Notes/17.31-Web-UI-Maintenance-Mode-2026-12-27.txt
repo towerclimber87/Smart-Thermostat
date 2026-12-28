@@ -1,0 +1,37 @@
+IHA Smart Thermostat — 17.31
+December 27, 2026
+Base: 17.30
+
+Web UI maintenance mode
+- Enter maintenance mode when the existing temporary Web UI is enabled.
+  Both the live browser mirror and the physical panel display a persistent
+  notice: Home Assistant actions are paused; shut down the Web UI to resume.
+- Reject panel-originated Home Assistant device actions during maintenance,
+  including blinds, lights, Room controls, alarm, media, audio presets and
+  volume lock enforcement, device lockout, JARVIS and thermostat peer sync.
+  Enforce the guard in the backend, including at the HA transport boundary.
+  Reject blocked HTTP actions with an explanatory 409 response.
+- Keep local temperature settings, thermostat schedules, configured HVAC
+  relay operation and safety functions running. Only the internal
+  authoritative HVAC output path may bypass the actuation guard.
+  Keep HA read/status access, entity selection, normal settings, Excel,
+  Backup & Restore, and update functions available.
+- Prevent blocked touchscreen actions from optimistically changing displayed
+  device values. Clear pending light changes and peer sync arming on entry,
+  suppress automated audio and lockout enforcement during maintenance, and
+  resume normal enforcement when the portal stops. Previously issued commands
+  cannot be recalled; blocked commands are not replayed on shutdown.
+- Shutdown from browser/panel, HA Web UI switch off, or existing inactivity
+  expiry releases maintenance. Browser tab close alone does not immediately
+  stop the temporary portal. No additional periodic request or disk write
+  is needed for maintenance tracking. This lock does not suspend Home
+  Assistant actions from other independent clients or automations.
+- Preserve the existing 17.30 Excel workflows, system summary, full-screen
+  mirror, firmware icon, backup and restore layout.
+
+Deployment and validation
+- Changed files only, relative to the application root; no device data.
+- All 143 automated tests passed, including 11 maintenance-specific tests.
+  Python compile and browser JavaScript syntax checks passed.
+- The tests use mocked HA and local offscreen Qt; physical Pi, live Home
+  Assistant and an interactive LAN browser have not been tested.

@@ -37,7 +37,7 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Live Web UI (17.30)
+## Live Web UI (17.31)
 
 The temporary Web UI now mirrors the actual native touchscreen, rather than
 recreating its controls in HTML. Enable **Web UI** in Home Assistant or through
@@ -89,10 +89,22 @@ you can dismiss them from the browser.
   setup) remain accessible from Backup & Restore. Use the live screen for
   ordinary settings. Close the Web UI when finished with legacy forms so
   native configuration-backed selections are reloaded.
+- While the temporary Web UI is enabled, the panel enters maintenance mode.
+  A persistent notice on the wall panel and in the browser explains that Home
+  Assistant device actions are paused. Non-HVAC device commands, audio/volume
+  lock, blinds, lights, room controls, alarm actions, device lockout enforcement,
+  JARVIS actions and peer thermostat sync are blocked, not queued for replay.
+  The panel's normal onboard temperature control, including its configured
+  HVAC relays and safety operations, continues. HA status/sensor reads, entity
+  assignments, settings, Excel and Backup & Restore remain available. Other
+  Home Assistant clients and automations are not suspended by this panel.
+  An action already sent before maintenance begins may finish.
 - Shut Down Web UI (browser/panel) or Home Assistant's Web UI switch closes
   access for all browsers without stopping the thermostat. The existing
   inactivity timeout also applies; passive frame/status polling does not
-  extend it. A fresh portal activation is needed after expiry.
+  extend it. Normal panel actions resume when the portal shuts down or expires.
+  Closing a browser tab alone does not immediately release maintenance mode;
+  use Shut Down Web UI when finished. A fresh activation is needed after expiry.
 - The mirror is intended only for a trusted LAN, not public internet
   exposure. The enabled portal allows local network users to view and control
   the actual wall display; it retains the panel's native PIN/lock prompts.

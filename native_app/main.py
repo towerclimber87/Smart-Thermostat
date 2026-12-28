@@ -138,6 +138,8 @@ from PyQt5.QtWidgets import (
 )
 
 from api import ApiClient, ApiError
+
+WEB_MAINTENANCE_MESSAGE = "Home Assistant actions paused. Shut Down Web UI to resume normal operation."
 from hardware_info import HardwareInformationDialog
 from device_lockout import DOMAINS as LOCKOUT_DOMAINS, ALEXA_KEY, DEVICE_KEY, normalize as normalize_lockout, records as lockout_records
 from settings_help import GROUPS as SETTINGS_GROUPS, CONTROLS as SETTINGS_HELP_CONTROLS, section_title, section_description, help_content
@@ -1650,6 +1652,16 @@ class Page(QWidget):
         self.config = config or {}
         self.thermostat = thermostat or {}
 
+    def allow_ha_action(self) -> bool:
+        """Keep assignment/settings available but reject live device operations."""
+        if not getattr(self.s, "ha_actions_paused", False):
+            return True
+        now = time.monotonic()
+        if now - getattr(self, "_last_maintenance_notice", -100.0) >= 1.5:
+            self._last_maintenance_notice = now
+            self.requestToast.emit(WEB_MAINTENANCE_MESSAGE)
+        return False
+
     def run_async(self, name: str, worker: Callable[[], Any], on_success: Callable[[Any], None] | None = None, on_error: Callable[[str], None] | None = None):
         """Run slow API/Home Assistant work off the Qt UI thread.
 
@@ -2888,6 +2900,23 @@ class Header(QWidget):
         self.clock.timeout.connect(self.update_time)
         self.clock.start(1000)
         self.update_time()
+        self.maintenance_notice = QLabel(
+            "Web UI active · Home Assistant actions paused — Shut Down Web UI to resume", self)
+        self.maintenance_notice.setAlignment(Qt.AlignCenter)
+        self.maintenance_notice.setStyleSheet("background:#594622; color:#ffdf9b; font-size:11px; font-weight:900; border:0;")
+        self.maintenance_notice.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.maintenance_notice.setAccessibleName(WEB_MAINTENANCE_MESSAGE)
+        self.maintenance_notice.hide()
+
+    def set_web_maintenance_active(self, active: bool):
+        self.maintenance_notice.setGeometry(0, 0, self.width(), 15)
+        self.maintenance_notice.setVisible(bool(active))
+        self.maintenance_notice.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "maintenance_notice"):
+            self.maintenance_notice.setGeometry(0, 0, self.width(), 15)
 
 
 
@@ -2933,6 +2962,7 @@ class AppState:
         self.thermostat: dict = {}
         self.system_info: dict = {}
         self.last_error = ""
+        self.ha_actions_paused = False
         self.status_refresh_paused_until = 0.0
         # Every background thermostat-status request captures this epoch. Local
         # commands bump it before changing the optimistic UI so a slow response
@@ -5843,6 +5873,12 @@ class HouseScreen(Page):
         self.send("target", value)
 
     def send(self, action, value):
+        if action != "status" and not self.allow_ha_action():
+            self.pending = None
+            if self.remote:
+                self.dial.setData(target=self.remote["targetTemp"])
+            self.message.setText(WEB_MAINTENANCE_MESSAGE)
+            return
         if not self.isVisible():
             return
         if action != "status":
@@ -8069,6 +8105,8 @@ class ThermostatScreen(Page):
         )
 
     def run_door_action(self):
+        if not self.allow_ha_action():
+            return
         if self.reject_locked_control():
             return
         if self._door_action_pending:
@@ -8992,6 +9030,8 @@ class ThermostatScreen(Page):
             open_alarm_entity_picker(self, self.run_async, saved, allowed)
 
     def show_alarm_dialog(self):
+        if not self.allow_ha_action():
+            return
         if getattr(self, "_alarm_picker_busy", False) or self.kid_mode_active() or not self.isVisible() or getattr(self.window(), "current_name", "Thermostat") != "Thermostat":
             return
         """Confirm live HA state before exposing any alarm control.
@@ -10086,6 +10126,8 @@ class RoomScreen(Page):
         return code
 
     def toggle_control(self, ctl: dict):
+        if not self.allow_ha_action():
+            return
         eid = ctl.get("haEntityId") or ""
         if not eid:
             self.requestToast.emit("Hold this entry for 2 seconds to assign a device")
@@ -10105,6 +10147,8 @@ class RoomScreen(Page):
             entered_code = CodeKeypadDialog.get_code(self, "Entry Locked", f"Enter Code for {compact_name(label, 20)}", required_code)
             if entered_code is None:
                 return
+        if not self.allow_ha_action():
+            return
         previous_state = ctl.get("state")
         previous_on = bool(ctl.get("on"))
         if action in {"toggle", "on", "off", "lock", "unlock", "open", "close"}:
@@ -10515,6 +10559,8 @@ class LightsScreen(Page):
         self.sync(self.s.config, self.s.thermostat)
 
     def room_action(self, turn_on: bool):
+        if not self.allow_ha_action():
+            return
         lights = self._active_lights()
         for light in lights:
             bright = None
@@ -10549,6 +10595,10 @@ class LightsScreen(Page):
                 self._send_light_color(item, brightness_for(item), color)
 
         def live_color(color: str):
+            if not self.allow_ha_action():
+                pending["color"] = None
+                live_timer.stop()
+                return
             color = LightColorDialog.clean_color(color)
             pending["color"] = color
             for item in targets:
@@ -10563,6 +10613,8 @@ class LightsScreen(Page):
             flush_color()
 
     def open_room_color_picker(self):
+        if not self.allow_ha_action():
+            return
         lights = self._active_lights()
         rgb_lights = [x for x in lights if bool(x.get("colorSupported"))]
         if not rgb_lights:
@@ -10572,6 +10624,8 @@ class LightsScreen(Page):
         self._open_live_color_dialog(rgb_lights, current, "Room RGB Color")
 
     def open_light_color_picker(self, light: dict):
+        if not self.allow_ha_action():
+            return
         if not light.get("haEntityId"):
             self.requestToast.emit("Hold this light for 2 seconds to assign a device")
             return
@@ -10583,6 +10637,8 @@ class LightsScreen(Page):
         self._open_live_color_dialog([light], current, f"{compact_name(name, 24)} RGB Color")
 
     def toggle_light(self, light: dict):
+        if not self.allow_ha_action():
+            return
         if not light.get("haEntityId"):
             self.requestToast.emit("Hold this light for 2 seconds to assign a device")
             return
@@ -10635,6 +10691,9 @@ class LightsScreen(Page):
         self._light_color_pending.pop(entity_id, None)
 
     def _flush_pending_light_power(self, entity_id: str):
+        if getattr(self.s, "ha_actions_paused", False):
+            self._light_power_pending.pop(entity_id, None)
+            return
         pending = self._light_power_pending.get(str(entity_id or ""))
         if not isinstance(pending, dict):
             return
@@ -10668,6 +10727,8 @@ class LightsScreen(Page):
         return timer
 
     def _send_light_color(self, light: dict, brightness: int, color: str):
+        if not self.allow_ha_action():
+            return
         entity_id = str(light.get("haEntityId") or "")
         if not entity_id:
             return
@@ -10685,6 +10746,9 @@ class LightsScreen(Page):
             timer.start(120)
 
     def _flush_light_color_send(self, entity_id: str):
+        if getattr(self.s, "ha_actions_paused", False):
+            self._light_color_pending.pop(entity_id, None)
+            return
         pending = self._light_color_pending.get(entity_id)
         if not pending:
             return
@@ -10736,6 +10800,9 @@ class LightsScreen(Page):
         QTimer.singleShot(950, self.poll)
 
     def set_brightness(self, light: dict, value: int):
+        if not self.allow_ha_action():
+            self.sync(self.s.config, self.s.thermostat)
+            return
         entity_id = str(light.get("haEntityId") or "")
         if not entity_id or light.get("brightnessSupported") is False:
             return
@@ -10754,6 +10821,9 @@ class LightsScreen(Page):
             timer.start(90)
 
     def _flush_light_send(self, entity_id: str):
+        if getattr(self.s, "ha_actions_paused", False):
+            self._light_pending.pop(entity_id, None)
+            return
         pending = self._light_pending.get(entity_id)
         if not pending:
             return
@@ -10802,6 +10872,8 @@ class LightsScreen(Page):
         QTimer.singleShot(950, self.poll)
 
     def _send_light(self, light: dict, action: str, brightness: int | None = None, color: str | None = None):
+        if not self.allow_ha_action():
+            return
         entity_id = str(light.get("haEntityId") or "")
         if not entity_id:
             return
@@ -11092,12 +11164,17 @@ class BlindsScreen(Page):
             for c, b in zip(self.cards, blinds): c.updateData(b)
 
     def room_action(self, action):
+        if not self.allow_ha_action():
+            return
         active = nested_get(self.config, "blinds", "room", default="living")
         for blind in nested_get(self.config, "blinds", "rooms", active, "blinds", default=[]) or []:
             if blind.get("haEntityId"):
                 self.blind_action(blind, action, quiet=True)
 
     def blind_action(self, blind: dict, action: str, quiet: bool = False, position: int | None = None):
+        if not self.allow_ha_action():
+            self.sync(self.s.config, self.s.thermostat)
+            return
         if not blind.get("haEntityId"):
             self.requestToast.emit("Hold the blind name or card for 2 seconds to assign a device")
             return
@@ -11557,6 +11634,8 @@ class AudioScreen(Page):
                 button.setActive(self.audio_group_is_active(group))
 
     def toggle_audio_group(self, group: dict):
+        if not self.allow_ha_action():
+            return
         members = list(group.get("members") or [])
         if len(members) < 2:
             self.requestToast.emit("Audio group needs at least two players")
@@ -11779,6 +11858,8 @@ class AudioScreen(Page):
         self._audio_number_local.pop(name, None)
 
     def on_audio_number_slider_changed(self, name: str, value: int):
+        if getattr(self.s, "ha_actions_paused", False):
+            return
         actual_value = self._hold_audio_number_local(name, value, 2.0 if self.eq_sliders.get(name, (None, None))[0] and self.eq_sliders[name][0].isSliderDown() else 0.75)
         sl_label = self.eq_sliders.get(name)
         if sl_label:
@@ -11805,10 +11886,14 @@ class AudioScreen(Page):
         self._audio_volume_local = {"value": None, "until": 0.0}
 
     def on_volume_slider_changed(self, value: int):
+        if getattr(self.s, "ha_actions_paused", False):
+            return
         self._hold_audio_volume_local(value, 2.0 if self.volume.isSliderDown() else 0.75)
 
     def adjust_volume(self, delta: int):
         """Move the selected media player's volume in exact 2% increments."""
+        if not self.allow_ha_action():
+            return
         local = self._audio_volume_local_active()
         try:
             current = int(round(float(local.get("value")))) if local else int(self.volume.value())
@@ -11929,6 +12014,10 @@ class AudioScreen(Page):
                 button.setStatus("")
 
     def media_action(self, action: str, value=None):
+        if not self.allow_ha_action():
+            self._clear_audio_volume_local()
+            self.apply_player_state()
+            return
         eid = self.player_id()
         if not eid:
             self.requestToast.emit("No media player selected")
@@ -12025,6 +12114,8 @@ class AudioScreen(Page):
         controls[name] = updated
 
     def apply_audio_preset(self, preset: str):
+        if not self.allow_ha_action():
+            return
         definition = self._audio_preset_definition(preset)
         label = definition.get("label") or "Audio preset"
         if not definition:
@@ -12154,6 +12245,10 @@ class AudioScreen(Page):
         )
 
     def set_number_control(self, name: str, value: int):
+        if not self.allow_ha_action():
+            self._clear_audio_number_local(name)
+            self.apply_audio_control_state()
+            return
         eid = self.control_entity(name)
         if not eid:
             self._clear_audio_number_local(name)
@@ -12190,6 +12285,8 @@ class AudioScreen(Page):
         )
 
     def toggle_audio_switch(self, name: str):
+        if not self.allow_ha_action():
+            return
         eid = self.control_entity(name)
         title = AUDIO_CONTROL_LABELS.get(name, str(name or "").replace("_", " ").title())
         if not eid:
@@ -12386,6 +12483,8 @@ class AudioScreen(Page):
         self.run_async("audio-volume-lock-shared-read", lambda: self.s.api.get("/api/audio/volume-lock/shared"), done, failed)
 
     def toggle_volume_lock(self):
+        if not self.allow_ha_action():
+            return
         if not self.volume_lock_config()["featureEnabled"]:
             return
         raw = self._volume_lock_raw()
@@ -12509,7 +12608,7 @@ class AudioScreen(Page):
         if self.volume_lock_timer.interval() != desired_interval:
             self.volume_lock_timer.setInterval(desired_interval)
         self.update_volume_lock_button()
-        if not cfg.get("active") or self._volume_lock_enforce_running:
+        if not cfg.get("active") or self._volume_lock_enforce_running or getattr(self.s, "ha_actions_paused", False):
             return
 
         media_player_id = str(self.player_id() or "").strip()
@@ -21209,6 +21308,9 @@ class AlarmControlDialog(QDialog):
             btn.setEnabled(not busy)
 
     def send_action(self, action: str, code: str = "", confirmation: dict | None = None):
+        if getattr(self.s, "ha_actions_paused", False):
+            QMessageBox.information(self, "Web UI Active", WEB_MAINTENANCE_MESSAGE)
+            return
         if getattr(self, "_closing", False):
             trace_runtime(f"alarm action ignored after close action={action}")
             return
@@ -21446,6 +21548,7 @@ class MainWindow(Background):
         self._reload_all_running = False
         self._reload_all_pending = False
         self._web_portal_was_active = False
+        self._web_maintenance_revision = -1
         self._web_portal_reload_pending = False
         self._web_restore_in_progress = False
         self._interaction_runtime_sync_pending = False
@@ -21742,9 +21845,13 @@ class MainWindow(Background):
             return []
 
     def sync_is_active(self) -> bool:
+        if getattr(self.s, "ha_actions_paused", False):
+            return False
         return bool(self.sync_peer_entities()) and time.monotonic() < float(getattr(self, "_sync_active_until", 0.0) or 0.0)
 
     def apply_sync_status(self, result: object, *, authoritative: bool = False):
+        if getattr(self.s, "ha_actions_paused", False):
+            return
         info = result if isinstance(result, dict) else {}
         active = bool(info.get("active", info.get("armed", False)))
         pending_generation = int(getattr(self, "_sync_toggle_pending_generation", 0) or 0)
@@ -21946,6 +22053,9 @@ class MainWindow(Background):
         )
 
     def toggle_sync_mode(self):
+        if getattr(self.s, "ha_actions_paused", False):
+            self.toast.show_message(WEB_MAINTENANCE_MESSAGE, 4500)
+            return
         if getattr(self, "navigation_locked", False):
             self.toast.show_message(self.lock_restriction_message())
             return
@@ -22045,6 +22155,9 @@ class MainWindow(Background):
             pass
 
     def flush_peer_sync(self):
+        if getattr(self.s, "ha_actions_paused", False):
+            self._sync_pending_changes = {}
+            return
         if getattr(self, "_sync_apply_running", False):
             self.peer_sync_timer.start(180)
             return
@@ -23162,7 +23275,7 @@ class MainWindow(Background):
         self.pages["House"].populate(peers)
 
     def check_auto_navigation(self):
-        if getattr(self, "_web_restore_in_progress", False):
+        if getattr(self, "_web_restore_in_progress", False) or getattr(self.s, "ha_actions_paused", False):
             return
         if self.current_name == "House":
             return
@@ -23302,6 +23415,8 @@ class MainWindow(Background):
         QTimer.singleShot(350, lambda: self.apply_alexa_lockout_state(bool(self.navigation_locked)))
 
     def check_device_lockout(self):
+        if getattr(self.s, "ha_actions_paused", False):
+            return
         if getattr(self, "_lockout_running", False):
             return
         if self.navigation_locked:
@@ -23324,6 +23439,8 @@ class MainWindow(Background):
         self._start_device_lockout_pass()
 
     def _start_device_lockout_pass(self):
+        if getattr(self.s, "ha_actions_paused", False):
+            return
         if getattr(self, "_lockout_running", False) or self._lockout_pending is None:
             return
         locked, sequence = self._lockout_pending
@@ -23339,7 +23456,7 @@ class MainWindow(Background):
         def worker():
             completed = set()
             for eid, target in targets:
-                if sequence != self._alexa_lockout_sequence:
+                if sequence != self._alexa_lockout_sequence or getattr(self.s, "ha_actions_paused", False):
                     break
                 try:
                     state = self.s.api.post("/api/ha/entity/state", self.s.ha_payload({"entityId": eid}), timeout=5.0)
@@ -23350,7 +23467,7 @@ class MainWindow(Background):
                         continue
                     if current not in ("on", "off"):
                         continue
-                    if sequence != self._alexa_lockout_sequence:
+                    if sequence != self._alexa_lockout_sequence or getattr(self.s, "ha_actions_paused", False):
                         break
                     result = self.s.api.post("/api/ha/device-lockout/action",
                         self.s.ha_payload({"entityId": eid, "action": target}), timeout=5.0)
@@ -23398,6 +23515,7 @@ class MainWindow(Background):
         def done(result):
             self._screen_lock_command_poll_running = False
             data = result if isinstance(result, dict) else {}
+            self.apply_web_maintenance_state(data.get("webMaintenance"))
             command = data.get("command") if isinstance(data.get("command"), dict) else {}
             if not command.get("pending"):
                 return
@@ -23820,6 +23938,61 @@ class MainWindow(Background):
             self._update_thermal_poll_interval(payload)
             self.apply_thermal_protection_state(payload)
 
+    def apply_web_maintenance_state(self, data):
+        """Reflect the backend's lease; never infer it from the browser window."""
+        if not isinstance(data, dict) or type(data.get("active")) is not bool:
+            return
+        revision = data.get("revision")
+        previous_revision = getattr(self, "_web_maintenance_revision", -1)
+        if type(revision) is int:
+            if revision < previous_revision:
+                return
+            self._web_maintenance_revision = revision
+        elif previous_revision >= 0:
+            return
+        active = data["active"]
+        was_active = bool(getattr(self, "_web_portal_was_active", False))
+        self._web_portal_was_active = active
+        self.s.ha_actions_paused = active
+        if hasattr(self, "header") and hasattr(self.header, "set_web_maintenance_active"):
+            self.header.set_web_maintenance_active(active)
+        if active == was_active:
+            return
+        if active:
+            # Drop unsent changes, rather than saving them for shutdown. Keep
+            # issued commands' completion bookkeeping intact so the next state
+            # poll reflects what really happened before the lock took effect.
+            pages = getattr(self, "pages", {})
+            lights = pages.get("Lights")
+            if lights is not None:
+                for attr in ("_light_pending", "_light_color_pending", "_light_power_pending", "_light_settle_until"):
+                    getattr(lights, attr, {}).clear()
+                for attr in ("_light_send_timers", "_light_color_timers"):
+                    for timer in getattr(lights, attr, {}).values():
+                        timer.stop()
+            audio = pages.get("Audio")
+            if audio is not None:
+                audio._clear_audio_volume_local()
+                getattr(audio, "_audio_number_local", {}).clear()
+            house = pages.get("House")
+            if house is not None:
+                house.pending = None
+            self._sync_pending_changes = {}
+            self._sync_active_until = 0.0
+            self._sync_toggle_pending_generation = 0
+            self._sync_toggle_generation = getattr(self, "_sync_toggle_generation", 0) + 1
+            self.peer_sync_timer.stop()
+            self.sync_button.setActive(False, 0)
+            self._alexa_lockout_sequence = getattr(self, "_alexa_lockout_sequence", 0) + 1
+            self._lockout_pending = None
+            self.toast.show_message(WEB_MAINTENANCE_MESSAGE, 5500)
+        else:
+            # Use the pre-existing portal-close reload pathway. Scheduled
+            # enforcement resumes on its next regular pass using fresh states.
+            self._web_portal_reload_pending = True
+            self.toast.show_message("Web UI closed. Home Assistant actions resumed.", 4000)
+            QTimer.singleShot(0, self.refresh_status)
+
     def refresh_status(self):
         if getattr(self, "_status_refresh_running", False):
             return
@@ -23852,11 +24025,7 @@ class MainWindow(Background):
         status = data.get("data")
         if isinstance(status, dict):
             portal = status.get("configWebPortal") or status.get("config_web_portal")
-            if isinstance(portal, dict):
-                active = bool(portal.get("active"))
-                if self._web_portal_was_active and not active:
-                    self._web_portal_reload_pending = True
-                self._web_portal_was_active = active
+            self.apply_web_maintenance_state(portal)
             self.s.ingest_thermostat(status)
             self.apply_thermal_protection_state(status)
             if (self._web_portal_reload_pending and not self.background_interaction_busy()
@@ -24672,7 +24841,7 @@ class MainWindow(Background):
             if not url:
                 self.toast.show_message(f"Web UI failed: {data.get('error') or 'The Web UI address was not returned.'}", 8000)
                 return
-            self._web_portal_was_active = True
+            self.apply_web_maintenance_state(data)
             self.show_config_portal_dialog(data, mode=mode)
 
         self.run_async(
@@ -24686,7 +24855,7 @@ class MainWindow(Background):
         url = str(data.get("url") or "").strip()
         address = str(data.get("address") or "").strip()
         name = str(data.get("thermostatName") or "Smart Thermostat").strip() or "Smart Thermostat"
-        action_text = "view and control the actual touchscreen, including all settings, and manage configuration backups"
+        action_text = "view the touchscreen, configure settings, and manage backups"
 
         dlg = QDialog(self)
         dlg.setModal(True)
@@ -24741,7 +24910,7 @@ class MainWindow(Background):
         url_label.setStyleSheet("color:#ffffff; padding:10px 0;")
         panel_layout.addWidget(url_label)
 
-        note = QLabel("Web UI remains available until Shut Down Web UI is selected here or in the browser, Home Assistant turns it off, or the inactivity timeout is reached. Both devices control the same screen.")
+        note = QLabel("Home Assistant device actions are paused while Web UI is enabled. Temperature control continues. Select Shut Down Web UI here or in the browser to resume, or wait for the inactivity timeout.")
         note.setWordWrap(True)
         note.setFont(font(10, QFont.Bold))
         note.setStyleSheet("color:#9fb0c8;")
@@ -24780,8 +24949,8 @@ class MainWindow(Background):
         self.run_async(
             "config-portal-close",
             lambda: self.s.api.post("/api/system/config-web-portal/close", {}, timeout=3.0),
-            None,
-            None,
+            self.apply_web_maintenance_state,
+            lambda err: self.toast.show_message(f"Unable to close Web UI: {err}", 5000),
         )
 
     def backup_config(self):

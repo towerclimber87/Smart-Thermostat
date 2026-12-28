@@ -139,7 +139,7 @@ class BackendTests(unittest.TestCase):
         self.read = Mock(side_effect=[{'entityId': EID, 'state': 'armed_home'}, {'entityId': EID, 'state': 'disarmed'}])
         self.post = Mock()
         self.audit = Mock()
-        ns = {'time': time, '_read_panel_config_record': lambda: {'config': {'alarm': {'disarmCode': PIN}}}, '_audit_alarm_action': self.audit, '_fetch_ha_alarm_state': self.read, '_ha_json_request': self.post, '_invalidate_ha_state_cache': Mock()}
+        ns = {'time': time, '_read_panel_config_record': lambda: {'config': {'alarm': {'disarmCode': PIN}}}, '_audit_alarm_action': self.audit, '_fetch_ha_alarm_state': self.read, '_ha_json_request': self.post, '_invalidate_ha_state_cache': Mock(), '_require_ha_actions_available': Mock()}
         exec(compile(ast.Module(body=[func], type_ignores=[]), '<backend alarm service>', 'exec'), ns)
         self.call = ns['_call_alarm_service']
         self.confirm = {'method': 'keypad', 'explicitSubmit': True, 'digits': 4, 'confirmedAt': int(time.time()*1000)}
