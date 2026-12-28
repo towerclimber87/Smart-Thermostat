@@ -1,0 +1,23 @@
+IHA Smart Thermostat 17.48
+December 28, 2026
+
+Camera Configuration — consistent native dialog
+- Camera tab Configure (including fullscreen Configure) now uses the same
+  settings detail presentation as Comfort Setup > Features > Camera.
+- Restores the dark rounded dialog and padded gradient content panel,
+  readable camera names, teal Back button, help, description, and footer.
+- Explicitly darkens the scroll viewport and uses the same compact dialog
+  size and scrolling rules. The Save Camera Settings action remains pinned.
+- Shares the existing section-detail presentation and panel construction
+  rather than maintaining a second camera-specific stylesheet.
+- Camera assignments, ordering, page size, trigger settings, verification,
+  Settings PIN access, and thermal-protection dismissal remain unchanged.
+- No backend, configuration/schema, or Home Assistant integration changes.
+
+Validation: offscreen Qt tests compare both entry points with seven assigned
+cameras, including rendered dark background, identical layout geometry,
+vertical scrolling, and pinned Save action. Physical panel verification is
+still recommended.
+
+Installation: extract over the 17.47 project root, preserving paths, then
+use the usual thermostat update/restart process. No config file replacement.

@@ -2,9 +2,9 @@
 import copy
 import threading
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import QWidget, QDialog, QScrollArea, QFrame, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QSpinBox, QSizePolicy
+from PyQt5.QtWidgets import QWidget, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QSpinBox, QSizePolicy
 from widgets import RoundButton, EntityPickerDialog, MiniTextKeyboardDialog
-from theme import font, themed_stylesheet
+from settings_detail_ui import build_settings_detail, settings_panel, center_dialog_on
 from photo_frame_ui import PhotoOptionCheckBox
 import camera_config as cc
 
@@ -375,48 +375,22 @@ class CameraSettingsDialog(QDialog):
         self._jobs = {}
         self._seq = 0
         self.completed.connect(self._complete)
-        self.setModal(True)
-        self.setWindowTitle("Camera Configuration")
-        self.setWindowFlag(Qt.FramelessWindowHint, True)
-        themed_stylesheet(self, """
-            QDialog {background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.5 #182c31,stop:1 #101c23);color:#f7fbff;}
-            QLabel {color:#f7fbff;background:transparent;border:0;}
-            QScrollArea {background:transparent;border:0;}
-            QScrollBar:vertical {width:14px;background:rgba(255,255,255,0.05);border-radius:7px;}
-            QScrollBar::handle:vertical {background:#77bdb9;min-height:36px;border-radius:7px;}
-            QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
-        """, """
-            QDialog {background:#09111f;color:#f7fbff;}
-            QLabel {color:#f7fbff;background:transparent;border:0;}
-            QScrollArea {background:transparent;border:0;}
-            QScrollBar:vertical {width:14px;background:rgba(255,255,255,0.05);border-radius:7px;}
-            QScrollBar::handle:vertical {background:#569bd2;min-height:36px;border-radius:7px;}
-            QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
-        """)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(22, 18, 22, 18)
-        root.setSpacing(10)
-        header = QHBoxLayout()
-        title = QLabel("Camera Configuration")
-        title.setFont(font(22))
-        header.addWidget(title, 1)
-        self.back = RoundButton("Back", min_h=46)
-        self.back.clicked.connect(self.reject)
-        header.addWidget(self.back)
-        root.addLayout(header)
         self.editor = CameraSettingsEditor(self)
-        root.addWidget(self.editor.top_bar)
-        self.editor.top_bar.show()
-        self.scroll = QScrollArea(self)
-        self.scroll.setFrameShape(QFrame.NoFrame)
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroll.setWidget(self.editor)
-        root.addWidget(self.scroll, 1)
-        if parent is not None:
-            self.resize(max(640, min(1120, parent.width()-60)), max(420, min(740, parent.height()-40)))
-        else:
-            self.resize(1000, 700)
+        panel = settings_panel(14)
+        panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setSpacing(8)
+        layout.addWidget(self.editor)
+        layout.addStretch(1)
+        # Match the normal Comfort Setup detail shell, including the help
+        # button, bounded height, pinned save bar, padded dark panel and footer.
+        anchor = parent if parent is not None else self
+        if parent is None:
+            self.resize(1110, 770)
+        self.scroll, self.back = build_settings_detail(
+            self, "Camera", panel, anchor, self.reject, self.editor.top_bar,
+        )
         self.editor.refresh_from_backend()
 
     def run_settings_async(self, name, worker, done, failed):
@@ -466,4 +440,4 @@ class CameraSettingsDialog(QDialog):
         super().showEvent(event)
         parent = self.parentWidget()
         if parent is not None:
-            self.move(parent.frameGeometry().center() - self.rect().center())
+            center_dialog_on(self, parent)

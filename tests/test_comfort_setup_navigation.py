@@ -125,6 +125,67 @@ class ComfortSetupNavigationTests(unittest.TestCase):
         self.check_errors()
         self.assertIs(editor.top_bar.parent(), editor)
 
+    def test_camera_tab_matches_features_camera_layout_and_dark_background(self):
+        from PyQt5.QtCore import QPoint
+        from PyQt5.QtWidgets import QScrollArea, QComboBox, QFrame
+        from camera_settings import CameraSettingsDialog
+        from test_camera import config
+
+        owner = self.dialog
+        self.api.get_config_record.return_value = {
+            "ok": True, "exists": True, "config": {"camera": config(7)}}
+        feature_panel = next(e["panel"] for e in owner._section_entries if e["title"] == "Camera")
+        captured = {}
+
+        def view(dialog, editor, scroll):
+            for _ in range(60):
+                QTest.qWait(10)
+                if editor.loaded:
+                    break
+            self.assertTrue(editor.loaded)
+            self.app.processEvents()
+            self.assertEqual(dialog.windowTitle(), "Camera")
+            self.assertTrue(dialog.findChild(QPushButton, "settings-info:Camera").isVisible())
+            self.assertIsInstance(scroll.widget(), QFrame)
+            self.assertTrue(editor.enabled.isVisible())
+            self.assertTrue(editor.choose_cameras.isVisible())
+            self.assertEqual(len(editor.camera_order.findChildren(QComboBox)), 7)
+            self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+            self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+            self.assertTrue(dialog.rect().contains(scroll.geometry()))
+            # Read an unoccupied pixel beside the camera list's text from the
+            # rendered dialog, not just the stylesheet. A white palette leak
+            # makes the light camera names unreadable here.
+            location = editor.camera_list.mapTo(
+                dialog, QPoint(editor.camera_list.width() - 8, editor.camera_list.height() // 2))
+            self.assertTrue(scroll.geometry().contains(location))
+            pixel = dialog.grab().toImage().pixelColor(location)
+            self.assertLess(max(pixel.red(), pixel.green(), pixel.blue()), 90)
+            return (dialog.size(), dialog.styleSheet(), scroll.geometry(),
+                    scroll.widget().styleSheet(), editor.enabled.geometry(),
+                    editor.camera_list.geometry())
+
+        def feature():
+            leaf = owner._active_section_dialog
+            captured["features"] = view(leaf, owner.camera_settings_editor,
+                                        leaf.findChild(QScrollArea))
+            leaf.accept()
+
+        self.schedule(feature)
+        owner.open_section_dialog("Camera", feature_panel)
+        self.check_errors()
+
+        direct = CameraSettingsDialog(self.state, owner)
+        try:
+            direct.show()
+            self.assertEqual(view(direct, direct.editor, direct.scroll), captured["features"])
+            self.assertTrue(direct.editor.save.isVisible())
+            direct.scroll.verticalScrollBar().setValue(direct.scroll.verticalScrollBar().maximum())
+            self.assertTrue(direct.editor.save.isVisible())
+        finally:
+            direct.close()
+            direct.deleteLater()
+
     def test_nested_back_and_help_keep_widget_values_and_do_not_write(self):
         owner = self.dialog
         control = owner.value_control_widgets["manualChangeoverLockoutMinutes"]
