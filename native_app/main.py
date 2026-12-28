@@ -146,6 +146,7 @@ from camera_view import CameraScreen, CameraController
 from camera_settings import CameraSettingsEditor
 from pin_signal import PinSignalEdit, RoundedPinDialog
 from peer_updates import discovered_update_peers, fetch_peer_updates
+from update_dialog import FetchUpdateDialog
 import camera_config
 from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, photo_share_connection_text, photo_share_platform_rows
 
@@ -24820,21 +24821,10 @@ class MainWindow(Background):
             self._info_reopen_block_until = time.monotonic() + 1.5
 
     def confirm_fetch_all(self, peers):
-        dlg = QMessageBox(self)
-        dlg.setWindowTitle("Fetch Update")
-        dlg.setIcon(QMessageBox.Question)
-        dlg.setTextFormat(Qt.PlainText)
-        dlg.setText("Do you want to update all devices?")
-        names = ", ".join(peer["name"] for peer in peers[:8])
-        if len(peers) > 8:
-            names += f" and {len(peers)-8} more"
-        dlg.setInformativeText(
-            f"Found {len(peers)+1} thermostat screens, including this one.\n\n"
-            f"Other screens: {names}\n\nYes: Update all devices.\nNo: Update this device only."
-        )
-        dlg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        dlg.setDefaultButton(QMessageBox.No)
-        return dlg.exec_() == QMessageBox.Yes
+        return FetchUpdateDialog.ask(self, peers)
+
+    def confirm_fetch_local_after_discovery_failure(self):
+        return FetchUpdateDialog.ask(self, [], discovery_failed=True)
 
     def do_fetch_update(self):
         if getattr(self, "_fetch_update_flow_busy", False):
@@ -24880,16 +24870,22 @@ class MainWindow(Background):
                 summary += f"\nNot confirmed: {names}."
             start_local(summary)
 
+        def cancel_update():
+            self._fetch_update_flow_busy = False
+            self.toast.show_message("Update canceled. No update requests sent.", 3500)
+
         def discovery_failed(err):
             if self.navigation_locked or getattr(self, "_thermal_protection_active", False):
                 self._fetch_update_flow_busy = False
                 return
-            if QMessageBox.question(self, "Fetch Update",
-                    "Could not discover other screens. Update this device only?",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            choice = self.confirm_fetch_local_after_discovery_failure()
+            if self.navigation_locked or getattr(self, "_thermal_protection_active", False):
+                self._fetch_update_flow_busy = False
+                return
+            if choice == FetchUpdateDialog.LOCAL:
                 start_local()
             else:
-                self._fetch_update_flow_busy = False
+                cancel_update()
 
         def discovered(data):
             if self.navigation_locked or getattr(self, "_thermal_protection_active", False):
@@ -24900,16 +24896,20 @@ class MainWindow(Background):
             except ValueError as exc:
                 discovery_failed(str(exc))
                 return
-            update_all = bool(peers and self.confirm_fetch_all(peers))
+            # No peers preserves the existing direct-local behavior.
+            # A dismissed dialog must never be treated as “No, update locally”.
+            choice = self.confirm_fetch_all(peers) if peers else FetchUpdateDialog.LOCAL
             if self.navigation_locked or getattr(self, "_thermal_protection_active", False):
                 self._fetch_update_flow_busy = False
                 return
-            if update_all:
+            if choice == FetchUpdateDialog.ALL and peers:
                 self.toast.show_message(f"Starting updates on {len(peers)} other screens…", 6500)
                 self.run_async("fetch-update-peers", lambda: fetch_peer_updates(peers), received_peers,
                                lambda err: start_local(f"Peer update results not confirmed: {err}"))
-            else:
+            elif choice == FetchUpdateDialog.LOCAL:
                 start_local()
+            else:
+                cancel_update()
 
         self.run_async("fetch-update-discover", lambda: self.s.api.get("/api/house/peers", timeout=4.0),
                        discovered, discovery_failed)

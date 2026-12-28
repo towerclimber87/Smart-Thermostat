@@ -96,16 +96,21 @@ House Sync copies the complete Camera section, including ordering and triggers,
 alongside Blinds, Lights and Room. Older peers without Camera sync leave local
 Camera settings untouched. Use 17.41 or later on both panels for Camera sync.
 
-## Fetch Update for multiple panels (17.43)
+## Fetch Update for multiple panels (17.44)
 
 From the panel's Info screen, **Fetch Update** scans the same local network as
-House. If other thermostat screens respond, a confirmation lists the detected
-devices and asks whether to update all devices. **Yes** starts the existing safe
-firmware updater on each discovered, reachable peer before starting it on this
-panel. **No** updates only this panel. When no peer is found, the local update
-starts without an extra confirmation. A discovery error instead asks whether
-to update locally. Offline or non-discoverable panels are not updated; the
-status reports peers whose update start could not be confirmed. A launch
+House. If other thermostat screens respond, a rounded, theme-matched
+confirmation lists the detected devices and asks whether to update all devices.
+**Yes · Update all** starts the existing safe firmware updater on each
+discovered, reachable peer before starting it on this panel.
+**No · This device only** updates only this panel. **Cancel**, Escape, or closing
+the confirmation dismisses the request without starting any updates, and leaves
+Fetch Update available for another attempt. Cancellation is for the
+confirmation, not an installation already in progress. When no peer is found,
+the local update starts without an extra confirmation as before. A discovery
+error uses the same modern confirmation with only local-update and cancel
+options. Offline or non-discoverable panels are not updated; the status reports
+peers whose update start could not be confirmed. A launch
 acknowledgement is not a guarantee that installation has finished successfully.
 Each panel retains its own update checks, configuration, and rollback safeguards.
 

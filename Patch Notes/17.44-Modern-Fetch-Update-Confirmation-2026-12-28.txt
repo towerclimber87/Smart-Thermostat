@@ -1,0 +1,23 @@
+IHA Smart Thermostat — 17.44
+December 28, 2026
+Base: Smart-Thermostat-Development(20261228-192328).zip (17.43)
+
+- Fetch Update uses a modern, framed glass-style popup instead of the
+  old system message box, with rounded window edges, an update glyph,
+  a scrollable detected-screen list, and large touchscreen buttons.
+  Both Glassy and Original themes are supported. The same native window
+  shaping used by the PIN popup avoids square corners on uncomposited X11.
+- Yes · Update all retains the existing peer-first firmware update flow.
+  No · This device only starts only the local update.
+  Cancel, Escape, or closing the dialog starts no local or remote update
+  and releases the flow guard so Fetch Update can be used again.
+- Discovery errors use a matching local-update/cancel confirmation.
+  When scanning succeeds and finds no other panel, the local update
+  starts directly, as before. Cancellation occurs before dispatch;
+  it does not interrupt an already-running firmware installation.
+- No changes to the firmware updater, discovery protocol, camera,
+  thermostat configuration, or persistent storage.
+- Validation: 218 tests discovered, 207 passed, 11 existing skips.
+  Offscreen Qt rendering was checked in both themes, with actual button,
+  dismissal, and cancellation regression tests. Live Pi/X11 and LAN
+  deployment are not exercised by the tests.
