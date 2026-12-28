@@ -37,13 +37,16 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Camera (17.43)
+## Camera (17.46)
 
 **Comfort Setup → Features → Camera** enables an optional top navigation tab.
 Choose the Home Assistant camera entities (up to 30), assign their numbered
 display positions, select **2, 4, 6, 8 or
-10 cameras per page**, and press **Save Camera Settings**. The tab is hidden
-when disabled. The editor reads the saved backend configuration when opened
+10 cameras per page**, and press **Save Camera Settings**, pinned at the top of
+the Camera editor above its scrolling content. The tab is hidden when disabled.
+The same PIN-protected Camera configuration opens from the adjustment-sliders
+icon on the Camera tab, including a small overlay icon in manual fullscreen
+views. Automatic triggered fullscreen views remain free of overlay controls. The editor reads the saved backend configuration when opened
 and verifies the persisted settings before reporting success. The grid fits the available touchscreen area without cropping
 camera images, and the previous/next arrows only appear when the corresponding
 page exists. If only one camera is assigned, Camera opens directly in
@@ -103,6 +106,31 @@ PIN policies and no unambiguous match, Sync stops without changing settings.
 Version 17.45 verifies the copied layout and the retained local policy together
 against the saved primary file. Genuine verification failures restore the
 original record without replacing its known-good backup with a rejected copy.
+
+## Page controls and Settings PIN synchronization (17.46)
+
+Thermostat retains the software-download and global Settings gear icons.
+Other tabs hide software update and use the adjustment-sliders icon for
+their existing page-specific configuration. The Camera tab opens its
+dedicated editor rather than all Comfort Setup settings.
+
+Changing the four-digit **Settings Access** PIN (not the alarm or Room PIN)
+in Security Codes automatically commits the local change and makes one
+authenticated request to every compatible screen discovered by House on the
+trusted local network. Update all panels to 17.46 or later first. Peers must
+have the same previous PIN to authorize the change; an offline, older, or
+differently configured peer is not silently overwritten. The result identifies
+unconfirmed discovered screens. Reopen settings on an unmatched device and
+change its PIN locally if needed. No polling, retries, or rebroadcast of
+received changes occur, and stale ordinary saves cannot restore the old PIN.
+Explicit changes in the temporary web settings form use the same operation.
+Backup restores remain local.
+
+LAN delivery uses a short-lived, single-use ephemeral encrypted exchange and
+the existing PIN for authorization, not plaintext PINs in peer HTTP bodies.
+The House discovery protocol assumes a trusted private LAN; this is not a
+public-network or hostile-LAN pairing protocol. Concurrent conflicting PIN
+changes may require manual reconciliation rather than overwriting a peer.
 
 ## Fetch Update for multiple panels (17.44)
 

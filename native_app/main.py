@@ -143,7 +143,8 @@ from api import ApiClient, ApiError
 from jarvis_overlay import AssistantOverlay
 from photo_frame import PhotoStore, DEFAULT_SETTINGS, PHOTO_FRAME_BRIGHTNESS_CAP
 from camera_view import CameraScreen, CameraController
-from camera_settings import CameraSettingsEditor
+from camera_settings import CameraSettingsEditor, CameraSettingsDialog
+import settings_pin_sync
 from pin_signal import PinSignalEdit, RoundedPinDialog
 from peer_updates import discovered_update_peers, fetch_peer_updates
 from update_dialog import FetchUpdateDialog
@@ -2341,6 +2342,8 @@ class Header(QWidget):
         self.info.setFont(font(20, QFont.Black))
         self.gear = IconCircle("⚙", "settings", 44, active=False)
         self.gear.setFont(font(16, QFont.Black))
+        self.gear.setToolTip("Thermostat Settings")
+        self.gear.setAccessibleName("Thermostat Settings")
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(42, 15, 42, 15)
@@ -2426,6 +2429,14 @@ class Header(QWidget):
 
     def set_page(self, name: str):
         self.nav.setActive(name)
+        is_thermostat = name == "Thermostat"
+        self.info.setVisible(is_thermostat)
+        self.gear.value = "settings" if is_thermostat else "page-config"
+        self.gear.text = "⚙" if is_thermostat else ""
+        label = "Thermostat Settings" if is_thermostat else f"Configure {name}"
+        self.gear.setToolTip(label)
+        self.gear.setAccessibleName(label)
+        self.gear.update()
         # The thermostat page already has the large center dial, so the small
         # Current/Set pills are redundant there. Keep them visible on Blinds,
         # Audio, Lights, and Room where they provide useful context.
@@ -14497,7 +14508,7 @@ class RoomManagerSettingsDialog(QDialog):
 class SimplePageSettingsDialog(QDialog):
     def __init__(self, page_name: str, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(f"{page_name} Settings")
+        self.setWindowTitle(f"{page_name} Configuration")
         self.setModal(True)
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setMinimumSize(640, 420)
@@ -14512,11 +14523,11 @@ class SimplePageSettingsDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(8)
-        title = QLabel(f"{page_name} Settings")
+        title = QLabel(f"{page_name} Configuration")
         title.setAlignment(Qt.AlignCenter)
         title.setFont(font(27, QFont.Black))
         root.addWidget(title)
-        msg = QLabel("This page does not use the thermostat setup panel. Page-specific controls can be added here later.")
+        msg = QLabel("House discovers your other thermostat screens automatically. To copy setup from another screen, use Thermostat Settings → Sync → House Sync." if page_name == "House" else "This page has no separate configuration.")
         msg.setWordWrap(True)
         msg.setAlignment(Qt.AlignCenter)
         msg.setFont(font(13, QFont.Black))
@@ -16833,6 +16844,9 @@ class SettingsDialog(QDialog):
         divider.setFixedHeight(1)
         divider.setStyleSheet("background:rgba(85,240,255,0.28); border:0;")
         root.addWidget(divider)
+        if title == "Camera":
+            root.addWidget(self.camera_settings_editor.top_bar)
+            self.camera_settings_editor.top_bar.show()
 
         content_scroll = QScrollArea()
         content_scroll.setWidgetResizable(True)
@@ -16872,6 +16886,8 @@ class SettingsDialog(QDialog):
         finally:
             if title == "Internal / External Sources":
                 self.source_temp_refresh_timer.stop()
+            if title == "Camera":
+                self.camera_settings_editor.layout().insertWidget(0, self.camera_settings_editor.top_bar)
             try:
                 restored = content_scroll.takeWidget()
                 if restored is not None:
@@ -16932,33 +16948,33 @@ class SettingsDialog(QDialog):
 
 
     def edit_settings_code(self):
+        if self._settings_write_jobs:
+            return
         code = CodeKeypadDialog.get_code(self, "Settings Code", "New 4-Digit Code")
         if code is None:
             return
         confirmed = CodeKeypadDialog.get_code(self, "Confirm Settings Code", "Re-enter New Code", verify_code=code)
         if confirmed is None:
             return
-        security = self.s.config.setdefault("security", {})
-        previous = str(security.get("settingsCode") or "")
-        security["settingsCode"] = code
-        if hasattr(self, "settings_code_field"):
-            self.settings_code_field.setText(self.masked_code(code))
-        config_snapshot = copy.deepcopy(self.s.config)
+        previous = str((self.s.config.get("security") or {}).get("settingsCode") or "")
 
         def done(record):
-            if isinstance(record, dict):
-                self.s.config = record.get("config") or self.s.config
+            if not isinstance(record, dict) or not record.get("ok"):
+                failed("The Settings PIN change was not confirmed.")
+                return
+            if isinstance(record.get("config"), dict):
+                self.s.config = record["config"]
+            if hasattr(self, "settings_code_field"):
+                self.settings_code_field.setText(self.masked_code(str((self.s.config.get("security") or {}).get("settingsCode") or "")))
             self.saved.emit()
+            QMessageBox.information(self, "Settings PIN", settings_pin_sync.summary(record))
 
         def failed(error):
-            self.s.config.setdefault("security", {})["settingsCode"] = previous
-            if hasattr(self, "settings_code_field"):
-                self.settings_code_field.setText(self.masked_code(previous))
-            QMessageBox.warning(self, "Save failed", error)
+            QMessageBox.warning(self, "Settings PIN", str(error) + "\nClose and reopen Settings to verify the active PIN before retrying.")
 
         self.run_settings_write(
             "settings-code",
-            lambda: self.s.api.save_config(config_snapshot),
+            lambda: self.s.api.post(settings_pin_sync.LOCAL_PATH, {"previousPin": previous, "newPin": code}, timeout=55.0),
             done,
             failed,
         )
@@ -21128,6 +21144,7 @@ class MainWindow(Background):
         self.header.set_locked(self.navigation_locked, self.security_lock_active)
         self.stack.setCurrentWidget(self.pages[self.current_name])
         self.camera_controller = CameraController(self, self.pages["Camera"])
+        self.pages["Camera"].requestConfigure.connect(self.show_settings)
 
         self._brightness_drag_active = False
         self._brightness_drag_start_y = 0.0
@@ -24273,20 +24290,25 @@ class MainWindow(Background):
         if now < getattr(self, "_settings_reopen_block_until", 0):
             return
         self._settings_dialog_open = True
+        requested_page = self.current_name
         try:
             if not self.prompt_settings_code(self, "Settings Locked"):
                 self._settings_reopen_block_until = time.monotonic() + 1.5
                 return
-            if self.current_name in {"Thermostat", "Camera"}:
+            if self.navigation_locked:
+                return
+            if requested_page == "Thermostat":
                 started = time.monotonic()
                 trace_runtime("settings unlock accepted; constructing thermostat settings dialog")
                 dlg = SettingsDialog(self.s, self)
                 trace_runtime(f"thermostat settings dialog constructed in {time.monotonic() - started:.2f}s")
-            elif self.current_name == "Audio":
+            elif requested_page == "Camera":
+                dlg = CameraSettingsDialog(self.s, self)
+            elif requested_page == "Audio":
                 dlg = AudioSettingsDialog(self.s, self)
                 dlg.saved.connect(self.reload_all)
-            elif self.current_name in {"Blinds", "Lights", "Room"}:
-                dlg = RoomManagerSettingsDialog(self.s, self.current_name, self)
+            elif requested_page in {"Blinds", "Lights", "Room"}:
+                dlg = RoomManagerSettingsDialog(self.s, requested_page, self)
                 # Room/Lights/Blinds settings already save their edits directly and
                 # the full panel reload below runs after the dialog closes. Do not
                 # reload the whole app from inside the still-open modal: that blocks
@@ -24294,8 +24316,10 @@ class MainWindow(Background):
                 # panel back underneath the settings page while code checkboxes are
                 # being edited.
             else:
-                dlg = SimplePageSettingsDialog(self.current_name, self)
+                dlg = SimplePageSettingsDialog(requested_page, self)
             dlg.exec_()
+            if isinstance(dlg, CameraSettingsDialog):
+                dlg.deleteLater()
             if isinstance(dlg, SettingsDialog) and not dlg._display_settings_dirty:
                 self.apply_display_theme()
             self.reload_all()
@@ -24307,6 +24331,8 @@ class MainWindow(Background):
             self._settings_reopen_block_until = time.monotonic() + 2.0
 
     def show_info(self):
+        if self.current_name != "Thermostat":
+            return
         if getattr(self, "navigation_locked", False):
             self.toast.show_message(self.lock_restriction_message())
             return

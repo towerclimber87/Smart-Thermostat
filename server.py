@@ -39,6 +39,7 @@ import photo_frame
 import photo_share
 import photo_sync
 import camera_config
+import settings_pin_sync
 import camera_backend
 
 ROOT = Path(__file__).resolve().parent
@@ -2641,7 +2642,8 @@ def _preserve_panel_settings(candidate: dict, existing: dict, *, alarm_selection
 def _write_panel_config_record(config: dict, *, allow_external_air_source_change: bool = False,
                                allow_alarm_selection: bool = False, allow_alarm_code: bool = False,
                                full_restore: bool = False, allow_feature_settings: bool = False, allow_camera_settings: bool = False,
-                               house_sync_room_policies_prepared: bool = False) -> dict:
+                               house_sync_room_policies_prepared: bool = False,
+                               allow_settings_pin_change: bool = False) -> dict:
     with _PANEL_CONFIG_LOCK:
         primary = _panel_config_record_from_path(PANEL_CONFIG_FILE)
         backup = _panel_config_record_from_path(PANEL_CONFIG_BACKUP_FILE)
@@ -2652,7 +2654,8 @@ def _write_panel_config_record(config: dict, *, allow_external_air_source_change
         # A native page can hold an older in-memory config while another page
         # saves a new Settings PIN. Never let a later unrelated full-config save
         # erase that credential merely because its stale payload omitted the
-        # security section. A valid four-digit incoming value still wins.
+        # security section. Only an intentional PIN change or full restore
+        # may replace the saved PIN; stale snapshots cannot undo a peer change.
         candidate = _deepcopy_json(config) if isinstance(config, dict) else {}
         incoming_security = candidate.get("security") if isinstance(candidate.get("security"), dict) else {}
         incoming_code = str(incoming_security.get("settingsCode") or "").strip()
@@ -2697,7 +2700,8 @@ def _write_panel_config_record(config: dict, *, allow_external_air_source_change
 
         existing_security = existing_config.get("security") if isinstance(existing_config.get("security"), dict) else {}
         existing_code = str(existing_security.get("settingsCode") or "").strip()
-        if not re.fullmatch(r"\d{4}", incoming_code) and re.fullmatch(r"\d{4}", existing_code):
+        if re.fullmatch(r"[0-9]{4}", existing_code) and (
+                not (allow_settings_pin_change or full_restore) or not settings_pin_sync.pin_valid(incoming_code)):
             incoming_security = dict(incoming_security)
             incoming_security["settingsCode"] = existing_code
             candidate["security"] = incoming_security
@@ -3384,6 +3388,78 @@ def _verify_settings_pin(payload: object) -> dict:
         if valid:
             result["config"] = config
         return result
+
+
+_SETTINGS_PIN_CHANGE_LOCK = threading.Lock()
+
+
+def _saved_settings_pin(record) -> str:
+    config = record.get("config") if isinstance(record, dict) else None
+    if not isinstance(config, dict):
+        raise ValueError("Saved settings configuration is unavailable.")
+    security = config.get("security") or {}
+    pin = security.get("settingsCode")
+    if not settings_pin_sync.pin_valid(pin):
+        raise ValueError("Saved settings PIN is unavailable.")
+    return pin
+
+
+def _save_settings_pin_locked(record, new_pin):
+    # This caller owns just the Settings PIN, never Alarmo or Room PINs.
+    candidate = _deepcopy_json(record["config"])
+    candidate.setdefault("security", {})["settingsCode"] = new_pin
+    _write_panel_config_record(candidate, allow_settings_pin_change=True)
+    saved = _panel_config_record_from_path(PANEL_CONFIG_FILE)
+    try:
+        verified = _saved_settings_pin(saved) == new_pin
+    except ValueError:
+        verified = False
+    if not verified:
+        _atomic_write_json(PANEL_CONFIG_FILE, record)
+        raise RuntimeError("Settings PIN save could not be verified.")
+    return saved
+
+
+def _change_settings_pin(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid Settings PIN change.")
+    previous, new_pin = payload.get("previousPin"), payload.get("newPin")
+    if not settings_pin_sync.pin_valid(previous) or not settings_pin_sync.pin_valid(new_pin):
+        raise ValueError("Settings PIN must be exactly four digits.")
+    if not _SETTINGS_PIN_CHANGE_LOCK.acquire(blocking=False):
+        raise ValueError("A Settings PIN change is already in progress.")
+    try:
+        with _PANEL_CONFIG_LOCK:
+            record = _read_panel_config_record()
+            if not secrets.compare_digest(previous, _saved_settings_pin(record)):
+                raise ValueError("Settings PIN changed on this screen. Close and reopen settings.")
+            if previous == new_pin:
+                return {"ok": True, "changed": False, "config": record["config"], "peers": []}
+            _save_settings_pin_locked(record, new_pin)
+        # Discovery and peer requests are outside the panel-config lock.
+        # Each receiver only applies once and never invokes this fan-out.
+        discovery_failed = False
+        try:
+            peers = settings_pin_sync.broadcast(_house_discover(), previous, new_pin)
+        except Exception:
+            peers = []
+            discovery_failed = True
+        with _PANEL_CONFIG_LOCK:
+            latest = _read_panel_config_record()
+        return {"ok": True, "changed": True, "config": latest["config"],
+                "peers": peers, "discoveryFailed": discovery_failed}
+    finally:
+        _SETTINGS_PIN_CHANGE_LOCK.release()
+
+
+def _receive_settings_pin(payload, client):
+    with _PANEL_CONFIG_LOCK:
+        record = _read_panel_config_record()
+        previous = _saved_settings_pin(record)
+        def save(new_pin):
+            if new_pin != previous:
+                _save_settings_pin_locked(record, new_pin)
+        return settings_pin_sync.receive_change(payload, client, _HOUSE_ID, previous, save)
 
 
 HOUSE_SYNC_SECTION_SPECS = {
@@ -4718,6 +4794,16 @@ def _config_settings_save(payload: dict) -> dict:
     config = _deepcopy_json(old_config)
     if not isinstance(config, dict):
         config = {}
+    pin_change = None
+    if values.get("settingsCodeChanged") is True:
+        previous = values.get("previousSettingsCode")
+        new_pin = values.get("settingsCode")
+        if not settings_pin_sync.pin_valid(previous) or not settings_pin_sync.pin_valid(new_pin):
+            raise ValueError("Settings PIN must be exactly four digits.")
+        if not secrets.compare_digest(previous, _saved_settings_pin(old_record)):
+            raise ValueError("Settings PIN changed on this screen. Reload values before saving.")
+        if previous != new_pin:
+            pin_change = {"previousPin": previous, "newPin": new_pin}
     groups, lookup, warnings = _settings_entity_catalog()
     del groups
 
@@ -4872,7 +4958,8 @@ def _config_settings_save(payload: dict) -> dict:
         ha["alarmAvailableEntities"] = _settings_prepend_entity(ha.get("alarmAvailableEntities"), selected)
     if alarm_code_changed:
         alarm["disarmCode"] = _settings_code(values, "disarmCode", str(alarm.get("disarmCode") or ""))
-    security["settingsCode"] = _settings_code(values, "settingsCode", str(security.get("settingsCode") or ""))
+    # The Settings PIN is changed only by the explicit authenticated operation
+    # after the rest of this web settings save has succeeded.
 
     if current_temp_entity:
         ha["currentTempEntity"] = current_temp_entity
@@ -4968,6 +5055,14 @@ def _config_settings_save(payload: dict) -> dict:
     except Exception:
         _write_panel_config_record(old_config, allow_external_air_source_change=True, allow_alarm_selection=alarm_selection_changed, allow_alarm_code=alarm_code_changed)
         raise
+
+    if pin_change is not None:
+        try:
+            pin_result = _change_settings_pin(pin_change)
+            warnings.append(settings_pin_sync.summary(pin_result))
+            saved_config = _read_panel_config_record()
+        except (ValueError, RuntimeError, OSError):
+            warnings.append("Other settings saved, but the Settings PIN change could not be confirmed. Reload values before retrying.")
 
     _LOCAL_TEMP_SENSOR_CONFIG_CACHE["mtimeNs"] = None
     _LOCAL_TEMP_SENSOR_CONFIG_CACHE["config"] = None
@@ -5615,7 +5710,7 @@ function setThermostatForm(s,e,telemetry) {{
   qs('ts-name').value=s.name||''; qs('ts-fan').value=s.fan||'auto'; qs('ts-kid-mode').checked=!!s.kidMode; qs('ts-orientation').value=s.screenOrientation||'upright'; qs('ts-away-heat').value=s.awayHeat; qs('ts-away-cool').value=s.awayCool; qs('ts-intimacy-enabled').checked=s.intimacyHoldEnabled!==false; qs('ts-intimacy-temp').value=s.intimacyHoldTargetTemp;
   qs('ts-cool-min').value=s.coolMin; qs('ts-cool-max').value=s.coolMax; qs('ts-heat-min').value=s.heatMin; qs('ts-heat-max').value=s.heatMax; qs('ts-safety-low').value=s.safetyLow; qs('ts-safety-high').value=s.safetyHigh; qs('ts-cool-switch').value=s.autoCoolOutdoorTarget; qs('ts-heat-switch').value=s.autoHeatOutdoorTarget; qs('ts-heat-lock').checked=!!s.heatLocked; qs('ts-cool-lock').checked=!!s.coolLocked;
   qs('ts-auto-delay').value=s.autoChangeoverHours; qs('ts-manual-delay').value=s.manualChangeoverMinutes; qs('ts-cool-fan').value=s.coolFanRemainOnMinutes; qs('ts-differential').value=s.temperatureDifferential; qs('ts-heat-runtime').value=s.heatMinimumRuntimeMinutes; qs('ts-cool-runtime').value=s.coolMinimumRuntimeMinutes;
-  qs('ts-room-mode').value=s.roomTempControlMode||'internal'; qs('ts-heat-mode').value=s.heatControlMode||'internal'; qs('ts-cool-mode').value=s.coolControlMode||'internal'; qs('ts-fan-mode').value=s.fanControlMode||'internal'; qs('ts-room-entity').value=s.currentTempEntityId||''; qs('ts-heat-entity').value=s.externalHeatEntityId||''; qs('ts-cool-entity').value=s.externalCoolEntityId||''; qs('ts-fan-entity').value=s.externalFanEntityId||''; qs('ts-outdoor-entity').value=s.outdoorTempEntityId||''; window.doorIds=[...(s.doorEntityIds|| (s.doorEntityId?[s.doorEntityId]:[]))];renderDoorRows();qs('ts-door-delay').value=s.doorPauseDurationMinutes;qs('ts-door-limit').value=s.doorMaxResumesPerHour??0; qs('ts-disarm-code').value=s.disarmCode||''; window.loadedAlarmCode=qs('ts-disarm-code').value; window.loadedAlarmEntity=s.alarmEntityId||''; const alarmSelect=qs('ts-alarm-entity'); const alarmChoices=[new Option('Select alarm entity','')]; for(const item of (e.alarms||[])){{alarmChoices.push(new Option((item.name||item.entityId)+' — '+item.entityId,item.entityId));}} if(window.loadedAlarmEntity&&!alarmChoices.some(x=>x.value===window.loadedAlarmEntity))alarmChoices.push(new Option(window.loadedAlarmEntity,window.loadedAlarmEntity)); alarmSelect.replaceChildren(...alarmChoices);alarmSelect.value=window.loadedAlarmEntity; qs('ts-settings-code').value=s.settingsCode||'';
+  qs('ts-room-mode').value=s.roomTempControlMode||'internal'; qs('ts-heat-mode').value=s.heatControlMode||'internal'; qs('ts-cool-mode').value=s.coolControlMode||'internal'; qs('ts-fan-mode').value=s.fanControlMode||'internal'; qs('ts-room-entity').value=s.currentTempEntityId||''; qs('ts-heat-entity').value=s.externalHeatEntityId||''; qs('ts-cool-entity').value=s.externalCoolEntityId||''; qs('ts-fan-entity').value=s.externalFanEntityId||''; qs('ts-outdoor-entity').value=s.outdoorTempEntityId||''; window.doorIds=[...(s.doorEntityIds|| (s.doorEntityId?[s.doorEntityId]:[]))];renderDoorRows();qs('ts-door-delay').value=s.doorPauseDurationMinutes;qs('ts-door-limit').value=s.doorMaxResumesPerHour??0; qs('ts-disarm-code').value=s.disarmCode||''; window.loadedAlarmCode=qs('ts-disarm-code').value; window.loadedAlarmEntity=s.alarmEntityId||''; const alarmSelect=qs('ts-alarm-entity'); const alarmChoices=[new Option('Select alarm entity','')]; for(const item of (e.alarms||[])){{alarmChoices.push(new Option((item.name||item.entityId)+' — '+item.entityId,item.entityId));}} if(window.loadedAlarmEntity&&!alarmChoices.some(x=>x.value===window.loadedAlarmEntity))alarmChoices.push(new Option(window.loadedAlarmEntity,window.loadedAlarmEntity)); alarmSelect.replaceChildren(...alarmChoices);alarmSelect.value=window.loadedAlarmEntity; qs('ts-settings-code').value=s.settingsCode||''; window.loadedSettingsCode=qs('ts-settings-code').value;
   qs('ts-family-url').value=s.familyCenterUrl||''; qs('ts-family-key').value=''; qs('ts-family-display-scale').value=s.familyCenterDisplayScalePercent||100; qs('ts-family-clear-key').checked=false; qs('ts-family-key-status').textContent=s.familyCenterApiKeyConfigured?'API key is saved. Leave this blank to keep it.':'No API key is saved yet.';
   fillDatalist('temperature-entities',e.temperature||[]); fillDatalist('outdoor-entities',e.outdoor||[]); fillDatalist('air-control-entities',e.airControls||[]); fillDatalist('door-entities',e.doors||[]); fillMulti('ts-auto-away-people',e.people||[],s.autoAwayPersonIds); fillMulti('ts-tracked-people',e.people||[],s.trackedPersonIds); fillMulti('ts-sync',e.syncThermostats||[],s.syncThermostatIds); fillHouseSync(e.syncThermostats||[]);
 
@@ -5624,7 +5719,7 @@ function setThermostatForm(s,e,telemetry) {{
   setAudioForm(s.audioSettings||{{}});
 }}
 async function loadThermostatSettings() {{ try{{setBox(qs('ts-status'),'Loading current thermostat settings...','muted');setBox(qs('audio-status'),'Loading Audio Settings...','muted'); const response=await fetch('/api/settings/web?fresh='+Date.now(),{{cache:'no-store',headers:{{'Accept':'application/json','Cache-Control':'no-cache'}}}}); const data=await response.json().catch(()=>({{}})); if(!response.ok||!data.ok)throw new Error(data.error||'Could not load settings.'); window.lastThermostatEntities=data.entities||{{}}; setThermostatForm(data.settings||{{}},window.lastThermostatEntities,data.temperatureTelemetry||{{}}); window.thermostatSettingsLoaded=true; const warning=(data.warnings||[]).join('\\n'); const msg=warning||'Current values loaded. Changes are not applied until Save is pressed.';setBox(qs('ts-status'),msg,warning?'muted':'ok');setBox(qs('audio-status'),msg,warning?'muted':'ok');}}catch(err){{setBox(qs('ts-status'),err.message||String(err),'bad');setBox(qs('audio-status'),err.message||String(err),'bad');}} }}
-function thermostatPayload() {{ return {{settings:{{ name:value('ts-name').trim(),fan:value('ts-fan'),kidMode:qs('ts-kid-mode').checked,screenOrientation:value('ts-orientation'),awayHeat:numberValue('ts-away-heat'),awayCool:numberValue('ts-away-cool'),intimacyHoldEnabled:qs('ts-intimacy-enabled').checked,intimacyHoldTargetTemp:numberValue('ts-intimacy-temp'),autoAwayPersonIds:selectedValues('ts-auto-away-people'),coolMin:numberValue('ts-cool-min'),coolMax:numberValue('ts-cool-max'),heatMin:numberValue('ts-heat-min'),heatMax:numberValue('ts-heat-max'),safetyLow:numberValue('ts-safety-low'),safetyHigh:numberValue('ts-safety-high'),autoCoolOutdoorTarget:numberValue('ts-cool-switch'),autoHeatOutdoorTarget:numberValue('ts-heat-switch'),heatLocked:qs('ts-heat-lock').checked,coolLocked:qs('ts-cool-lock').checked,autoChangeoverHours:numberValue('ts-auto-delay'),manualChangeoverMinutes:numberValue('ts-manual-delay'),coolFanRemainOnMinutes:numberValue('ts-cool-fan'),temperatureDifferential:numberValue('ts-differential'),heatMinimumRuntimeMinutes:numberValue('ts-heat-runtime'),coolMinimumRuntimeMinutes:numberValue('ts-cool-runtime'),roomTempControlMode:value('ts-room-mode'),heatControlMode:value('ts-heat-mode'),coolControlMode:value('ts-cool-mode'),fanControlMode:value('ts-fan-mode'),currentTempEntityId:value('ts-room-entity').trim(),externalHeatEntityId:value('ts-heat-entity').trim(),externalCoolEntityId:value('ts-cool-entity').trim(),externalFanEntityId:value('ts-fan-entity').trim(),outdoorTempEntityId:value('ts-outdoor-entity').trim(),syncThermostatIds:selectedValues('ts-sync'),trackedPersonIds:selectedValues('ts-tracked-people'),doorEntityIds:(window.doorIds||[]).map(x=>x.trim()).filter(Boolean),doorMaxResumesPerHour:numberValue('ts-door-limit'),doorPauseDurationMinutes:numberValue('ts-door-delay'),familyCenterUrl:value('ts-family-url').trim(),familyCenterApiKey:value('ts-family-key').trim(),familyCenterDisplayScalePercent:numberValue('ts-family-display-scale'),familyCenterClearApiKey:qs('ts-family-clear-key').checked,temperatureSensors:{{primarySensor:Number(value('ts-sensor-primary')),sensor1OffsetF:numberValue('ts-sensor1-offset'),sensor2OffsetF:numberValue('ts-sensor2-offset'),maxDisagreementF:numberValue('ts-sensor-delta'),maxJumpF:numberValue('ts-sensor-jump')}},displaySettings:{{theme:value('ts-display-theme'),inactivityAutoOffEnabled:qs('ts-screen-inactivity').checked,inactivityAutoOffMinutes:numberValue('ts-screen-inactivity-min'),motionAutoSleepEnabled:qs('ts-screen-motion-sleep').checked,motionAutoSleepMinutes:numberValue('ts-screen-motion-sleep-min'),motionAutoWakeEnabled:qs('ts-screen-motion-wake').checked,timeoutAdjustmentStepMinutes:Number(value('ts-screen-step')),brightnessNormalPercent:numberValue('ts-brightness-normal'),brightnessTimeEnabled:qs('ts-brightness-time-enabled').checked,brightnessTimeStart:value('ts-brightness-start'),brightnessTimeEnd:value('ts-brightness-end'),brightnessTimePercent:numberValue('ts-brightness-time-percent'),brightnessEntityRules:window.brightnessRules}},audioSettings:readAudioSettings(),alarmEntityId:value('ts-alarm-entity'),alarmEntityChanged:value('ts-alarm-entity')!==window.loadedAlarmEntity,alarmCodeChanged:value('ts-disarm-code').trim()!==window.loadedAlarmCode,disarmCode:value('ts-disarm-code').trim(),settingsCode:value('ts-settings-code').trim()}} }}; }}
+function thermostatPayload() {{ return {{settings:{{ name:value('ts-name').trim(),fan:value('ts-fan'),kidMode:qs('ts-kid-mode').checked,screenOrientation:value('ts-orientation'),awayHeat:numberValue('ts-away-heat'),awayCool:numberValue('ts-away-cool'),intimacyHoldEnabled:qs('ts-intimacy-enabled').checked,intimacyHoldTargetTemp:numberValue('ts-intimacy-temp'),autoAwayPersonIds:selectedValues('ts-auto-away-people'),coolMin:numberValue('ts-cool-min'),coolMax:numberValue('ts-cool-max'),heatMin:numberValue('ts-heat-min'),heatMax:numberValue('ts-heat-max'),safetyLow:numberValue('ts-safety-low'),safetyHigh:numberValue('ts-safety-high'),autoCoolOutdoorTarget:numberValue('ts-cool-switch'),autoHeatOutdoorTarget:numberValue('ts-heat-switch'),heatLocked:qs('ts-heat-lock').checked,coolLocked:qs('ts-cool-lock').checked,autoChangeoverHours:numberValue('ts-auto-delay'),manualChangeoverMinutes:numberValue('ts-manual-delay'),coolFanRemainOnMinutes:numberValue('ts-cool-fan'),temperatureDifferential:numberValue('ts-differential'),heatMinimumRuntimeMinutes:numberValue('ts-heat-runtime'),coolMinimumRuntimeMinutes:numberValue('ts-cool-runtime'),roomTempControlMode:value('ts-room-mode'),heatControlMode:value('ts-heat-mode'),coolControlMode:value('ts-cool-mode'),fanControlMode:value('ts-fan-mode'),currentTempEntityId:value('ts-room-entity').trim(),externalHeatEntityId:value('ts-heat-entity').trim(),externalCoolEntityId:value('ts-cool-entity').trim(),externalFanEntityId:value('ts-fan-entity').trim(),outdoorTempEntityId:value('ts-outdoor-entity').trim(),syncThermostatIds:selectedValues('ts-sync'),trackedPersonIds:selectedValues('ts-tracked-people'),doorEntityIds:(window.doorIds||[]).map(x=>x.trim()).filter(Boolean),doorMaxResumesPerHour:numberValue('ts-door-limit'),doorPauseDurationMinutes:numberValue('ts-door-delay'),familyCenterUrl:value('ts-family-url').trim(),familyCenterApiKey:value('ts-family-key').trim(),familyCenterDisplayScalePercent:numberValue('ts-family-display-scale'),familyCenterClearApiKey:qs('ts-family-clear-key').checked,temperatureSensors:{{primarySensor:Number(value('ts-sensor-primary')),sensor1OffsetF:numberValue('ts-sensor1-offset'),sensor2OffsetF:numberValue('ts-sensor2-offset'),maxDisagreementF:numberValue('ts-sensor-delta'),maxJumpF:numberValue('ts-sensor-jump')}},displaySettings:{{theme:value('ts-display-theme'),inactivityAutoOffEnabled:qs('ts-screen-inactivity').checked,inactivityAutoOffMinutes:numberValue('ts-screen-inactivity-min'),motionAutoSleepEnabled:qs('ts-screen-motion-sleep').checked,motionAutoSleepMinutes:numberValue('ts-screen-motion-sleep-min'),motionAutoWakeEnabled:qs('ts-screen-motion-wake').checked,timeoutAdjustmentStepMinutes:Number(value('ts-screen-step')),brightnessNormalPercent:numberValue('ts-brightness-normal'),brightnessTimeEnabled:qs('ts-brightness-time-enabled').checked,brightnessTimeStart:value('ts-brightness-start'),brightnessTimeEnd:value('ts-brightness-end'),brightnessTimePercent:numberValue('ts-brightness-time-percent'),brightnessEntityRules:window.brightnessRules}},audioSettings:readAudioSettings(),alarmEntityId:value('ts-alarm-entity'),alarmEntityChanged:value('ts-alarm-entity')!==window.loadedAlarmEntity,alarmCodeChanged:value('ts-disarm-code').trim()!==window.loadedAlarmCode,disarmCode:value('ts-disarm-code').trim(),settingsCode:value('ts-settings-code').trim(),settingsCodeChanged:value('ts-settings-code').trim()!==window.loadedSettingsCode,previousSettingsCode:window.loadedSettingsCode}} }}; }}
 async function saveAllSettings(source) {{ const button=qs(source==='audio'?'audio-save':'ts-save');const other=qs(source==='audio'?'ts-save':'audio-save');try{{button.disabled=true;other.disabled=true;setBox(qs('ts-status'),'Validating and saving thermostat, screen, sensor and audio settings...','muted');setBox(qs('audio-status'),'Validating and saving Audio Settings...','muted');const response=await fetch('/api/settings/web',{{method:'POST',cache:'no-store',headers:{{'Accept':'application/json','Content-Type':'application/json','Cache-Control':'no-cache'}},body:JSON.stringify(thermostatPayload())}});const data=await response.json().catch(()=>({{}}));if(!response.ok||!data.ok)throw new Error(data.error||'Could not save settings.');const verifyResponse=await fetch('/api/settings/web?fresh='+Date.now(),{{cache:'no-store',headers:{{'Accept':'application/json','Cache-Control':'no-cache'}}}});const verify=await verifyResponse.json().catch(()=>({{}}));if(!verifyResponse.ok||!verify.ok)throw new Error(verify.error||'Settings were saved, but the saved values could not be verified.');window.lastThermostatEntities=verify.entities||window.lastThermostatEntities||{{}};setThermostatForm(verify.settings||data.settings||{{}},window.lastThermostatEntities,verify.temperatureTelemetry||data.temperatureTelemetry||{{}});window.thermostatSettingsLoaded=true;const warning=[...(data.warnings||[]),...(verify.warnings||[])].filter((item,index,items)=>item&&items.indexOf(item)===index).join('\\n');const msg=(data.message||'Settings saved.')+(warning?'\\n'+warning:'');setBox(qs('ts-status'),msg,warning?'muted':'ok');setBox(qs('audio-status'),msg,warning?'muted':'ok');}}catch(err){{setBox(qs('ts-status'),err.message||String(err),'bad');setBox(qs('audio-status'),err.message||String(err),'bad');}}finally{{button.disabled=false;other.disabled=false;}} }}
 qs('ts-save').addEventListener('click',()=>saveAllSettings('thermostat'));qs('audio-save').addEventListener('click',()=>saveAllSettings('audio'));
 qs('ts-reload').addEventListener('click',()=>{{window.thermostatSettingsLoaded=false;loadThermostatSettings();}});qs('audio-reload').addEventListener('click',()=>{{window.thermostatSettingsLoaded=false;loadThermostatSettings();}});
@@ -18210,6 +18305,28 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                 return _json(self, 400, {"ok": False, "error": str(exc)})
         if path in {"/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-import"} and not _web_portal_local_request(self):
             return _json(self, 403, {"ok": False, "error": "Web UI is available only on the local network."})
+        if path in {settings_pin_sync.LOCAL_PATH, settings_pin_sync.CHALLENGE_PATH, settings_pin_sync.APPLY_PATH}:
+            local = path == settings_pin_sync.LOCAL_PATH
+            if not (_request_client_is_loopback(self) if local else _request_client_is_private_network(self)):
+                return _json(self, 403, {"ok": False, "error": "Settings PIN changes are local-network only."})
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_content_type() != "application/json" or not 0 < length <= 1024:
+                    raise ValueError("Invalid Settings PIN request.")
+                self.connection.settimeout(5)
+                body = json.loads(self.rfile.read(length))
+                if local:
+                    result = _change_settings_pin(body)
+                elif path == settings_pin_sync.CHALLENGE_PATH:
+                    result = settings_pin_sync.issue_challenge(body, self.client_address[0], _HOUSE_ID)
+                else:
+                    result = _receive_settings_pin(body, self.client_address[0])
+                return _json(self, 200, result)
+            except (ValueError, TypeError) as exc:
+                return _json(self, 400, {"ok": False, "error": str(exc)})
+            except Exception:
+                return _json(self, 503, {"ok": False, "error": "Settings PIN operation could not be confirmed."})
+
         if path not in {"/api/house/panel", "/api/security/settings/verify", "/api/config/alarm", "/api/config", "/api/thermostat/status", "/api/thermostat/control", "/api/thermostat/run-schedule", "/api/system/fetch-update", "/api/system/reboot", "/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-export-usb", "/api/system/config-import", "/api/system/config-import-usb", "/api/hardware/relay", "/api/hardware/rgb", "/api/hardware/release", "/api/hardware/motion", "/api/hardware/temperature-sensors", "/api/screen/lock-status", "/api/screen/lock-control", "/api/ha/covers", "/api/ha/cover/action", "/api/ha/cover/states", "/api/ha/entities", "/api/ha/entity/state", "/api/ha/device-lockout/action", "/api/ha/alexa-lockout/devices", "/api/ha/weather/state", "/api/ha/media_players", "/api/ha/media/action", "/api/ha/media/group", "/api/ha/media/states", "/api/ha/audio/controls", "/api/ha/audio/control_states", "/api/ha/audio/control/action", "/api/ha/audio/switch_states", "/api/ha/audio/switch/action", "/api/ha/alarm/states", "/api/ha/alarm/action", "/api/ha/binary_sensor/states", "/api/ha/light/states", "/api/ha/light/action", "/api/ha/room/states", "/api/ha/room/action", "/api/device-internet/config", "/api/device-internet/config/sync", "/api/audio/volume-lock/shared", "/api/audio/volume-lock/shared/sync", "/api/sync/thermostats", "/api/sync/apply", "/api/house-sync/apply", "/api/sync/dispatch", "/api/sync/arm", "/api/assistant/process", "/api/assistant/playback", "/api/assistant/config", "/api/assistant/knowledge", "/api/settings/web", "/api/settings/feature-config", "/api/settings/web/room", "/api/settings/house-sync", "/api/ha/connection"}:
             self.send_error(404, "Not found")
             return

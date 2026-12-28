@@ -103,6 +103,28 @@ class ComfortSetupNavigationTests(unittest.TestCase):
         for entry in entries:
             self.assertTrue(self.catalog.help_content(entry)[1])
 
+    def test_camera_save_button_is_fixed_above_scroll_in_features(self):
+        from PyQt5.QtWidgets import QScrollArea
+        owner = self.dialog
+        editor = owner.camera_settings_editor
+        self.api.get_config_record.return_value = {"ok": True, "exists": True, "config": {"camera": {}}}
+        panel = next(e["panel"] for e in owner._section_entries if e["title"] == "Camera")
+
+        def detail():
+            leaf = owner._active_section_dialog
+            self.assertEqual(leaf.objectName(), "settings-detail:Camera")
+            self.assertIs(editor.top_bar.parent(), leaf)
+            scroll = leaf.findChild(QScrollArea)
+            self.assertLess(editor.top_bar.geometry().bottom(), scroll.geometry().top())
+            scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+            self.assertTrue(editor.save.isVisible())
+            leaf.accept()
+
+        self.schedule(detail)
+        owner.open_section_dialog("Camera", panel)
+        self.check_errors()
+        self.assertIs(editor.top_bar.parent(), editor)
+
     def test_nested_back_and_help_keep_widget_values_and_do_not_write(self):
         owner = self.dialog
         control = owner.value_control_widgets["manualChangeoverLockoutMinutes"]

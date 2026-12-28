@@ -20,7 +20,7 @@ class SettingsPinTests(unittest.TestCase):
         self.addCleanup(mock.stop)
 
     def save(self, code):
-        server._write_panel_config_record({'security': {'settingsCode': code}, 'alarm': {'disarmCode': '7890'}})
+        server._write_panel_config_record({'security': {'settingsCode': code}, 'alarm': {'disarmCode': '7890'}}, allow_settings_pin_change=True)
 
     def test_saved_pin_only(self):
         self.save('1818')

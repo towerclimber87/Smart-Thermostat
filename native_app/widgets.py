@@ -421,6 +421,8 @@ class IconCircle(QAbstractButton):
         p.setFont(self.font())
         if self.value == "info":
             self._paint_update_symbol(p, rect, text)
+        elif self.value == "page-config":
+            self._paint_config_symbol(p, rect, text)
         elif self.value in {"previous", "next", "play_pause"}:
             # Draw transport symbols as vectors rather than emoji glyphs.
             p.setPen(Qt.NoPen)
@@ -470,8 +472,24 @@ class IconCircle(QAbstractButton):
         p.setFont(self.font())
         if self.value == "info":
             self._paint_update_symbol(p, rect, text)
+        elif self.value == "page-config":
+            self._paint_config_symbol(p, rect, text)
         else:
             p.drawText(rect, Qt.AlignCenter, self.text)
+
+    @staticmethod
+    def _paint_config_symbol(p, rect, color):
+        # Three adjustment sliders clearly distinguish page configuration
+        # from the global thermostat settings gear.
+        cx, cy = rect.center().x(), rect.center().y()
+        d = rect.width() * .25
+        p.setPen(QPen(color, max(1.5, d * .17), Qt.SolidLine, Qt.RoundCap))
+        for i, offset in enumerate((-.35, .42, -.05)):
+            y = cy + (i - 1) * d * .72
+            x = cx + offset * d
+            p.drawLine(QPointF(cx - d, y), QPointF(cx + d, y))
+            p.setBrush(color)
+            p.drawEllipse(QPointF(x, y), d * .20, d * .20)
 
     @staticmethod
     def _paint_update_symbol(p, rect, color):

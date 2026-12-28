@@ -1,0 +1,33 @@
+IHA Smart Thermostat — 17.46
+December 28, 2026
+Base: Smart-Thermostat-Development(20261228-195626).zip (17.45)
+
+- Keep Save Camera Settings and its save/verification status above the
+  scrollable camera settings in both Features and the direct Camera editor.
+- The Thermostat tab retains Fetch Update and the Settings gear. All other
+  tabs hide Fetch Update and display an adjustment-sliders configuration
+  icon. Page configuration remains Settings-PIN protected.
+- The Camera tab opens the shared camera editor directly, with the same
+  loading, ordering, persistence, and verification process as Features.
+  Manual fullscreen camera views also expose a small configuration icon;
+  camera taps continue to toggle fullscreen, and trigger-only fullscreen
+  displays remain free of configuration controls.
+- A deliberate change of the Settings Access PIN commits locally, discovers
+  House peers, then sends the change once to each compatible, reachable
+  peer. The prior shared PIN authorizes the change; PINs are not sent in
+  plaintext peer HTTP bodies. Replayed requests and stale ordinary config
+  saves cannot restore the old PIN. Receivers never rebroadcast changes.
+  The alarm code, Room PINs, and other local configuration are not copied.
+- Upgrade every participating panel to 17.46 first. Peers outside discovery,
+  older versions, offline panels, or panels with a different previous PIN
+  are not silently overwritten. The change result identifies unconfirmed
+  discovered peers. Manually reconcile those panels if needed. Concurrent
+  conflicting changes can require manual reconciliation. Backup restores
+  remain intentionally local. Uses the existing trusted-LAN discovery model;
+  not a public-network pairing protocol.
+- Existing 17.45 House Sync verification and prior camera features retained.
+- Validation: 241 tests discovered, 230 passed, 11 existing skips, including
+  dedicated PIN synchronization, stale-save and replay protection, page
+  routing, camera persistence, pinned save controls, and thermal dismissal
+  during camera save. Tested with the offscreen Qt backend; live Raspberry
+  Pi panel-to-panel synchronization still needs on-device verification.

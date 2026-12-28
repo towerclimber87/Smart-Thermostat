@@ -220,7 +220,7 @@ CONTROLS = {
     "brightnessTimePercent": ("Scheduled brightness", "The brightness used while the enabled time-based rule is active. If multiple rules match, the lowest brightness wins."),
     "brightnessRules": ("Home Assistant brightness rules", "Choose a Home Assistant entity and state to dim the display or put it to sleep. Sleep overrides dimming; a matching sleep rule must clear before it can re-arm."),
     "alarmCode": ("Alarm disarm code", "The separate PIN used to disarm the assigned alarm system. This is not the PIN for entering Comfort Setup."),
-    "settingsCode": ("Settings access code", "The four-digit PIN required to open Comfort Setup. It is independent of the alarm disarm code."),
+    "settingsCode": ("Settings access code", "The four-digit PIN required to open settings or page configuration. Changing it updates reachable compatible thermostat screens that share the previous Settings PIN. Alarm and Room-entry PINs are independent."),
     "alarmEntity": ("Alarm system entity", "Choose which Home Assistant alarm control panel is shown and controlled through the thermostat's Alarmo interface."),
     "unitName": ("Thermostat name", SECTIONS["Thermostat Unit"][2]),
     "jarvisAnnouncementVolumePercent": ("Announcement volume", "The percentage volume used for JARVIS announcements."),

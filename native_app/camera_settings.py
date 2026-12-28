@@ -1,8 +1,10 @@
 """Comfort Setup → Features → Camera editor, using the existing HA picker."""
 import copy
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QSpinBox, QSizePolicy
+import threading
+from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtWidgets import QWidget, QDialog, QScrollArea, QFrame, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QSpinBox, QSizePolicy
 from widgets import RoundButton, EntityPickerDialog, MiniTextKeyboardDialog
+from theme import font, themed_stylesheet
 from photo_frame_ui import PhotoOptionCheckBox
 import camera_config as cc
 
@@ -84,17 +86,27 @@ class CameraSettingsEditor(QWidget):
         row.addWidget(self.seconds)
         trigger_layout.addLayout(row)
         outer.addWidget(self.trigger_panel)
+        # Keep the primary save action and feedback above the long editor.
+        # Both hosts move this bar outside their scroll area while open.
+        self.top_bar = QWidget(self)
+        top = QVBoxLayout(self.top_bar)
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(4)
+        row = QHBoxLayout()
+        self.save = RoundButton("Save Camera Settings", active=True, min_h=48)
+        self.save.clicked.connect(self.save_settings)
+        row.addWidget(self.save, 1)
+        self.retry = RoundButton("Reload saved Camera settings", min_h=48)
+        self.retry.clicked.connect(self.refresh_from_backend)
+        self.retry.hide()
+        row.addWidget(self.retry)
+        top.addLayout(row)
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.PlainText)
-        outer.addWidget(self.status)
-        self.retry = RoundButton("Reload saved Camera settings", min_h=44)
-        self.retry.clicked.connect(self.refresh_from_backend)
-        self.retry.hide()
-        outer.addWidget(self.retry)
-        self.save = RoundButton("Save Camera Settings", active=True, min_h=48)
-        self.save.clicked.connect(self.save_settings)
-        outer.addWidget(self.save)
+        self.status.setStyleSheet("color:#e2f1f5;background:transparent;border:0;")
+        top.addWidget(self.status)
+        outer.insertWidget(0, self.top_bar)
         self.trigger_enabled.toggled.connect(self.trigger_panel.setVisible)
         self.size.currentIndexChanged.connect(self.update_summary)
         self.refresh()
@@ -350,3 +362,108 @@ class CameraSettingsEditor(QWidget):
             self.set_editable(True)
             self.status.setText("Unable to verify Camera settings: " + str(error) + " Your selections are retained here.")
         self.owner.run_settings_write("camera-save", worker, done, failed)
+
+
+class CameraSettingsDialog(QDialog):
+    """Direct Camera-tab configuration, using the exact same editor/save path."""
+    completed = pyqtSignal(object)
+
+    def __init__(self, state, parent=None):
+        super().__init__(parent)
+        self.s = state
+        self._settings_write_jobs = 0
+        self._jobs = {}
+        self._seq = 0
+        self.completed.connect(self._complete)
+        self.setModal(True)
+        self.setWindowTitle("Camera Configuration")
+        self.setWindowFlag(Qt.FramelessWindowHint, True)
+        themed_stylesheet(self, """
+            QDialog {background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #2a3d40,stop:0.5 #182c31,stop:1 #101c23);color:#f7fbff;}
+            QLabel {color:#f7fbff;background:transparent;border:0;}
+            QScrollArea {background:transparent;border:0;}
+            QScrollBar:vertical {width:14px;background:rgba(255,255,255,0.05);border-radius:7px;}
+            QScrollBar::handle:vertical {background:#77bdb9;min-height:36px;border-radius:7px;}
+            QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
+        """, """
+            QDialog {background:#09111f;color:#f7fbff;}
+            QLabel {color:#f7fbff;background:transparent;border:0;}
+            QScrollArea {background:transparent;border:0;}
+            QScrollBar:vertical {width:14px;background:rgba(255,255,255,0.05);border-radius:7px;}
+            QScrollBar::handle:vertical {background:#569bd2;min-height:36px;border-radius:7px;}
+            QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
+        """)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(10)
+        header = QHBoxLayout()
+        title = QLabel("Camera Configuration")
+        title.setFont(font(22))
+        header.addWidget(title, 1)
+        self.back = RoundButton("Back", min_h=46)
+        self.back.clicked.connect(self.reject)
+        header.addWidget(self.back)
+        root.addLayout(header)
+        self.editor = CameraSettingsEditor(self)
+        root.addWidget(self.editor.top_bar)
+        self.editor.top_bar.show()
+        self.scroll = QScrollArea(self)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setWidget(self.editor)
+        root.addWidget(self.scroll, 1)
+        if parent is not None:
+            self.resize(max(640, min(1120, parent.width()-60)), max(420, min(740, parent.height()-40)))
+        else:
+            self.resize(1000, 700)
+        self.editor.refresh_from_backend()
+
+    def run_settings_async(self, name, worker, done, failed):
+        self._seq += 1
+        job = self._seq
+        self._jobs[job] = (done, failed)
+        def target():
+            try:
+                payload = (job, True, worker())
+            except Exception as exc:
+                payload = (job, False, str(exc))
+            try:
+                self.completed.emit(payload)
+            except RuntimeError:
+                pass
+        threading.Thread(target=target, name="camera-config-"+name, daemon=True).start()
+
+    def _complete(self, payload):
+        job, ok, result = payload
+        callbacks = self._jobs.pop(job, None)
+        if callbacks:
+            callback = callbacks[0 if ok else 1]
+            if callback:
+                callback(result)
+
+    def run_settings_write(self, name, worker, done, failed):
+        self._settings_write_jobs += 1
+        self.back.setEnabled(False)
+        def finish(callback, value):
+            self._settings_write_jobs -= 1
+            self.back.setEnabled(not self._settings_write_jobs)
+            callback(value)
+        self.run_settings_async(name, worker, lambda value: finish(done, value), lambda value: finish(failed, value))
+
+    def load_ha_entities_async(self, name, domains, done, failed):
+        payload = self.s.ha_payload({"domains": list(domains)})
+        self.run_settings_async(name, lambda: self.s.api.post("/api/ha/entities", payload).get("entities") or [],
+                                done, failed)
+
+    def reject(self):
+        # A save disables ordinary Back/Escape, but thermal protection must
+        # still be able to dismiss any modal immediately.
+        if not self._settings_write_jobs or getattr(self.parentWidget(), "_thermal_protection_active", False):
+            super().reject()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        parent = self.parentWidget()
+        if parent is not None:
+            self.move(parent.frameGeometry().center() - self.rect().center())

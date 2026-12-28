@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 from PyQt5.QtCore import QObject, QTimer, Qt, QRectF, QSize, QBuffer, QByteArray, QIODevice, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QImage, QImageReader, QPainter, QPen, QFontMetrics
 from PyQt5.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QLabel, QSizePolicy, QAbstractButton
-from widgets import RoundButton
+from widgets import RoundButton, IconCircle
 from theme import font
 import camera_config as cc
 from camera_backend import MAX_IMAGE_BYTES, MAX_INFLIGHT
@@ -103,6 +103,7 @@ class CameraScreen(QWidget):
     namesCompleted = pyqtSignal(object)
     dismissRequested = pyqtSignal()
     viewChanged = pyqtSignal()
+    requestConfigure = pyqtSignal()
 
     def __init__(self, state, parent=None):
         super().__init__(parent)
@@ -159,7 +160,20 @@ class CameraScreen(QWidget):
         self.footer.setStyleSheet("color:#d7e9ed; font-weight:700; font-size:14px; background:transparent;")
         self.footer.setFixedHeight(54)  # keep the global sleep button clear
         outer.addWidget(self.footer)
+        self.full_config = IconCircle("", "page-config", 48, parent=self)
+        self.full_config.setToolTip("Configure Camera")
+        self.full_config.setAccessibleName("Configure Camera")
+        self.full_config.clicked.connect(self.requestConfigure.emit)
+        self.full_config.hide()
         self._rebuild()
+
+    def _position_full_config(self):
+        self.full_config.move(max(0, self.width()-self.full_config.width()-14), 14)
+        self.full_config.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_full_config()
 
     def sync(self, config, thermostat=None):
         settings = cc.get(config)
@@ -290,6 +304,8 @@ class CameraScreen(QWidget):
         self.next.setVisible(not full and not self.temporary and self.page_index < total-1)
         self.footer.setText("Triggered camera view" if self.temporary else
                             f"Page {self.page_index+1} of {total}" if entries else "No cameras configured")
+        self.full_config.setVisible(full and not self.temporary)
+        self._position_full_config()
         self.viewChanged.emit()
         self.reconcile()
 
