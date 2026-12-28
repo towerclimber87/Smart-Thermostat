@@ -1,9 +1,9 @@
 """Touchscreen photo frame. One decoded image, two inactive-when-closed timers."""
-from PyQt5.QtCore import QRectF, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF, QFont
 from PyQt5.QtCore import QPointF
 from PyQt5.QtWidgets import QAbstractButton, QCheckBox, QSizePolicy
-from photo_frame import shuffled_cycle
+from photo_frame import MAX_PHOTOS, shuffled_cycle
 
 
 def photo_share_connection_text(share):
@@ -107,6 +107,29 @@ class PhotoFrameButton(QAbstractButton):
                                   QPointF(37, 27), QPointF(43, 33)]))
 
 
+class PhotoNavigationButton(QAbstractButton):
+    """A low-contrast chevron with a full-height black-margin touch target."""
+    def __init__(self, direction, parent):
+        super().__init__(parent)
+        self.direction = direction
+        self.setAccessibleName("Previous photo" if direction < 0 else "Next photo")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.hide()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(180, 180, 180) if self.isDown() else QColor(100, 100, 100),
+                      2.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        center = QRectF(self.rect()).center()
+        span = min(9.0, self.width()/5.0, self.height()/5.0)
+        x, y = center.x(), center.y()
+        p.drawPolyline(QPolygonF([QPointF(x-self.direction*span/2, y-span),
+                                  QPointF(x+self.direction*span/2, y),
+                                  QPointF(x-self.direction*span/2, y+span)]))
+
+
 class PhotoFrameOverlay(QAbstractButton):
     finished = pyqtSignal()
     playbackEnded = pyqtSignal()  # duration elapsed or all images unreadable
@@ -114,18 +137,25 @@ class PhotoFrameOverlay(QAbstractButton):
     def __init__(self, store, parent=None):
         super().__init__(parent)
         self.store = store
-        self.setAccessibleName("Photo Frame — tap anywhere to exit")
+        self.setAccessibleName("Photo Frame — side arrows change photo; tap elsewhere to exit")
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self._pixmap = QPixmap()
         self._settings = {}
         self._revision = None
+        # A bounded timeline remembers actual shuffled playback in both
+        # directions, including across automatic cycle boundaries.
         self._order = []
+        self._position = -1
         self._ids = []
         self._previous = None
+        self._previous_button = PhotoNavigationButton(-1, self)
+        self._next_button = PhotoNavigationButton(1, self)
+        self._previous_button.clicked.connect(self._rewind)
+        self._next_button.clicked.connect(self._advance)
         self._slide_timer = QTimer(self)
         self._slide_timer.setSingleShot(True)
-        self._slide_timer.timeout.connect(self._advance)
+        self._slide_timer.timeout.connect(self._auto_advance)
         self._duration_timer = QTimer(self)
         self._duration_timer.setSingleShot(True)
         self._duration_timer.timeout.connect(self.playbackEnded)
@@ -143,38 +173,101 @@ class PhotoFrameOverlay(QAbstractButton):
             return False
         self._revision = snapshot["revision"]
         self._order = shuffled_cycle(self._ids, self._settings["shuffle"])
-        if not self._load_next():
+        if not self._load_step(1):
             self.stop()
             return False
         self.show()
         self.raise_()
-        if len(self._ids) > 1:
-            self._slide_timer.start(self._settings["intervalSeconds"] * 1000)
+        self._restart_slide_timer()
         if self._settings["durationMinutes"]:
             self._duration_timer.start(self._settings["durationMinutes"] * 60000)
         return True
 
-    def _load_next(self):
-        # A missing/corrupted image must not trap the user on a black display.
-        for _ in range(len(self._ids)):
-            if not self._order:
-                self._order = shuffled_cycle(self._ids, self._settings["shuffle"], self._previous)
-            photo_id = self._order.pop(0)
+    def _load_step(self, direction):
+        # Decode only the image being viewed. Skip unavailable photos and
+        # retain at most three cycles of IDs (never decoded image history).
+        index = self._position
+        attempted = set()
+        # History may contain repeated IDs after deleting photos from a
+        # synchronized library. Skip them without repeatedly decoding them.
+        for _ in range(4*MAX_PHOTOS):
+            index += direction
+            if index >= len(self._order):
+                self._order.extend(shuffled_cycle(self._ids, self._settings["shuffle"], self._order[-1] if self._order else None))
+                excess = max(0, len(self._order)-3*MAX_PHOTOS)
+                if excess:
+                    del self._order[:excess]
+                    index -= excess
+                    self._position -= excess
+            elif index < 0:
+                if self._settings["shuffle"]:
+                    # Start an earlier cycle, avoiding an immediate repeat
+                    # at the join, then keep it for repeatable forward/back.
+                    cycle = shuffled_cycle(self._ids, True, self._order[0] if self._order else None)
+                    cycle.reverse()
+                else:
+                    cycle = list(self._ids)
+                self._order[:0] = cycle
+                self._position += len(cycle)
+                index += len(cycle)
+                del self._order[3*MAX_PHOTOS:]
+            photo_id = self._order[index]
+            if photo_id == self._previous or photo_id in attempted:
+                continue
+            attempted.add(photo_id)
             pixmap = QPixmap(str(self.store.path_for(photo_id)))
             if not pixmap.isNull():
                 self._pixmap = pixmap
+                self._position = index
                 self._previous = photo_id
+                self._layout_navigation()
+                self.update()
+                return True
+            if len(attempted) >= len(self._ids) - int(self._previous in self._ids):
+                break
+        # If only the current image is readable, retain it rather than
+        # exiting just because the other photos are temporarily unavailable.
+        if self._previous in self._ids:
+            pixmap = QPixmap(str(self.store.path_for(self._previous)))
+            if not pixmap.isNull():
+                self._pixmap = pixmap
+                self._position = min((i for i, photo_id in enumerate(self._order) if photo_id == self._previous),
+                                     key=lambda i: abs(i-index), default=-1)
+                self._layout_navigation()
                 self.update()
                 return True
         return False
 
-    def _advance(self):
-        if not self.active():
+    def _restart_slide_timer(self):
+        if len(self._ids) > 1:
+            self._slide_timer.start(self._settings["intervalSeconds"] * 1000)
+        else:
+            self._slide_timer.stop()
+
+    def _navigate(self, direction):
+        if not self.active() or len(self._ids) < 2:
             return
-        if not self._load_next():
+        if not self._load_step(direction):
             self.playbackEnded.emit()
             return
-        self._slide_timer.start(self._settings["intervalSeconds"] * 1000)
+        # Manual navigation starts a fresh interval; the overall duration
+        # continues running so auto-sleep behavior remains unchanged.
+        self._restart_slide_timer()
+
+    def _auto_advance(self):
+        if not self.active() or len(self._ids)<2:
+            return
+        # Do not move the touch target while a finger is pressed against it.
+        if self.isDown() or self._previous_button.isDown() or self._next_button.isDown():
+            self._slide_timer.start(200)
+        else:
+            self._advance()
+
+    def _advance(self):
+        self._navigate(1)
+
+    def _rewind(self):
+        self._navigate(-1)
 
     def reconcile(self, snapshot):
         settings = snapshot["settings"]
@@ -190,20 +283,30 @@ class PhotoFrameOverlay(QAbstractButton):
         if not ids:
             return False
         old_ids = set(self._ids)
+        # Re-index the history around the existing displayed photo, dropping
+        # all occurrences of deleted IDs, including old shuffled cycles.
+        before = sum(i in ids for i in self._order[:max(0, self._position)])
         self._order = [i for i in self._order if i in ids]
         additions = [i for i in ids if i not in old_ids]
         self._order.extend(shuffled_cycle(additions, settings["shuffle"]))
+        excess = max(0, len(self._order)-3*MAX_PHOTOS)
+        trim = min(before, excess)
+        del self._order[:trim]
+        before -= trim
+        del self._order[3*MAX_PHOTOS:]
         self._ids = ids
         self._revision = snapshot["revision"]
         if self._previous not in ids:
-            if not self._load_next():
+            self._position = before-1
+            if not self._load_step(1):
                 return False
-            if len(ids)>1:
-                self._slide_timer.start(settings["intervalSeconds"]*1000)
-        if len(ids)==1:
-            self._slide_timer.stop()
-        elif not self._slide_timer.isActive():
-            self._slide_timer.start(settings["intervalSeconds"]*1000)
+            self._restart_slide_timer()
+        else:
+            self._position = before
+            if len(ids)==1 or not self._slide_timer.isActive():
+                self._restart_slide_timer()
+        self._layout_navigation()
+        self.update()
         return True
 
     def matches(self, snapshot):
@@ -214,17 +317,49 @@ class PhotoFrameOverlay(QAbstractButton):
         self._duration_timer.stop()
         self._revision = None
         self._order = []
+        self._position = -1
         self._ids = []
         self._previous = None
+        self.setDown(False)
+        self._previous_button.setDown(False)
+        self._next_button.setDown(False)
+        self._previous_button.hide()
+        self._next_button.hide()
         self.hide()
         self._pixmap = QPixmap()
+
+    def _navigation_width(self):
+        # Half a physical inch when the touchscreen reports a sensible DPI;
+        # clamp inaccurate firmware/EDID reports to a usable touch width.
+        return min(self.width()//4, max(40, min(96, round(self.physicalDpiX()/2))))
+
+    def _photo_rect(self):
+        if self._pixmap.isNull():
+            return QRect()
+        gutter = self._navigation_width() if len(self._ids)>1 else 0
+        available = QSize(max(1, self.width()-2*gutter), max(1, self.height()))
+        size = self._pixmap.size()
+        size.scale(available, Qt.KeepAspectRatio)
+        return QRect((self.width()-size.width())//2, (self.height()-size.height())//2,
+                     size.width(), size.height())
+
+    def _layout_navigation(self):
+        show = self.active() and len(self._ids)>1 and not self._pixmap.isNull()
+        if show:
+            target = self._photo_rect()
+            width = self._navigation_width()
+            self._previous_button.setGeometry(target.x()-width, target.y(), width, target.height())
+            self._next_button.setGeometry(target.x()+target.width(), target.y(), width, target.height())
+        self._previous_button.setVisible(show)
+        self._next_button.setVisible(show)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._layout_navigation()
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.fillRect(self.rect(), Qt.black)
         if not self._pixmap.isNull():
-            size = self._pixmap.size()
-            size.scale(self.size(), Qt.KeepAspectRatio)
-            target = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2, size.width(), size.height())
             p.setRenderHint(QPainter.SmoothPixmapTransform)
-            p.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
+            p.drawPixmap(QRectF(self._photo_rect()), self._pixmap, QRectF(self._pixmap.rect()))

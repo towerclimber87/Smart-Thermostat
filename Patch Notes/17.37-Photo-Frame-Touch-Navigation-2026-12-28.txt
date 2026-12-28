@@ -1,0 +1,29 @@
+IHA Smart Thermostat — 17.37
+December 28, 2026
+Base: 17.36 (latest supplied development package)
+
+Photo Frame touch controls
+- Subtle gray previous and next chevrons appear in the black margins just
+  beside the current photo. The full strip next to each image is tappable,
+  approximately half an inch wide based on display DPI, with safe limits.
+- Landscape images that would otherwise fill the width fit within small
+  black side gutters. Photos preserve their aspect ratio without cropping.
+- Left goes to the previous displayed photo; right goes to the next.
+  Navigation wraps around and retraces the actual shuffled order.
+- Touch the photo or any area outside the navigation strips to exit the
+  slideshow and restore the normal thermostat screen and brightness.
+  The controls are hidden when there is just one photo.
+- Each manual navigation restarts the seconds-per-photo interval, but does
+  not reset total slideshow duration, automatic sleep, or brightness limits.
+- Automatic changes are deferred while a finger is pressing a photo control.
+- Existing raw touchscreen button routing handles the side controls, and
+  edge-brightness gestures cannot intercept taps while Photo Frame is open.
+- Keep only the active decoded image and a bounded history of photo IDs.
+  Live uploads/deletions update the playback timeline; no changes to storage,
+  SMB, sync or server configuration.
+
+Validation
+- Offscreen Qt tests cover wide and portrait images, resizing, previous/next,
+  wraparound, shuffled playback history, the single-photo case, touch routing,
+  wake and brightness behavior, duration handling, and synced deletion.
+- Physical touchscreen verification remains recommended after updating.

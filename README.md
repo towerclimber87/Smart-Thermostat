@@ -37,7 +37,7 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Photo Frame (17.36)
+## Photo Frame (17.37)
 
 Photo Frame is optional. In **Comfort Setup → Features → Photo Frame**, check
 **Enable Photo Frame** and save. The icon appears to the right of the sleep
@@ -51,7 +51,12 @@ Set seconds per photo (5–300, default 15), total minutes (0 = continuous,
 maximum 1440) and random order. Random playback shuffles each complete cycle.
 During playback the display brightness is capped at 50%; a lower existing
 brightness remains lower. The previous brightness or current brightness
-automation target is restored on exit. Tap the screen to exit. HVAC continues
+automation target is restored on exit. Tap the subtle left/right arrows or the
+roughly half-inch black strip directly beside the photo to go backward/forward.
+A wide photo is fitted within small black side gutters so the arrows never
+cover the image. Tap the photo or anywhere outside the navigation strips to
+exit. With one photo no navigation strips are shown. Manual navigation resets
+only the seconds-per-photo timer, not the total slideshow duration. HVAC continues
 running; explicit HA sleep, thermal protection, alarm and panel-lock behavior
 take priority. Uploads/deletions can update the active slideshow.
 
@@ -60,8 +65,8 @@ disabled by default. When both Photo Frame and this option are enabled, the
 existing touch-inactivity and no-motion auto-off timeouts start the photo
 slideshow instead of turning the display off. The manual sleep moon and any
 Home Assistant entity rule configured to sleep the screen still turn the
-display completely off, even when a slideshow is already active. A tap exits
-the automatic frame without passing the touch to the thermostat controls.
+display completely off, even when a slideshow is already active. A tap outside
+the navigation strips exits the automatic frame without passing the touch to the thermostat controls.
 If Motion auto on is enabled, a new motion detection also exits an automatic
 frame. The configured total photo duration applies: 0 runs continuously;
 a finite duration ends in actual screen sleep (manual photo playback still

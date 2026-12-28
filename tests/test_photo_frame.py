@@ -156,6 +156,115 @@ class PhotoUiTests(unittest.TestCase):
             self.assertFalse(overlay._duration_timer.isActive())
             parent.close()
 
+    def test_photo_side_navigation_and_non_navigation_taps(self):
+        from PyQt5.QtCore import QPoint, Qt
+        from PyQt5.QtTest import QTest
+        from PyQt5.QtWidgets import QWidget
+        from photo_frame_ui import PhotoFrameOverlay
+        with tempfile.TemporaryDirectory() as root:
+            store=photo_frame.PhotoStore(root)
+            store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True,shuffle=False,
+                                     intervalSeconds=5,durationMinutes=1))
+            store.add("landscape.jpg",jpeg(1280,800,"red"))
+            record=store.add("portrait.jpg",jpeg(200,600,"blue"))
+            ids=[p["id"] for p in record["photos"]]
+            parent=QWidget();parent.resize(1280,800);parent.show()
+            overlay=PhotoFrameOverlay(store,parent);overlay.setGeometry(parent.rect())
+            overlay.finished.connect(overlay.stop)
+            try:
+                self.assertTrue(overlay.start(record))
+                self.app.processEvents()
+                image=overlay._photo_rect()
+                left,right=overlay._previous_button,overlay._next_button
+                # Full-width landscapes reserve enough black space to keep
+                # both controls off the image, even on small displays.
+                self.assertGreaterEqual(image.left(),overlay._navigation_width())
+                self.assertEqual(left.geometry().right()+1,image.left())
+                self.assertEqual(right.geometry().left(),image.right()+1)
+                self.assertTrue(left.isVisible() and right.isVisible())
+                self.assertIs(overlay.childAt(left.geometry().center()),left)
+                self.assertIs(overlay.childAt(right.geometry().center()),right)
+                right.setDown(True)
+                overlay._auto_advance()
+                self.assertEqual(overlay._previous,ids[0])
+                right.setDown(False)
+                overlay._slide_timer.start(100)
+                overlay._duration_timer.start(45000)
+                QTest.mouseClick(right,Qt.LeftButton)
+                self.assertEqual(overlay._previous,ids[1])
+                self.assertTrue(overlay.active())
+                self.assertGreater(overlay._slide_timer.remainingTime(),4500)
+                self.assertLessEqual(overlay._duration_timer.remainingTime(),46000)
+                # Portrait image leaves wider black margins; only the strip
+                # immediately alongside the image navigates.
+                self.assertGreater(left.geometry().left(),100)
+                self.assertIsNone(overlay.childAt(QPoint(10,400)))
+                QTest.mouseClick(left,Qt.LeftButton)
+                self.assertEqual(overlay._previous,ids[0])
+                QTest.mouseClick(left,Qt.LeftButton)  # wrap backwards
+                self.assertEqual(overlay._previous,ids[1])
+                QTest.mouseClick(right,Qt.LeftButton)  # wrap forwards
+                self.assertEqual(overlay._previous,ids[0])
+                overlay.resize(1024,600);self.app.processEvents()
+                self.assertEqual(right.geometry().left(),overlay._photo_rect().right()+1)
+                QTest.mouseClick(overlay,Qt.LeftButton,pos=overlay._photo_rect().center())
+                self.assertFalse(overlay.active())
+                self.assertTrue(overlay.start(record));overlay._advance()
+                QTest.mouseClick(overlay,Qt.LeftButton,pos=QPoint(10,300))
+                self.assertFalse(overlay.active())
+                # A lone photo has no navigation zones or reserved gutters.
+                record=store.remove(ids[1])
+                self.assertTrue(overlay.start(record))
+                self.assertFalse(left.isVisible() or right.isVisible())
+                self.assertFalse(overlay._slide_timer.isActive())
+                QTest.mouseClick(overlay,Qt.LeftButton,pos=QPoint(2,300))
+                self.assertFalse(overlay.active())
+            finally:
+                overlay.stop();parent.close()
+
+    def test_shuffle_navigation_retraces_actual_history_across_cycles(self):
+        from photo_frame_ui import PhotoFrameOverlay
+        with tempfile.TemporaryDirectory() as root:
+            store=photo_frame.PhotoStore(root)
+            store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True,shuffle=True))
+            for i in range(4):
+                record=store.add(str(i)+".jpg",jpeg(20,20,("red","blue","green","orange")[i]))
+            ids=[p["id"] for p in record["photos"]]
+            overlay=PhotoFrameOverlay(store)
+            overlay.resize(1280,800)
+            try:
+                self.assertTrue(overlay.start(record))
+                history=[overlay._previous]
+                for _ in range(11):
+                    overlay._advance()
+                    history.append(overlay._previous)
+                for i in range(0,12,4):
+                    self.assertCountEqual(history[i:i+4],ids)
+                    if i:
+                        self.assertNotEqual(history[i-1],history[i])
+                for expected in reversed(history[:-1]):
+                    overlay._rewind()
+                    self.assertEqual(overlay._previous,expected)
+                for expected in history[1:]:
+                    overlay._advance()
+                    self.assertEqual(overlay._previous,expected)
+                # Navigating backwards after a sync deletion never resurrects
+                # a deleted ID; a new photo is included in the live timeline.
+                removed=history[-1]
+                store.remove(removed)
+                record=store.add("new.jpg",jpeg(20,20,"black"))
+                self.assertTrue(overlay.reconcile(record))
+                self.assertNotEqual(overlay._previous,removed)
+                self.assertNotIn(removed,overlay._order)
+                for _ in range(12):
+                    overlay._rewind()
+                    self.assertNotEqual(overlay._previous,removed)
+                for _ in range(220):
+                    overlay._advance()
+                self.assertLessEqual(len(overlay._order),3*photo_frame.MAX_PHOTOS)
+            finally:
+                overlay.stop()
+
     def test_main_screen_photo_control_layout_and_feature_disabled(self):
         from contextlib import ExitStack
         from PyQt5.QtCore import QPoint,QTimer,QCoreApplication,QEvent
@@ -276,8 +385,30 @@ class PhotoUiTests(unittest.TestCase):
                 self.assertTrue(window._photo_frame_auto_sleep)
                 self.assertFalse(window._display_sleeping)
                 self.assertEqual(window._screen_brightness_pct,50)
-                # Tap wakes the frame without allowing the tap through to HVAC.
-                QTest.mouseClick(window.photo_frame_overlay,Qt.LeftButton)
+                # While already in automatic playback, a peer photo addition
+                # enables navigation without restarting the overlay.
+                store.add("b.jpg",jpeg(40,60,"blue"))
+                window.refresh_photo_frame()
+                overlay=window.photo_frame_overlay
+                right=overlay._next_button
+                left=overlay._previous_button
+                self.assertTrue(right.isVisible() and left.isVisible())
+                self.assertIs(window._button_at_touch_point(right.mapToGlobal(right.rect().center())),right)
+                self.assertIs(window._button_at_touch_point(left.mapToGlobal(left.rect().center())),left)
+                previous_id=overlay._previous
+                window._activate_direct_touch_button(right)
+                self.assertNotEqual(overlay._previous,previous_id)
+                self.assertTrue(window.photo_frame_active())
+                QTest.mouseClick(left,Qt.LeftButton)
+                self.assertEqual(overlay._previous,previous_id)
+                self.assertEqual(window._screen_brightness_pct,50)
+                # Leftmost black area is outside the gutter here; it must wake,
+                # not engage the thermostat's edge brightness gesture.
+                from PyQt5.QtCore import QPoint
+                store.remove(next(p["id"] for p in store.snapshot()["photos"] if p["name"]=="b.jpg"))
+                window.refresh_photo_frame()
+                self.assertFalse(left.isVisible())
+                QTest.mouseClick(overlay,Qt.LeftButton,pos=QPoint(2,400))
                 self.assertFalse(window.photo_frame_active())
                 self.assertFalse(window._display_sleeping)
                 self.assertEqual(window._screen_brightness_pct,100)

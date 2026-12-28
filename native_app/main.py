@@ -22298,6 +22298,11 @@ class MainWindow(Background):
         return int(clamp(SCREEN_BRIGHTNESS_EDGE_WIDTH_PX, 24, max(24, min(160, self.width() // 5))))
 
     def handle_edge_brightness_event(self, event_type, event) -> bool:
+        # Photo Frame owns every tap: its side controls navigate, everywhere
+        # else exits. Never hijack its left gutter with a brightness gesture.
+        if self.photo_frame_active():
+            self._brightness_drag_active = False
+            return False
         if not SCREEN_BRIGHTNESS_EDGE_ENABLED:
             return False
         if QApplication.activePopupWidget() is not None:
