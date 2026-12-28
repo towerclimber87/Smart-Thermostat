@@ -37,33 +37,74 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Photo Frame (17.32)
+## Photo Frame (17.33)
 
-Photo Frame is optional and disabled on existing installations. Open the temporary
-Web UI and choose **Features · Photo Frame**. Select up to 60 image files at once
-and tap **Upload Selected Photos**. The browser decodes and resizes one image
-at a time; JPEG, PNG and WebP are generally supported (HEIC requires browser
-support). The panel validates and re-encodes JPEGs, strips metadata, and limits
-each stored file to 1280 × 800 and 400 KiB. Portrait photos keep their aspect ratio.
+Photo Frame is optional. In **Comfort Setup → Features → Photo Frame**, check
+**Enable Photo Frame** and save. The icon appears to the right of the sleep
+moon, and **Photo Frame Upload** appears in the temporary Web UI toolbar only
+while enabled. Select up to 60 photos in the browser upload dialog. Photos are
+stored as JPEGs, at most 1280 × 800 and 400 KiB each, preserving aspect ratio
+and stripping metadata. The 60-image library uses at most 23.44 MiB of image
+storage (plus the small manifest).
 
-Check **Enable Photo Frame** and save. The icon appears to the right of the sleep
-moon on the thermostat home screen. Configure **Seconds per photo** (5–300,
-default 15), **Total minutes** (0 = continuous, default 0, maximum 1440) and
-**Random photo order** (default on). Random mode shows every photo once per
-shuffled cycle without repeating the last photo at the cycle boundary. Settings
-also appear in **Comfort Setup → Features → Photo Frame**. Tap anywhere on
-the slideshow to return to the thermostat; existing HVAC logic keeps running.
-Automatic inactivity/motion sleep and media auto-navigation are paused during
-viewing; explicit HA sleep rules, thermal protection, alarm alerts and panel
-lock remain higher priority.
+Set seconds per photo (5–300, default 15), total minutes (0 = continuous,
+maximum 1440) and random order. Random playback shuffles each complete cycle.
+During playback the display brightness is capped at 50%; a lower existing
+brightness remains lower. The previous brightness or current brightness
+automation target is restored on exit. Tap the screen to exit. HVAC continues
+running; explicit HA sleep, thermal protection, alarm and panel-lock behavior
+take priority. Uploads/deletions can update the active slideshow.
 
-Photos and their settings remain in device-local `data/photo-frame/` and are
-preserved by the existing safe updater. They are not sent to Home Assistant,
-peer thermostats or included in the JSON settings backup. To save a copy of
-the image library, independently back up the photo-frame directory. Disabling
-the feature retains the uploaded photos; delete individual images in the web
-manager. Shut down the temporary Web UI after uploading, as usual, to resume
-normal HA actions.
+### Network photo upload (optional)
+
+Enable **Network Photo Sharing (SMB)** and save. The connection addresses
+appear in the Photo Frame settings/status or Photo Frame Upload dialog.
+For example, a thermostat named Bedroom publishes `bedroom-photos.local`.
+
+- Windows File Explorer / Map Network Drive: `\\bedroom-photos.local\Photos`
+- iPhone/iPad Files → Connect to Server: `smb://bedroom-photos.local/Photos`
+- Username: `iha-photos`; password: the thermostat's current Settings PIN.
+- Use the displayed IP fallback if local name resolution is unavailable.
+  The alias changes automatically when the unit is renamed. A PIN change
+  refreshes authentication; reconnect saved client sessions/credentials.
+
+The share is an **upload inbox**, not the stored library. Copy JPEG, PNG or
+WebP files (16 MiB maximum each) directly into its top-level folder. The
+low-priority importer converts one file at a time; successfully imported
+originals disappear from the inbox, and the stored photos appear in Photo
+Frame Upload. Delete stored photos through that dialog. Bad/oversized files
+or files rejected because the library is full remain in the inbox. Keep the
+originals elsewhere; the inbox is a 64 MiB temporary RAM filesystem (including
+Samba runtime files), cleared when the share stops or the unit reboots. Use
+smaller batches and wait for imports if the inbox fills. Original files do not
+accumulate on the SD card. The share requires SMB 3 encryption, a private LAN
+IPv4 address, and the Settings PIN; do not expose it to the Internet. The
+Settings PIN is only four digits, so use a trusted LAN. The dedicated service
+runs only while both Photo Frame and Network Photo Sharing are enabled.
+The native installer provisions optional Samba and Avahi tools; existing Samba
+servers are not reconfigured. A conflict on port 445 is reported in status.
+
+### Synchronize photos (optional)
+
+On each participating thermostat, enable Photo Frame and **Sync photos across
+thermostats**, and save. Units on the same discoverable private LAN with the
+same Home Assistant access token can automatically exchange encrypted photos.
+If the HA tokens differ, set the same optional shared sync key (20 or more
+characters) on each participating unit instead. The key is not shown again.
+The sync process checks peers about every 30 seconds and on local web edits;
+a large initial library may take longer. Uploads merge, and deletions propagate
+using persistent IDs/tombstones so an offline peer cannot restore a deleted
+photo on reconnection. If libraries would exceed the 60-photo cap, sync reports
+the conflict rather than silently deleting photos. Other feature preferences
+(duration, shuffle, share enablement and name) remain local. A peer with sync
+disabled neither sends nor accepts photos.
+
+Photos/settings/deletion history remain in device-local `data/photo-frame/`
+and are preserved by the safe updater. The standard JSON configuration backup
+does not include the photo library. Back up this directory separately if
+needed (it may contain a private derived sync key). Disabling the feature
+retains the stored photos and stops share/sync activity. Close the temporary
+Web UI after managing photos to resume normal HA actions.
 
 ## Live Web UI (17.31)
 

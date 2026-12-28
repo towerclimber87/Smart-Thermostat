@@ -105,7 +105,7 @@ body.original button:not(.danger):hover { background:#294e75; }
   <div class="portal-controls">
     <button id="download-excel" type="button" class="secondary" hidden>Download Excel</button>
     <button id="upload-excel" type="button" class="secondary" hidden>Upload Excel</button>
-    <button id="photo-features" class="secondary" type="button">Features · Photo Frame</button>
+    <button id="photo-features" class="secondary" type="button" hidden>Photo Frame Upload</button>
     <button id="fullscreen" class="secondary" type="button">Full Screen</button>
     <button id="backup-restore" type="button" class="secondary">Backup &amp; Restore</button>
     <button id="shutdown-web-ui" type="button" class="danger">Shut Down Web UI</button>
@@ -139,15 +139,17 @@ body.original button:not(.danger):hover { background:#294e75; }
   <a class="legacy" id="legacy-settings" href="/config/web-settings">Advanced legacy web settings (including JARVIS configuration)</a>
 </dialog>
 <dialog id="photo-dialog">
-  <div class="dialog-head"><div><h2>Photo Frame</h2><p class="muted">Upload up to 60 photos to this thermostat. Photos are resized and compressed before storage.</p></div><button id="close-photos" class="secondary" type="button">Close</button></div>
-  <div class="photo-fields">
-    <label><input type="checkbox" id="photo-enabled"> Enable Photo Frame</label>
-    <label><input type="checkbox" id="photo-shuffle"> Random photo order</label>
-    <label for="photo-interval">Seconds per photo <input type="number" id="photo-interval" min="5" max="300" step="1" required></label>
-    <label for="photo-duration">Total minutes <input type="number" id="photo-duration" min="0" max="1440" step="1" required></label>
+  <div class="dialog-head"><div><h2>Photo Frame Upload</h2><p class="muted">Upload up to 60 photos to this thermostat. Manage feature settings on the touchscreen.</p></div><button id="close-photos" class="secondary" type="button">Close</button></div>
+  <div id="photo-share-info" class="card" hidden>
+    <strong>Network Photo Sharing</strong>
+    <p class="muted" id="photo-share-status"></p>
+    <p id="photo-share-windows"></p>
+    <p id="photo-share-phone"></p>
+    <p class="muted" id="photo-share-ip"></p>
+    <p class="hint" id="photo-share-import"></p>
   </div>
-  <p class="hint">Total minutes: 0 = continuous until tapped to exit. Enabling the feature adds a photo icon to the right of the moon.</p>
-  <button id="save-photo-settings" type="button">Save Photo Frame Settings</button>
+  <p class="muted" id="photo-sync-status"></p>
+  <button id="refresh-photo-library" class="secondary" type="button">Refresh Library</button>
   <hr>
   <h2>Photo library <span id="photo-count">0 / 60</span></h2>
   <p class="muted" id="photo-space"></p>
@@ -177,7 +179,7 @@ const $ = id => document.getElementById(id);
 const image = $("panel-image"), shell = $("screen-shell"), backup = $("backup-dialog"), excel = $("excel-dialog");
 const photos = $("photo-dialog");
 const anyDialogOpen = () => backup.open || excel.open || photos.open;
-let photoBusy=false, photoData=null;
+let photoBusy=false, photoData=null, photoRefreshInFlight=false;
 let excelSection = "", excelDialogSection = "", excelPending = null, excelBusy = false;
 let closed = false, lastFrame = -Infinity, interactive = false, currentUrl = "";
 let frameWidth = 0, frameHeight = 0, frameInFlight = false, frameTimer = null;
@@ -185,6 +187,10 @@ let gesture = null, gestureCounter = 0, wheelBusy = false, restoreBusy = false;
 let connectionProblem = "";
 const tokenHeaders = {"X-Thermostat-Portal":boot.token, "X-Panel-Client":boot.clientId};
 const summaryFields = ["name","address","version","host","thermal","uptime","configVersion","updatedAt"];
+function setPhotoFeatureVisibility(enabled) {
+  $("photo-features").hidden=!enabled;
+  if(!enabled && photos.open && !photoBusy) photos.close();
+}
 function showSummary(summary) {
   for (const key of summaryFields) {
     let value = summary[key];
@@ -194,6 +200,7 @@ function showSummary(summary) {
     }
     $(key).textContent = value === null || value === undefined || value === "" || value === 0 ? "—" : String(value);
   }
+  if (typeof summary.photoFrameEnabled==="boolean") setPhotoFeatureVisibility(summary.photoFrameEnabled);
   document.body.classList.toggle("original",summary.theme==="original");
   document.title = (summary.name || "Smart Thermostat") + " · Web UI";
 }
@@ -302,6 +309,8 @@ async function pollFrame() {
       lastFrame=performance.now();
       interactive=canInteract;
       setExcelSection(response.headers.get("X-Panel-Excel-Section")||"");
+      const photoEnabled=response.headers.get("X-Photo-Frame-Enabled");
+      if(photoEnabled!==null)setPhotoFeatureVisibility(photoEnabled==="1");
       connectionProblem="";
       image.hidden=false;
       $("screen-placeholder").hidden=true;
@@ -460,18 +469,20 @@ function photoMessage(message,type="") {
 }
 function photoBusyState(busy) {
   photoBusy=busy;
-  for(const id of ["close-photos","photo-enabled","photo-shuffle","photo-interval","photo-duration","save-photo-settings","photo-files","upload-photos"])
+  for(const id of ["close-photos","refresh-photo-library","photo-files","upload-photos"])
     $(id).disabled=busy || (!photoData && id!=="close-photos");
   for(const b of $("photo-list").querySelectorAll("button")) b.disabled=busy;
 }
 function renderPhotos(data,updateSettings=false) {
   photoData=data;
-  if(updateSettings){
-    $("photo-enabled").checked=data.settings.enabled;
-    $("photo-shuffle").checked=data.settings.shuffle;
-    $("photo-interval").value=data.settings.intervalSeconds;
-    $("photo-duration").value=data.settings.durationMinutes;
-  }
+  const share=data.networkShare||{};
+  $("photo-share-info").hidden=!share.enabled;
+  $("photo-share-status").textContent=share.message||"";
+  $("photo-share-windows").textContent=share.enabled?"Windows: "+share.windows:"";
+  $("photo-share-phone").textContent=share.enabled?"iPhone/iPad Files: "+share.smbUrl:"";
+  $("photo-share-ip").textContent=share.enabled?(share.ipWindows?"IP fallback: "+share.ipWindows+" · "+share.ipSmbUrl+" · Username: "+share.username+" · Password: Settings PIN":"Username: "+share.username+" · Password: Settings PIN"):"";
+  $("photo-share-import").textContent=share.lastImport||"Copy JPEG, PNG or WebP files directly into Photos. Imported originals disappear after success; keep your originals.";
+  $("photo-sync-status").textContent=data.settings.syncEnabled?(data.syncStatus||"Photo sync enabled"):"";
   $("photo-count").textContent=data.photos.length+" / "+data.maxPhotos;
   $("photo-space").textContent=(data.photos.reduce((n,p)=>n+p.bytes,0)/1024/1024).toFixed(2)+" MB stored locally";
   const list=$("photo-list"); list.replaceChildren();
@@ -480,7 +491,7 @@ function renderPhotos(data,updateSettings=false) {
     name.textContent=photo.name+" · "+Math.ceil(photo.bytes/1024)+" KB";
     remove.textContent="Delete"; remove.type="button"; remove.className="danger"; remove.disabled=photoBusy;
     remove.addEventListener("click",async()=>{
-      if(photoBusy||!confirm("Delete "+photo.name+" from this thermostat?"))return;
+      if(photoBusy||!confirm("Delete "+photo.name+(data.settings.syncEnabled?" from all synchronized thermostats?":" from this thermostat?")))return;
       photoBusyState(true);
       try { renderPhotos(await post("photo-frame/delete",{id:photo.id})); photoMessage("Photo deleted.","good"); }
       catch(e){photoMessage(e.message||String(e),"bad");}
@@ -499,13 +510,19 @@ $("photo-features").addEventListener("click",async()=>{
 $("close-photos").addEventListener("click",()=>{if(!photoBusy)photos.close();});
 photos.addEventListener("cancel",e=>{if(photoBusy)e.preventDefault();});
 photos.addEventListener("close",()=>{if(!closed){refreshSummary();scheduleFrame(0);}});
-$("save-photo-settings").addEventListener("click",async()=>{
-  if(photoBusy||!photoData)return;
-  if(!$("photo-interval").reportValidity()||!$("photo-duration").reportValidity())return;
-  const settings={enabled:$("photo-enabled").checked,shuffle:$("photo-shuffle").checked,
-    intervalSeconds:Number($("photo-interval").value),durationMinutes:Number($("photo-duration").value)};
+setInterval(async()=>{
+  if(closed||document.hidden||!photos.open||photoBusy||photoRefreshInFlight)return;
+  photoRefreshInFlight=true;
+  try{
+    const data=await result(await api("photo-frame"));
+    if(!closed&&photos.open&&!photoBusy)renderPhotos(data);
+  }catch(e){if(!closed&&photos.open&&!photoBusy)photoMessage(e.message||String(e),"bad");}
+  finally{photoRefreshInFlight=false;}
+},5000);
+$("refresh-photo-library").addEventListener("click",async()=>{
+  if(photoBusy)return;
   photoBusyState(true);
-  try{renderPhotos(await post("photo-frame/settings",settings),true);photoMessage("Photo frame settings saved.","good");}
+  try{renderPhotos(await result(await api("photo-frame")));photoMessage("Photo library refreshed.","good");}
   catch(e){photoMessage(e.message||String(e),"bad");}
   finally{photoBusyState(false);}
 });

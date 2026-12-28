@@ -135,6 +135,7 @@ finish_update() {
 trap finish_update EXIT
 services_paused=1
 systemctl stop smart-thermostat-native.service
+systemctl stop smart-thermostat-photo-share.service 2>/dev/null || true
 systemctl stop smart-thermostat-backend.service
 cleanup_legacy_usb_mounts
 mkdir -p data "$backup_dir/data"

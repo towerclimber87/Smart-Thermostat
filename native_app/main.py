@@ -141,7 +141,7 @@ from PyQt5.QtWidgets import (
 
 from api import ApiClient, ApiError
 from photo_frame import PhotoStore, DEFAULT_SETTINGS
-from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay
+from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox
 
 PHOTO_STORE = PhotoStore(ROOT_DIR / "data" / "photo-frame")
 
@@ -17394,6 +17394,7 @@ class SettingsDialog(QDialog):
 
         if title == "Photo Frame":
             self.refresh_photo_frame_settings()
+            self.refresh_photo_frame_status()
         if title == "Internal / External Sources":
             self.source_temp_refresh_timer.start()
             QTimer.singleShot(25, lambda: self.refresh_source_temp_sensors(force=True))
@@ -17595,24 +17596,68 @@ class SettingsDialog(QDialog):
             settings = data["settings"]
             self.photo_frame_enabled.setChecked(settings["enabled"])
             self.photo_frame_shuffle.setChecked(settings["shuffle"])
+            self.photo_frame_network_share.setChecked(settings["networkShareEnabled"])
+            self.photo_frame_sync.setChecked(settings["syncEnabled"])
             self.photo_frame_interval.setValue(settings["intervalSeconds"])
             self.photo_frame_duration.setValue(settings["durationMinutes"])
-            self.photo_frame_count.setText(f'{len(data["photos"])} of 60 photos stored. Use Web UI → Features · Photo Frame to upload or delete photos.')
+            self.photo_frame_count.setText(f'{len(data["photos"])} of 60 photos stored. Use Photo Frame Upload in the Web UI to manage photos.')
         except Exception:
             self.photo_frame_count.setText("Photo library could not be read.")
+
+    def display_photo_frame_status(self, data):
+        if not isinstance(data, dict):
+            return
+        share = data.get("networkShare") or {}
+        settings = data.get("settings") or {}
+        lines = [str(share.get("message") or "Network sharing is disabled")]
+        if share.get("enabled"):
+            lines.extend([str(share.get("windows") or ""), str(share.get("smbUrl") or ""),
+                          "Username: iha-photos · Password: Settings PIN"])
+            if share.get("lastImport"):
+                lines.append(str(share["lastImport"]))
+        if settings.get("syncEnabled"):
+            lines.append(str(data.get("syncStatus") or "Photo sync enabled"))
+        lines.append("Sync credentials: " + ("custom shared key" if data.get("customSyncKey") else "Home Assistant access token"))
+        self.photo_frame_status.setText("\n".join(lines))
+        self.photo_frame_key.setText("Change Shared Sync Key" if data.get("customSyncKey") else "Set Shared Sync Key (Optional)")
+        self.photo_frame_clear_key.setEnabled(bool(data.get("customSyncKey")))
+
+    def refresh_photo_frame_status(self):
+        self.run_settings_async("photo-frame-status", lambda: self.s.api.get("/api/photo-frame/status"),
+                                self.display_photo_frame_status,
+                                lambda _error: self.photo_frame_status.setText("Photo Frame status unavailable"))
+
+    def change_photo_frame_sync_key(self, clear=False):
+        if self._settings_write_jobs:
+            return
+        if clear:
+            secret=""
+        else:
+            secret=SecretMiniTextKeyboardDialog.get_text(self,"Shared Photo Sync Key (20+ characters)")
+            if secret is None:
+                return
+            if len(secret)<20:
+                self.photo_frame_status.setText("Use the same shared key of at least 20 characters on each panel.")
+                return
+        self.run_settings_write("photo-sync-key",lambda: self.s.api.post("/api/photo-frame/sync-key",{"key":secret},timeout=6),
+                                self.display_photo_frame_status,
+                                lambda error:self.photo_frame_status.setText("Unable to save sync key: "+str(error)))
 
     def save_photo_frame_settings(self):
         if self._settings_write_jobs:
             return
         settings = {"enabled": self.photo_frame_enabled.isChecked(),
                     "shuffle": self.photo_frame_shuffle.isChecked(),
+                    "networkShareEnabled": self.photo_frame_network_share.isChecked(),
+                    "syncEnabled": self.photo_frame_sync.isChecked(),
                     "intervalSeconds": self.photo_frame_interval.value(),
                     "durationMinutes": self.photo_frame_duration.value()}
         self.photo_frame_save.setEnabled(False)
 
-        def done(_result):
+        def done(result):
             self.photo_frame_save.setEnabled(True)
             self.refresh_photo_frame_settings()
+            self.display_photo_frame_status(result)
             self.photo_frame_count.setText("Photo Frame settings saved. " + self.photo_frame_count.text())
             parent = self.parent()
             if parent is not None and hasattr(parent, "refresh_photo_frame"):
@@ -19650,10 +19695,16 @@ class SettingsDialog(QDialog):
         self.refresh_volume_lock_feature()
 
         photo = self.add_section("Photo Frame", -1, 0, 1, 4)
-        self.photo_frame_enabled = QCheckBox("Enable Photo Frame")
-        self.photo_frame_shuffle = QCheckBox("Random photo order")
-        photo.layout().addWidget(self.photo_frame_enabled)
-        photo.layout().addWidget(self.photo_frame_shuffle)
+        self.photo_frame_enabled = PhotoOptionCheckBox("Enable Photo Frame")
+        self.photo_frame_shuffle = PhotoOptionCheckBox("Random photo order")
+        self.photo_frame_network_share = PhotoOptionCheckBox("Network Photo Sharing (SMB)")
+        self.photo_frame_sync = PhotoOptionCheckBox("Sync photos across thermostats")
+        for option in (self.photo_frame_enabled,self.photo_frame_shuffle,self.photo_frame_network_share,self.photo_frame_sync):
+            photo.layout().addWidget(option)
+        notice = QLabel("Photo playback is limited to 50% screen brightness. Sharing and sync run only when Photo Frame is enabled. Sync requires the same HA token or shared key on opted-in panels.")
+        notice.setWordWrap(True)
+        notice.setStyleSheet("color:#acc2d8; background:transparent; border:0;")
+        photo.layout().addWidget(notice)
         for label, minimum, maximum, attr in (
             ("Seconds per photo", 5, 300, "photo_frame_interval"),
             ("Total minutes (0 = continuous)", 0, 1440, "photo_frame_duration"),
@@ -19679,6 +19730,21 @@ class SettingsDialog(QDialog):
         self.photo_frame_save = RoundButton("Save Photo Frame Settings", active=True, min_h=46)
         self.photo_frame_save.clicked.connect(self.save_photo_frame_settings)
         photo.layout().addWidget(self.photo_frame_save)
+        self.photo_frame_status = QLabel("Open this section to check network sharing and sync status.")
+        self.photo_frame_status.setWordWrap(True)
+        photo.layout().addWidget(self.photo_frame_status)
+        self.photo_frame_key = RoundButton("Set Shared Sync Key (Optional)", min_h=44)
+        self.photo_frame_key.clicked.connect(lambda: self.change_photo_frame_sync_key())
+        self.photo_frame_clear_key = RoundButton("Use Home Assistant Token Instead", min_h=44)
+        self.photo_frame_clear_key.clicked.connect(lambda: self.change_photo_frame_sync_key(clear=True))
+        self.photo_frame_clear_key.setEnabled(False)
+        keys = QHBoxLayout()
+        keys.addWidget(self.photo_frame_key)
+        keys.addWidget(self.photo_frame_clear_key)
+        photo.layout().addLayout(keys)
+        status_button = RoundButton("Refresh Sharing & Sync Status", min_h=44)
+        status_button.clicked.connect(self.refresh_photo_frame_status)
+        photo.layout().addWidget(status_button)
         self.refresh_photo_frame_settings()
 
         auto_home = self.add_section("Auto Away / Home", 0, 0, 1, 2)
@@ -21849,7 +21915,7 @@ class MainWindow(Background):
             data = {"settings": dict(DEFAULT_SETTINGS), "photos": [], "revision": ""}
         changed = data != self._photo_snapshot
         self._photo_snapshot = data
-        if self.photo_frame_active() and (not self.photo_frame_overlay.matches(data) or self.photo_frame_interrupted()):
+        if self.photo_frame_active() and (self.photo_frame_interrupted() or not self.photo_frame_overlay.reconcile(data)):
             self.close_photo_frame()
         if changed:
             self.position_sleep_controls()
@@ -21859,12 +21925,15 @@ class MainWindow(Background):
         if self.photo_frame_interrupted() or not self._photo_snapshot["settings"]["enabled"]:
             return
         if not self._photo_snapshot["photos"]:
-            self.toast.show_message("Upload photos in the Web UI → Features · Photo Frame")
+            self.toast.show_message("Upload photos using Photo Frame Upload in the Web UI")
             return
         self.photo_frame_overlay.setGeometry(self.rect())
         if not self.photo_frame_overlay.start(self._photo_snapshot):
             self.toast.show_message("No readable photos. Check the photo library.")
             return
+        self._photo_frame_previous_brightness = int(getattr(self,"_screen_brightness_pct",SCREEN_BRIGHTNESS_DEFAULT_PERCENT))
+        if self._photo_frame_previous_brightness > 50:
+            self.set_screen_brightness_percent(50)
         self.toast.hide()
         self.position_sleep_controls()
 
@@ -21872,6 +21941,12 @@ class MainWindow(Background):
         if not self.photo_frame_active():
             return
         self.photo_frame_overlay.stop()
+        previous = getattr(self,"_photo_frame_previous_brightness",None)
+        self._photo_frame_previous_brightness = None
+        target = getattr(self,"_screen_brightness_automation_target",None)
+        restore = target if target is not None else previous
+        if restore is not None and restore != getattr(self,"_screen_brightness_pct",None):
+            self.set_screen_brightness_percent(restore)
         now = time.monotonic()
         self._last_user_activity_at = now
         self._last_motion_activity_at = now
@@ -22892,6 +22967,9 @@ class MainWindow(Background):
 
     def set_screen_brightness_percent(self, percent: int, show_feedback: bool = False):
         pct = int(clamp(percent, SCREEN_BRIGHTNESS_MIN_PERCENT, SCREEN_BRIGHTNESS_MAX_PERCENT))
+        overlay = getattr(self,"photo_frame_overlay",None)
+        if overlay is not None and overlay.active():
+            pct = min(50,pct)
         self._screen_brightness_pct = pct
         self._screen_brightness_pending_pct = pct
         if show_feedback:
@@ -23198,8 +23276,10 @@ class MainWindow(Background):
                         owners.update(matching_sleep)
         if self._display_sleeping and self._manual_sleep_touch_only:
             return
-        if int(getattr(self, "_screen_brightness_pct", target)) != target:
-            self.set_screen_brightness_percent(target, show_feedback=False)
+        overlay = getattr(self,"photo_frame_overlay",None)
+        effective_target = min(50,target) if overlay is not None and overlay.active() else target
+        if int(getattr(self, "_screen_brightness_pct", effective_target)) != effective_target:
+            self.set_screen_brightness_percent(effective_target, show_feedback=False)
 
     def refresh_screen_brightness_automation(self):
         settings = self.current_screen_display_settings()

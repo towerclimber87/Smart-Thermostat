@@ -1,9 +1,45 @@
 """Touchscreen photo frame. One decoded image, two inactive-when-closed timers."""
 from PyQt5.QtCore import QRectF, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF
+from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF, QFont
 from PyQt5.QtCore import QPointF
-from PyQt5.QtWidgets import QAbstractButton
+from PyQt5.QtWidgets import QAbstractButton, QCheckBox, QSizePolicy
 from photo_frame import shuffled_cycle
+
+
+class PhotoOptionCheckBox(QCheckBox):
+    """Large, full-row touch target with explicit tick and selected state."""
+    def __init__(self, label, parent=None):
+        super().__init__(label, parent)
+        self.setMinimumHeight(50)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAccessibleName(label)
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event):
+        p=QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        active=self.isChecked()
+        enabled=self.isEnabled()
+        bg=QColor(31,63,66,230) if active else QColor(14,29,43,225)
+        line=QColor(116,226,197,205) if active else QColor(133,166,185,105)
+        if not enabled:
+            bg.setAlpha(100);line.setAlpha(70)
+        p.setPen(QPen(line,1.4))
+        p.setBrush(bg)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1,1,-1,-1),12,12)
+        box=QRectF(14,(self.height()-27)/2,27,27)
+        p.setPen(QPen(QColor(137,224,211),1.6))
+        p.setBrush(QColor(73,192,160) if active else QColor(8,20,32))
+        p.drawRoundedRect(box,7,7)
+        if active:
+            p.setPen(QPen(QColor(8,38,35),3,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin))
+            p.drawPolyline(QPolygonF([QPointF(20,box.center().y()),QPointF(25,box.bottom()-7),QPointF(35,box.top()+7)]))
+        p.setFont(QFont("Arial",14,QFont.Bold))
+        p.setPen(QColor(247,251,255) if enabled else QColor(140,160,170))
+        p.drawText(QRectF(53,0,max(0,self.width()-65),self.height()),Qt.AlignVCenter|Qt.AlignLeft,self.text())
 
 
 class PhotoFrameButton(QAbstractButton):
@@ -96,6 +132,36 @@ class PhotoFrameOverlay(QAbstractButton):
             self.finished.emit()
             return
         self._slide_timer.start(self._settings["intervalSeconds"] * 1000)
+
+    def reconcile(self, snapshot):
+        settings = snapshot["settings"]
+        if not settings["enabled"]:
+            return False
+        # Playback settings take effect when the slideshow is restarted, but
+        # share/sync preference changes do not interrupt the current frame.
+        if any(settings[k] != self._settings[k] for k in ("shuffle","intervalSeconds","durationMinutes")):
+            return False
+        if self._revision == snapshot["revision"]:
+            return True
+        ids = [p["id"] for p in snapshot["photos"]]
+        if not ids:
+            return False
+        old_ids = set(self._ids)
+        self._order = [i for i in self._order if i in ids]
+        additions = [i for i in ids if i not in old_ids]
+        self._order.extend(shuffled_cycle(additions, settings["shuffle"]))
+        self._ids = ids
+        self._revision = snapshot["revision"]
+        if self._previous not in ids:
+            if not self._load_next():
+                return False
+            if len(ids)>1:
+                self._slide_timer.start(settings["intervalSeconds"]*1000)
+        if len(ids)==1:
+            self._slide_timer.stop()
+        elif not self._slide_timer.isActive():
+            self._slide_timer.start(settings["intervalSeconds"]*1000)
+        return True
 
     def matches(self, snapshot):
         return self._revision == snapshot["revision"] and snapshot["settings"]["enabled"]

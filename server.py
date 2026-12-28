@@ -36,6 +36,8 @@ from urllib.parse import parse_qs, urlparse, urlunparse, unquote
 import web_mirror
 import excel_config
 import photo_frame
+import photo_share
+import photo_sync
 
 ROOT = Path(__file__).resolve().parent
 PUBLIC = ROOT / "public"
@@ -48,6 +50,12 @@ VERSION_FILE = ROOT / "VERSION"
 # because it must survive a backend service restart while the transient updater
 # finishes the deployment.
 RUNTIME_DIR = Path(os.environ.get("SMART_THERMOSTAT_RUNTIME_DIR", "/dev/shm/smart-thermostat-runtime")).expanduser()
+_PHOTO_SHARE = photo_share.ShareController(RUNTIME_DIR)
+_PHOTO_SHARE_WAKE = threading.Event()
+_PHOTO_SYNC_WAKE = threading.Event()
+_PHOTO_SYNC_STOP = threading.Event()
+_PHOTO_SYNC_STATUS = "Photo sync is disabled"
+_PHOTO_SYNC_REQUEST_LOCK = threading.Lock()
 _DEFAULT_UPDATE_RUNTIME_DIR = Path("/dev/shm/smart-thermostat-self-update") if Path("/dev/shm").is_dir() else (RUNTIME_DIR / "self-update")
 UPDATE_RUNTIME_DIR = Path(os.environ.get("SMART_THERMOSTAT_UPDATE_RUNTIME_DIR", str(_DEFAULT_UPDATE_RUNTIME_DIR))).expanduser()
 UPDATE_STATUS_FILE = UPDATE_RUNTIME_DIR / "update-status.json"
@@ -5630,6 +5638,7 @@ def _mirror_summary(server_port=None) -> dict:
         "thermal": system.get("thermal"), "configVersion": record.get("version"),
         "theme": _settings_display_current(record.get("config") or {})["theme"],
         "updatedAt": updated, "portal": _config_web_portal_status_payload(server_port),
+        "photoFrameEnabled": _photo_feature_settings()["enabled"],
     }
 
 
@@ -5805,13 +5814,139 @@ def _web_excel_post(handler, apply):
     return _json(handler, 200 if result.get("ok") else 400, result)
 
 
-def _photo_frame_payload():
-    return {"ok": True, **_PHOTO_STORE.snapshot(), "maxPhotos": photo_frame.MAX_PHOTOS}
+def _photo_feature_settings():
+    try:
+        return _PHOTO_STORE.snapshot()["settings"]
+    except Exception:
+        return dict(photo_frame.DEFAULT_SETTINGS)
+
+
+def _photo_name():
+    return str((_read_thermostat_record().get("thermostat") or {}).get("name") or "IHA Thermostat")
+
+
+def _photo_pin():
+    # Read exactly the same saved Settings PIN used by Comfort Setup.
+    record = _read_panel_config_record()
+    config = record.get("config")
+    if not isinstance(config, dict):
+        return "3762" if not PANEL_CONFIG_FILE.exists() and not PANEL_CONFIG_BACKUP_FILE.exists() else ""
+    code = str((config.get("security") or {}).get("settingsCode") or "")
+    return code if re.fullmatch(r"[0-9]{4}", code) else ""
+
+
+def _photo_share_enabled(settings):
+    return bool(settings["enabled"] and settings["networkShareEnabled"])
+
+
+def _photo_sync_enabled(settings):
+    return bool(settings["enabled"] and settings["syncEnabled"])
+
+
+def _photo_share_loop():
+    while not _PHOTO_SYNC_STOP.is_set():
+        try:
+            enabled = _photo_share_enabled(_photo_feature_settings())
+            if enabled:
+                _PHOTO_SHARE.reconcile(True, _photo_name(), _local_ip_address(), _photo_pin())
+            else:
+                _PHOTO_SHARE.reconcile(False)
+        except Exception:
+            # Fail closed if settings or LAN configuration cannot be read.
+            try: _PHOTO_SHARE.reconcile(False)
+            except Exception: pass
+        _PHOTO_SHARE_WAKE.wait(5)
+        _PHOTO_SHARE_WAKE.clear()
+
+
+def _photo_sync_key():
+    return _PHOTO_STORE.sync_key() or photo_sync.key_from_token(_ha_credentials_from_panel_config()[1])
+
+
+def _photo_sync_loop():
+    global _PHOTO_SYNC_STATUS
+    while not _PHOTO_SYNC_STOP.is_set():
+        enabled = _photo_sync_enabled(_photo_feature_settings())
+        if not enabled:
+            _PHOTO_SYNC_STATUS = "Photo sync is disabled"
+        else:
+            try:
+                key = _photo_sync_key()
+                peers = _house_discover()[:16]
+                synced = 0
+                conflicts = 0
+                unavailable = 0
+                for peer in peers:
+                    if _PHOTO_SYNC_STOP.is_set() or not _photo_sync_enabled(_photo_feature_settings()):
+                        break
+                    try:
+                        result = photo_sync.sync_peer(_PHOTO_STORE, peer, key)
+                        if result == "Synced": synced += 1
+                        else: conflicts += 1
+                    except Exception:
+                        unavailable += 1
+                if conflicts:
+                    _PHOTO_SYNC_STATUS = "Photo sync: combined library exceeds 60; delete photos to resolve."
+                elif synced:
+                    _PHOTO_SYNC_STATUS = f"Photo sync: {synced} panel(s) synchronized" + (f", {unavailable} unavailable or different credentials" if unavailable else "")
+                else:
+                    _PHOTO_SYNC_STATUS = "Waiting for opted-in panels with matching sync credentials"
+            except Exception:
+                _PHOTO_SYNC_STATUS = "Photo sync requires matching Home Assistant tokens or a shared sync key, and LAN access"
+        _PHOTO_SYNC_WAKE.wait(30 if enabled else 5)
+        _PHOTO_SYNC_WAKE.clear()
+
+
+def _photo_save_local_settings(payload):
+    value = _PHOTO_STORE.save_settings(payload)
+    _PHOTO_SHARE_WAKE.set()
+    _PHOTO_SYNC_WAKE.set()
+    return value
+
+
+def _photo_frame_payload(value=None):
+    value = value if value is not None else _PHOTO_STORE.snapshot()
+    # Tombstones are internal; no photo or PIN credentials are exposed in status.
+    settings = value["settings"]
+    return {"ok": True, "settings": settings, "photos": value["photos"], "revision": value["revision"],
+            "maxPhotos": photo_frame.MAX_PHOTOS, "networkShare": _PHOTO_SHARE.status(_photo_share_enabled(settings), _photo_name()),
+            "syncStatus": _PHOTO_SYNC_STATUS, "customSyncKey": bool(_PHOTO_STORE.sync_key())}
+
+
+def _photo_sync_request(handler):
+    if not photo_sync.lan_ip(handler.client_address[0]) or not _photo_sync_enabled(_photo_feature_settings()):
+        return _json(handler, 403, {"ok": False})
+    if not _PHOTO_SYNC_REQUEST_LOCK.acquire(blocking=False):
+        return _json(handler, 429, {"ok": False})
+    try:
+        length = int(handler.headers.get("Content-Length","0"))
+        if handler.headers.get_content_type() != "application/octet-stream" or not 0 < length <= photo_sync.MAX_MESSAGE:
+            raise ValueError()
+        handler.connection.settimeout(6)
+        raw = handler.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError()
+        key = _photo_sync_key()
+        encrypted = photo_sync.handle_request(_PHOTO_STORE,key,raw)
+        handler.send_response(200)
+        handler.send_header("Content-Type","application/octet-stream")
+        handler.send_header("Content-Length",str(len(encrypted)))
+        handler.send_header("Cache-Control","no-store")
+        handler.send_header("Connection","close")
+        handler.end_headers()
+        handler.close_connection = True
+        handler.wfile.write(encrypted)
+    except Exception:
+        return _json(handler, 403, {"ok": False})
+    finally:
+        _PHOTO_SYNC_REQUEST_LOCK.release()
 
 
 def _photo_frame_web_post(handler, path):
     if not _mirror_authorized(handler, touch=True):
         return _json(handler, 403, {"ok": False, "error": "Web UI is closed."})
+    if not _photo_feature_settings()["enabled"]:
+        return _json(handler, 409, {"ok": False, "error": "Enable Photo Frame in Comfort Setup → Features first."})
     uploading = path.endswith("/upload")
     if uploading and not _PHOTO_UPLOAD_LOCK.acquire(blocking=False):
         return _json(handler, 429, {"ok": False, "error": "Another photo is being processed. Try again."})
@@ -5831,13 +5966,13 @@ def _photo_frame_web_post(handler, path):
             value = _PHOTO_STORE.add(unquote(handler.headers.get("X-Photo-Name", "Photo")), raw)
         else:
             payload = json.loads(raw)
-            if path.endswith("/settings"):
-                value = _PHOTO_STORE.save_settings(payload)
-            elif path.endswith("/delete"):
+            if path.endswith("/delete"):
                 value = _PHOTO_STORE.remove(payload.get("id") if isinstance(payload, dict) else None)
             else:
                 return _json(handler, 404, {"ok": False})
-        return _json(handler, 200, {"ok": True, **value, "maxPhotos": photo_frame.MAX_PHOTOS})
+        if uploading or path.endswith("/delete"):
+            _PHOTO_SYNC_WAKE.set()
+        return _json(handler, 200, _photo_frame_payload(value))
     except (ValueError, TypeError, OSError, KeyError) as exc:
         return _json(handler, 400, {"ok": False, "error": str(exc)})
     except ImportError:
@@ -5852,6 +5987,8 @@ def _web_mirror_get(handler, path):
         return _json(handler, 403, {"ok": False, "error": "Web UI is closed or this session has expired."})
     port = getattr(handler.server, "server_address", (None, None))[1]
     if path == "/api/web-mirror/photo-frame":
+        if not _photo_feature_settings()["enabled"]:
+            return _json(handler, 409, {"ok": False, "error": "Photo Frame is disabled."})
         try:
             return _json(handler, 200, _photo_frame_payload())
         except (ValueError, OSError, KeyError):
@@ -5891,6 +6028,7 @@ def _web_mirror_get(handler, path):
     handler.send_header("X-Panel-Width", str(meta["width"]))
     handler.send_header("X-Panel-Height", str(meta["height"]))
     handler.send_header("X-Panel-Interactive", "1" if meta.get("interactive") else "0")
+    handler.send_header("X-Photo-Frame-Enabled", "1" if _photo_feature_settings()["enabled"] else "0")
     section = meta.get("excelSection")
     if isinstance(section, str) and section in excel_config.PROFILES:
         handler.send_header("X-Panel-Excel-Section", section)
@@ -5945,7 +6083,7 @@ def _web_mirror_restore(handler, payload):
 def _web_mirror_post(handler, path):
     if not _mirror_authorized(handler):
         return _json(handler, 403, {"ok": False, "error": "Web UI is closed or this session has expired."})
-    if path in {"/api/web-mirror/photo-frame/upload", "/api/web-mirror/photo-frame/settings", "/api/web-mirror/photo-frame/delete"}:
+    if path in {"/api/web-mirror/photo-frame/upload", "/api/web-mirror/photo-frame/delete"}:
         return _photo_frame_web_post(handler, path)
     if path in {"/api/web-mirror/excel/preview", "/api/web-mirror/excel/apply"}:
         return _web_excel_post(handler, path.endswith("/apply"))
@@ -17638,6 +17776,10 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                 return _json(self, 503, {"ok": False})
         if path == "/api/health":
             return _json(self, 200, {"ok": True})
+        if path == "/api/photo-frame/status":
+            if not _request_client_is_loopback(self):
+                return _json(self, 403, {"ok": False})
+            return _json(self, 200, _photo_frame_payload())
         if path == "/api/system/info":
             server_port = getattr(self.server, "server_address", (None, None))[1]
             return _json(self, 200, _system_info_payload(server_port))
@@ -17766,6 +17908,22 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path.startswith("/api/web-mirror/"):
             return _web_mirror_post(self, path)
+        if path == "/api/photo-sync":
+            return _photo_sync_request(self)
+        if path == "/api/photo-frame/sync-key":
+            if not _request_client_is_loopback(self):
+                return _json(self, 403, {"ok": False})
+            try:
+                length = int(self.headers.get("Content-Length","0"))
+                if self.headers.get_content_type() != "application/json" or not 0 < length <= 4096:
+                    raise ValueError("Invalid request")
+                self.connection.settimeout(5)
+                payload=json.loads(self.rfile.read(length))
+                _PHOTO_STORE.save_sync_key(payload.get("key") if isinstance(payload,dict) else None)
+                _PHOTO_SYNC_WAKE.set()
+                return _json(self,200,_photo_frame_payload())
+            except (ValueError,TypeError,OSError,KeyError) as exc:
+                return _json(self,400,{"ok":False,"error":str(exc)})
         if path == "/api/photo-frame/settings":
             if not _request_client_is_loopback(self):
                 return _json(self, 403, {"ok": False, "error": "Photo frame settings are local-only."})
@@ -17774,8 +17932,8 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                 if self.headers.get_content_type() != "application/json" or not 0 < length <= 4096:
                     raise ValueError("Invalid request")
                 self.connection.settimeout(5)
-                value = _PHOTO_STORE.save_settings(json.loads(self.rfile.read(length)))
-                return _json(self, 200, {"ok": True, **value})
+                value = _photo_save_local_settings(json.loads(self.rfile.read(length)))
+                return _json(self, 200, _photo_frame_payload(value))
             except (ValueError, TypeError, OSError, KeyError) as exc:
                 return _json(self, 400, {"ok": False, "error": str(exc)})
         if path in {"/api/system/config-web-portal", "/api/system/config-web-portal/close", "/api/system/config-import"} and not _web_portal_local_request(self):
@@ -18249,6 +18407,9 @@ def main() -> None:
 
     def _clean_shutdown(signum=None, frame=None):
         _CONTROL_LOOP_STOP.set()
+        _PHOTO_SYNC_STOP.set()
+        _PHOTO_SHARE_WAKE.set()
+        _PHOTO_SYNC_WAKE.set()
         _flush_thermostat_state_to_disk()
         _flush_hvac_history_to_disk()
         if signum is not None:
@@ -18264,6 +18425,8 @@ def main() -> None:
 
     _initialize_motion_hardware()
     _start_thermostat_control_loop()
+    threading.Thread(target=_photo_share_loop, name="photo-sharing-coordinator", daemon=True).start()
+    threading.Thread(target=_photo_sync_loop, name="photo-sync-coordinator", daemon=True).start()
 
     httpd = SmartThermostatHTTPServer((args.host, args.port), SmartThermostatHandler)
     if args.host == "0.0.0.0":

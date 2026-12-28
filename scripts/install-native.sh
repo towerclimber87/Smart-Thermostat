@@ -141,6 +141,7 @@ REQUIRED_PACKAGES=(
   python3-pyqt5
   python3-openpyxl
   python3-pil
+  python3-cryptography
   avahi-daemon
   xserver-xorg
   xinit
@@ -161,6 +162,25 @@ if (( ${#MISSING_PACKAGES[@]} )); then
   DEBIAN_FRONTEND=noninteractive apt-get install -y "${MISSING_PACKAGES[@]}"
 else
   echo "Native UI dependencies already installed; skipping apt package refresh."
+fi
+
+# Provision optional photo sharing without starting the distro's default Samba
+# server. Existing Samba installations are not reconfigured or stopped.
+if ! dpkg-query -W -f='${Status}' samba 2>/dev/null | grep -q "install ok installed"; then
+  systemctl mask smbd.service nmbd.service samba-ad-dc.service 2>/dev/null || true
+fi
+PHOTO_SHARE_PACKAGES=()
+for pkg in samba avahi-utils; do
+  if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+    PHOTO_SHARE_PACKAGES+=("$pkg")
+  fi
+done
+if (( ${#PHOTO_SHARE_PACKAGES[@]} )); then
+  if apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PHOTO_SHARE_PACKAGES[@]}"; then
+    echo "Optional network photo sharing packages installed (dedicated service remains on demand)."
+  else
+    echo "Network photo sharing dependencies unavailable; other thermostat features remain available." >&2
+  fi
 fi
 
 configure_sd_endurance_logging
@@ -409,6 +429,18 @@ for service in smart-thermostat-boot-integrity smart-thermostat-network-failover
   sed -e "s|@APP_DIR@|$APP_DIR|g" \
     "$APP_DIR/systemd/${service}.service.template" | write_if_changed "/etc/systemd/system/${service}.service"
 done
+
+# The privileged supervisor is copied to a root-owned path; the repository's
+# photo importer runs as the non-root application user. Never enable this
+# service globally: the backend starts it only with both photo switches enabled.
+systemctl stop smart-thermostat-photo-share.service 2>/dev/null || true
+if ! getent passwd iha-photos >/dev/null; then
+  useradd --system --user-group --no-create-home --shell /usr/sbin/nologin iha-photos
+fi
+install -d -m 0755 /usr/local/libexec /run/smart-thermostat-photo-inbox
+install -o root -g root -m 0755 "$APP_DIR/scripts/photo-share-service.py" /usr/local/libexec/iha-photo-share-service.py
+sed -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@APP_USER@|$APP_USER|g" \
+  "$APP_DIR/systemd/smart-thermostat-photo-share.service.template" | write_if_changed /etc/systemd/system/smart-thermostat-photo-share.service
 
 systemctl daemon-reload
 systemctl enable smart-thermostat-backend.service

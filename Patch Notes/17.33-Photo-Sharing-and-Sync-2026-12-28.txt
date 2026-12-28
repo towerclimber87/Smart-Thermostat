@@ -1,0 +1,60 @@
+IHA Smart Thermostat — 17.33
+December 28, 2026
+Base: 17.32
+
+Photo Frame and display
+- Renamed the temporary Web UI toolbar button to Photo Frame Upload.
+  The button and browser upload/delete operations are available only when
+  Photo Frame is enabled. Feature configuration remains in Comfort Setup.
+- Restyled the Photo Frame checkboxes as large touch-friendly controls:
+  Enable Photo Frame, Random photo order, Network Photo Sharing (SMB),
+  Sync photos across thermostats. Both new options default to off.
+- During playback, screen brightness cannot exceed 50%. An already lower
+  level is preserved. Closing playback restores previous brightness or
+  the current brightness automation target.
+- A running slideshow updates as synchronized photos are added/deleted.
+
+Optional network sharing
+- Dedicated encrypted SMB3 upload inbox, using the existing Settings PIN
+  and username iha-photos. Example name: bedroom-photos.local, share Photos.
+  The local alias follows the configured thermostat name; IP fallback is
+  shown in status. PIN/address changes update the service automatically.
+- Only private LAN IPv4 connections, no guest user. Samba password database
+  and inbox are isolated on bounded 64 MiB temporary RAM storage; the
+  password is supplied via stdin, not command arguments.
+- Low-priority one-at-a-time JPEG/PNG/WebP import, maximum 16 MiB per
+  original, size/pixel validation, re-compression to at most 1280 x 800
+  and 400 KiB per stored photo, metadata stripped. Successfully imported
+  originals disappear from the inbox. Unsupported/failed originals stay
+  until removed or the RAM inbox is cleared. Keep original copies and
+  use smaller upload batches if needed. Delete library photos via Web UI.
+- Sharing starts only when explicitly enabled and stops when disabled.
+  Installer provisions optional Samba and Avahi tools without changing an
+  existing Samba server configuration. Port conflicts are reported.
+  Use only on a trusted LAN: the Settings PIN is four digits.
+
+Optional photo sync
+- On all participating units enable Photo Frame and Sync photos across
+  thermostats. Existing LAN discovery finds peers. Same HA token required,
+  or configure the same optional shared sync key (20+ characters) on all.
+- Authenticated AES-GCM peer messages; raw photos, PINs and HA tokens are
+  not exposed in plaintext over the LAN. Only opted-in units participate.
+- Photo additions merge across units; a persistent deletion log propagates
+  removals, including after an offline unit reconnects. Photo sync is
+  eventual, generally checking peers every 30 seconds. If a merge would
+  exceed 60 photos it reports a conflict rather than silently deleting.
+- Local playback/sharing preferences are not synchronized. Local images,
+  sync history and settings survive updates. Optional key is stored
+  as a private derived key, not plaintext; protect independent backups.
+
+Deployment
+- Changed files only, paths relative to application root, no device data.
+- Apply through the usual native update process. If copying manually,
+  rerun scripts/install-native.sh using the existing install procedure:
+  the new systemd unit, root-owned supervisor and runtime dependencies
+  need to be installed. Do not merely restart the UI.
+- 156 automated tests passed, including disabled web upload, brightness
+  cap/restore, SMB control state/name/PIN updates and import handling,
+  encrypted peer credentials, capacity and three-panel offline deletion.
+  Physical Raspberry Pi backlight, live Samba clients and actual LAN
+  discovery have not been exercised here. Test two units first.
