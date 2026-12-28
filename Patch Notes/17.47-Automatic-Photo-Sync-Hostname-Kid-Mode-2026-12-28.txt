@@ -1,0 +1,47 @@
+IHA Smart Thermostat — 17.47
+December 28, 2026
+Base: Smart-Thermostat-Development(20261228-201054).zip (17.46)
+
+- Automatically reconcile the actual Linux hostname to the saved
+  thermostat name: e.g. Bedroom Climate Controller becomes
+  bedroom-climate-controller. The installer deploys a root-owned,
+  narrowly scoped systemd helper and timer; it updates the Debian
+  loopback hostname mapping and calls hostnamectl only when necessary.
+  It leaves machine IDs, HA hardware IDs, SSH keys, network settings,
+  schedules and all other device configuration alone. No reboot or
+  thermostat restart is required for later name changes. Existing
+  hostname-based bookmarks may need to be updated. Use distinct names
+  for each panel; the generic unconfigured name is not auto-assigned.
+- Kid Mode retains the enabled Photo Frame shortcut and playback.
+  House navigation is hidden and direct navigation is rejected while
+  Kid Mode is active. If already on House, return to Thermostat.
+  Discovery remains available for background updates, PIN and photo sync.
+  Existing separate screen lock, alarm and thermal protections remain.
+- Replace all Home Assistant token and separate photo-key authentication
+  with automatic, short-lived encrypted peer sessions using the existing
+  Settings Access PIN. No separate key entry, pairing, or HA connection
+  is required; just keep Photo Frame and Sync Photos enabled. All panels
+  must be updated to 17.47 and share their existing Settings PIN. The
+  separate alarm and Room PINs are never used. Previous photo key files
+  are preserved for downgrade, but not read or used for synchronization.
+  This is an opt-in, trusted-private-LAN protocol; a four-digit PIN is not
+  a hostile-network PAKE. Ephemeral X25519, HKDF and AES-GCM protect
+  against passive observation; bounded per-address session attempts and
+  invalidation limit online guessing. Sessions are RAM-only, address
+  bound and invalidated on authentication failure or Settings PIN change.
+- Automatically handle peer clock skew via authenticated retry without
+  setting any system clock. Improve peer-specific diagnostics for mismatched
+  Settings PIN, disabled sync, old firmware, clock and network issues.
+  Existing photo libraries, limits, deletion tombstones and compression
+  remain unchanged. Photo sync does not require the SMB service.
+- Repair stale masks and reset failure state on this project's optional
+  photo-share service during the native installer; it remains on-demand.
+  Do not unmask or start distro default Samba services.
+- Verification: 251 tests discovered; 240 passed, 11 existing skips.
+  Multi-panel tests simulate the real encrypted HTTP handlers, including
+  three-panel photo migration, offline deletion, clock skew, wrong PIN,
+  disabled sync, and rate limits. Offscreen UI tests verify Kid Mode photo
+  playback and House visibility. Host rename tests use temporary files
+  and mocked hostnamectl, not the execution host. Actual Raspberry Pi
+  hostname changes, SMB service recovery and LAN photo transfers still
+  require validation on the physical panels.

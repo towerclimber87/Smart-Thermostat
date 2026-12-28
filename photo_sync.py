@@ -2,11 +2,15 @@
 from __future__ import annotations
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
+import math
 import os
 import re
+import secrets
 import subprocess
+import threading
 import time
 from urllib import error, request
 from photo_frame import MAX_PHOTOS, MAX_STORED, MAX_SYNC_TOMBSTONES, valid_id
@@ -60,10 +64,167 @@ def merge_peers(*groups):
     return list(peers.values())
 
 
-def key_from_token(token):
-    if not isinstance(token, str) or len(token) < 32:
-        raise ValueError("Photo sync requires a shared Home Assistant access token")
-    return hashlib.sha256(CONTEXT + b"\x00" + token.encode()).digest()
+class PeerSyncDisabled(ValueError):
+    pass
+
+
+class PeerClockError(ValueError):
+    pass
+
+
+# Automatic mode uses the existing Settings PIN as the trust credential, not
+# a separate group secret or HA token. Ephemeral X25519 prevents passive LAN
+# capture of PINs or photos. The PIN is short: this is a trusted-LAN exchange,
+# not a public-network PAKE or a general-purpose internet sharing protocol.
+SESSION_PATH = "/api/photo-sync/session"
+_SESSION_TTL = 600.0
+_SESSION_MAX = 64
+_SESSIONS = {}
+_ATTEMPTS = {}
+_SESSION_LOCK = threading.Lock()
+
+
+class PeerSessionBusy(ValueError):
+    pass
+
+
+def valid_pin(pin):
+    return isinstance(pin, str) and re.fullmatch(r"[0-9]{4}", pin) is not None
+
+
+def _hex(value, length):
+    if not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{" + str(length*2) + r"}", value) is None:
+        raise ValueError("Invalid photo session")
+    return bytes.fromhex(value)
+
+
+def _new_private():
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    return X25519PrivateKey.generate()
+
+
+def _public(private):
+    from cryptography.hazmat.primitives import serialization
+    return private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
+def _session_key(private, other_public, pin, token, instance, client_pub, server_pub):
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    if not valid_pin(pin):
+        raise ValueError("Missing valid Settings PIN")
+    info = b"IHA photo sync session v2" + _hex(instance,16) + client_pub + server_pub
+    shared = private.exchange(X25519PublicKey.from_public_bytes(other_public))
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=_hex(token,16), info=info).derive(shared + pin.encode("ascii"))
+
+
+def _pin_check(key, pin):
+    if not valid_pin(pin):
+        return b""
+    return hmac.new(key, b"photo-session-pin:" + pin.encode("ascii"), hashlib.sha256).digest()
+
+
+def issue_session(payload, client, instance, pin):
+    if not lan_ip(client) or not valid_pin(pin) or not isinstance(payload, dict):
+        raise ValueError("Photo session unavailable")
+    if payload.get("houseId") not in (None, "", instance):
+        raise ValueError("Panel instance changed")
+    client_pub = _hex(payload.get("publicKey"),32)
+    now = time.monotonic()
+    with _SESSION_LOCK:
+        for token, record in list(_SESSIONS.items()):
+            if record[0] <= now:
+                del _SESSIONS[token]
+        for address, attempts in list(_ATTEMPTS.items()):
+            recent = [at for at in attempts if now-at < 60]
+            if recent:
+                _ATTEMPTS[address] = recent
+            else:
+                del _ATTEMPTS[address]
+        attempts = _ATTEMPTS.get(client, [])
+        if len(attempts) >= 6 or (client not in _ATTEMPTS and len(_ATTEMPTS) >= _SESSION_MAX):
+            raise PeerSessionBusy("Photo session rate limited")
+        # One session per private peer address; no accumulation over repeated
+        # background polls. A failed authentication invalidates the session.
+        for token, record in list(_SESSIONS.items()):
+            if record[1] == client:
+                del _SESSIONS[token]
+        if len(_SESSIONS) >= _SESSION_MAX:
+            raise PeerSessionBusy("Photo session busy")
+        _ATTEMPTS[client] = attempts + [now]
+        private = _new_private()
+        server_pub = _public(private)
+        token = secrets.token_hex(16)
+        key = _session_key(private, client_pub, pin, token, instance, client_pub, server_pub)
+        _SESSIONS[token] = (now + _SESSION_TTL, client, key, _pin_check(key, pin))
+    return {"ok":True, "session":token, "houseId":instance, "publicKey":server_pub.hex()}
+
+
+def session_key(token, client, pin):
+    _hex(token, 16)
+    with _SESSION_LOCK:
+        record = _SESSIONS.get(token)
+        if not record or record[0] <= time.monotonic() or record[1] != client:
+            raise ValueError("Photo session expired or invalid")
+        if not hmac.compare_digest(record[3], _pin_check(record[2], pin)):
+            del _SESSIONS[token]
+            raise ValueError("Photo session credentials changed")
+        return record[2]
+
+
+def invalidate_session(token, client):
+    with _SESSION_LOCK:
+        record = _SESSIONS.get(token)
+        if record and record[1] == client:
+            del _SESSIONS[token]
+
+
+def _peer_address(peer):
+    host, port = peer.get("host"), peer.get("port")
+    if not lan_ip(host) or type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Invalid LAN peer")
+    return f"http://{host}:{port}"
+
+
+def open_session(peer, pin):
+    if not valid_pin(pin):
+        raise ValueError("Missing valid Settings PIN")
+    base = _peer_address(peer)
+    private = _new_private()
+    client_pub = _public(private)
+    payload = {"publicKey":client_pub.hex()}
+    if peer.get("id"):
+        payload["houseId"] = peer["id"]
+    req = request.Request(base+SESSION_PATH, data=json.dumps(payload).encode(),
+                          headers={"Content-Type":"application/json"}, method="POST")
+    opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+    for attempt in range(3):
+        try:
+            with opener.open(req, timeout=6) as response:
+                raw = response.read(4097)
+            break
+        except error.HTTPError as exc:
+            if exc.code != 429 or attempt == 2:
+                raise
+            exc.close()
+            time.sleep(0.25*(attempt+1))
+    if len(raw)>4096:
+        raise ValueError("Invalid photo session reply")
+    reply = json.loads(raw)
+    if not isinstance(reply,dict) or reply.get("ok") is not True:
+        raise ValueError("Invalid photo session reply")
+    instance, token = reply.get("houseId"), reply.get("session")
+    if peer.get("id") and peer["id"] != instance:
+        raise ValueError("Peer instance changed")
+    server_pub = _hex(reply.get("publicKey"),32)
+    key = _session_key(private, server_pub, pin, token, instance, client_pub, server_pub)
+    return token, key
+
+
+def sync_peer_automatic(store, peer, pin):
+    token, key = open_session(peer, pin)
+    return sync_peer(store, peer, key, transfer=lambda p,k,payload: fetch(p,k,payload,session=token))
 
 
 def seal(key, value, aad):
@@ -93,12 +254,21 @@ def unseal(key, raw, aad):
 
 def handle_request(store, key, raw):
     payload = unseal(key, raw, b":request")
-    timestamp = payload.get("time")
-    if type(timestamp) not in (int,float) or abs(time.time()-timestamp) > 120:
-        raise ValueError("Photo sync clock mismatch")
+    aad = b":response:" + hashlib.sha256(raw).digest()
     settings = store.snapshot()["settings"]
     if not (settings["enabled"] and settings["syncEnabled"]):
-        raise ValueError("Photo sync disabled")
+        raise PeerSyncDisabled("Photo sync disabled")
+    timestamp = payload.get("time")
+    if type(timestamp) not in (int,float) or not math.isfinite(timestamp):
+        raise ValueError("Invalid photo sync timestamp")
+    server_time = time.time()
+    if abs(server_time-timestamp) > 120:
+        # A cloned panel may have a stale wall clock. Respond only after
+        # authenticating the encrypted request, and send no photo data.
+        # A compatible caller retries once using this authenticated timestamp.
+        if payload.get("clockCorrection") is True:
+            return seal(key, {"error": "clock", "serverTime": server_time}, aad)
+        raise PeerClockError("Photo sync clock mismatch")
     if payload.get("op") == "manifest":
         response = store.sync_manifest()
     elif payload.get("op") == "photo":
@@ -112,7 +282,7 @@ def handle_request(store, key, raw):
         response = {"id":photo_id, "data":base64.b64encode(data).decode()}
     else:
         raise ValueError("Unknown photo sync operation")
-    return seal(key, response, b":response:" + hashlib.sha256(raw).digest())
+    return seal(key, response, aad)
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -120,27 +290,36 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def fetch(peer, key, payload):
-    host, port = peer.get("host"), peer.get("port")
-    if not lan_ip(host) or type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError("Invalid LAN peer")
-    body = seal(key, dict(payload,time=time.time()), b":request")
-    req = request.Request(f"http://{host}:{port}/api/photo-sync", data=body,
-                          headers={"Content-Type":"application/octet-stream"}, method="POST")
+def fetch(peer, key, payload, *, session=None):
+    base = _peer_address(peer)
     # No proxy or redirects; only directly discovered RFC1918 addresses.
     opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
-    # Multiple panels can poll simultaneously. A busy peer is not a credential
-    # mismatch; retry the transient 429 responses without relaxing auth.
-    for attempt in range(3):
-        try:
-            with opener.open(req, timeout=6) as response:
-                raw = response.read(MAX_MESSAGE+1)
-            return unseal(key, raw, b":response:" + hashlib.sha256(body).digest())
-        except error.HTTPError as exc:
-            if exc.code != 429 or attempt == 2:
-                raise
-            exc.close()
-            time.sleep(0.25 * (attempt + 1))
+    timestamp = time.time()
+    for correction in range(2):
+        body = seal(key, dict(payload,time=timestamp,clockCorrection=True), b":request")
+        headers = {"Content-Type":"application/octet-stream"}
+        if session is not None:
+            headers["X-IHA-Photo-Session"] = session
+        req = request.Request(base+"/api/photo-sync", data=body, headers=headers, method="POST")
+        # Multiple panels can poll simultaneously. A busy peer is not a
+        # credential mismatch. Do not retry a rejected key.
+        for attempt in range(3):
+            try:
+                with opener.open(req, timeout=6) as response:
+                    raw = response.read(MAX_MESSAGE+1)
+                result = unseal(key, raw, b":response:" + hashlib.sha256(body).digest())
+                break
+            except error.HTTPError as exc:
+                if exc.code != 429 or attempt == 2:
+                    raise
+                exc.close()
+                time.sleep(0.25 * (attempt + 1))
+        if result.get("error") != "clock":
+            return result
+        timestamp = result.get("serverTime")
+        if correction or type(timestamp) not in (float, int) or not math.isfinite(timestamp):
+            raise PeerClockError("Peer device clock could not be reconciled")
+    raise PeerClockError("Peer device clock could not be reconciled")
 
 
 def validate_manifest(manifest):

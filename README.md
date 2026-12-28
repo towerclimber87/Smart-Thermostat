@@ -107,6 +107,21 @@ Version 17.45 verifies the copied layout and the retained local policy together
 against the saved primary file. Genuine verification failures restore the
 original record without replacing its known-good backup with a rejected copy.
 
+## Thermostat hostname and Kid Mode (17.47)
+
+The installer deploys a small root-owned systemd timer to reconcile each
+panel's Linux hostname with its persisted thermostat name. For example,
+Bedroom Climate Controller becomes `bedroom-climate-controller`. It runs
+at installation and checks about every 30 seconds, writes only on a change,
+and does not reboot the panel, restart the thermostat or alter network
+settings, machine IDs, Home Assistant unique IDs or SSH keys. The usual
+Debian 127.0.1.1 hosts entry is maintained. Use unique thermostat names;
+the generic factory name is not applied automatically. Existing hostname-
+based SSH bookmarks or local DNS entries may need updating; use the actual
+current IP if the old hostname no longer resolves. Kid Mode hides the House
+tab and prevents entering it, while peer discovery stays available to
+updates, PIN sync and photo sync. Alarm/screen-lock/thermal priorities remain.
+
 ## Page controls and Settings PIN synchronization (17.46)
 
 Thermostat retains the software-download and global Settings gear icons.
@@ -232,17 +247,23 @@ Internet. The four-digit PIN is appropriate only on a trusted LAN. No new
 background services run when Photo Frame/network sharing are disabled.
 An already-running unrelated Samba server is not stopped or reconfigured;
 port 445 conflicts are reported in status. The photo-share coordinator retries
-failed services and the installer repairs its own sudoers file permissions.
+failed services and the installer repairs its own sudoers file permissions. Version 17.47 also removes stale masks from the dedicated photo-share unit; it does not enable unrelated Samba services.
 If name publication is unavailable, an otherwise healthy share remains usable
 by its displayed IP address. Sync is independent of Samba.
 
-### Synchronize photos (optional)
+### Synchronize photos (17.47)
 
-On each participating thermostat, enable Photo Frame and **Sync photos across
-thermostats**, and save. Units on the same discoverable private LAN with the
-same Home Assistant access token can automatically exchange encrypted photos.
-If the HA tokens differ, set the same optional shared sync key (20 or more
-characters) on each participating unit instead. The key is not shown again.
+Photo sync is entirely independent of Home Assistant and SMB. Enable Photo
+Frame and **Sync photos across thermostats** on each participating panel and
+save. The existing Settings Access PIN is automatically used to establish
+short-lived encrypted peer sessions: no new key, pairing screen, token, or
+manual entry is needed. Update all panels to 17.47 first. They must share
+the same existing Settings PIN; the separate alarm and Room PINs are never
+used. Previous optional photo key files are left untouched for downgrade,
+but no longer used. Photos and tombstones remain intact. The protocol assumes
+a trusted private LAN, not hostile-network password-authenticated pairing;
+PINs and photos are never sent in plaintext peer requests. Kid Mode retains
+the enabled Photo Frame shortcut.
 The sync process checks peers about every 30 seconds and on local web edits.
 It uses both House discovery and the existing Avahi/mDNS thermostat advertisements;
 busy peers are retried. Shared-folder changes are picked up by the same peer sync;
@@ -251,8 +272,10 @@ Network Photo Sharing (SMB) enabled. If its library is empty, tapping Photo Fram
 requests another sync instead of instructing you to upload copies on that panel.
 Use **Sync Now / Refresh Status** under Features → Photo Frame to request a check
 and view the last result; refresh again after a few seconds to see the updated
-peer and photo counts. A denied peer needs matching credentials, sync enabled,
-and a correctly set device clock. No discovered peers means check the LAN. Uploads merge, and deletions propagate
+peer and photo counts. Status identifies peers with rejected Settings PINs, older firmware,
+disabled sync, clock issues, or connectivity problems. Compatible peers
+correct clock skew in an authenticated transfer exchange without setting the
+system clock. No discovered peers means check the LAN. Uploads merge, and deletions propagate
 using persistent IDs/tombstones so an offline peer cannot restore a deleted
 photo on reconnection. If libraries would exceed the 60-photo cap, sync reports
 the conflict rather than silently deleting photos. Other feature preferences

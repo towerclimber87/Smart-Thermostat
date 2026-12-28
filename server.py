@@ -6136,16 +6136,21 @@ def _photo_share_loop():
         _PHOTO_SHARE_WAKE.clear()
 
 
-def _photo_sync_key():
-    return _PHOTO_STORE.sync_key() or photo_sync.key_from_token(_ha_credentials_from_panel_config()[1])
+def _photo_sync_pin():
+    # Use the saved Settings Access PIN silently. This is not the alarm PIN,
+    # an extra sync key, or anything from Home Assistant.
+    pin = _photo_pin()
+    if not photo_sync.valid_pin(pin):
+        raise ValueError("No valid saved Settings PIN")
+    return pin
 
 
 def _photo_sync_once():
     """Sync via UDP House discovery and the existing mDNS service, independently of SMB."""
     try:
-        key = _photo_sync_key()
+        pin = _photo_sync_pin()
     except Exception:
-        return "Photo sync needs a matching HA token or shared sync key"
+        return "Photo sync cannot run: saved Settings PIN unavailable."
     try:
         house = _house_discover()
     except OSError:
@@ -6153,32 +6158,50 @@ def _photo_sync_once():
     peers = photo_sync.merge_peers(house, photo_sync.mdns_peers())[:16]
     if not peers:
         return "No thermostat peers discovered. Check LAN connectivity and panel versions."
-    synced = conflicts = denied = unavailable = 0
+    synced = conflicts = 0
+    denied, disabled, older, unavailable, clock = [], [], [], [], []
     for peer in peers:
         if _PHOTO_SYNC_STOP.is_set() or not _photo_sync_enabled(_photo_feature_settings()):
             break
+        name = str(peer.get("name") or peer.get("host") or "Thermostat")[:64]
         try:
-            result = photo_sync.sync_peer(_PHOTO_STORE, peer, key)
+            result = photo_sync.sync_peer_automatic(_PHOTO_STORE, peer, pin)
             if result == "Synced":
                 synced += 1
             else:
                 conflicts += 1
         except error.HTTPError as exc:
             if exc.code == 403:
-                denied += 1
+                denied.append(name)
+            elif exc.code == 409:
+                disabled.append(name)
+            elif exc.code == 404:
+                older.append(name)
             else:
-                unavailable += 1
+                unavailable.append(name)
             exc.close()
+        except photo_sync.PeerClockError:
+            clock.append(name)
         except Exception:
-            unavailable += 1
-    if conflicts:
-        return "Photo sync: combined library exceeds 60; delete photos to resolve."
+            unavailable.append(name)
     count = len(_PHOTO_STORE.snapshot()["photos"])
     result = f"Photo sync: {synced}/{len(peers)} panels synchronized; {count} local photos."
+    # Use bounded labels instead of an ambiguous aggregate 'denied'. No
+    # credentials, hashes, or private photo information are in diagnostics.
+    def names(items):
+        return ", ".join(items[:4]) + (f" +{len(items)-4} more" if len(items)>4 else "")
+    if conflicts:
+        result += " Combined library exceeds 60; delete photos to resolve."
     if denied:
-        result += f" {denied} denied: check Sync, matching key/HA token and device time."
+        result += " Settings PIN authentication rejected: " + names(denied) + "."
+    if disabled:
+        result += " Photo Frame or Sync disabled: " + names(disabled) + "."
+    if older:
+        result += " Update panel software: " + names(older) + "."
+    if clock:
+        result += " Clock problem: " + names(clock) + "."
     if unavailable:
-        result += f" {unavailable} unavailable or busy; retrying."
+        result += " Unavailable/busy; retrying: " + names(unavailable) + "."
     return result
 
 
@@ -6212,15 +6235,42 @@ def _photo_frame_payload(value=None):
     settings = value["settings"]
     return {"ok": True, "settings": settings, "photos": value["photos"], "revision": value["revision"],
             "maxPhotos": photo_frame.MAX_PHOTOS, "networkShare": _PHOTO_SHARE.status(_photo_share_enabled(settings), _photo_name()),
-            "syncStatus": _PHOTO_SYNC_STATUS, "customSyncKey": bool(_PHOTO_STORE.sync_key())}
+            "syncStatus": _PHOTO_SYNC_STATUS, "syncAuthentication": "automatic-settings-pin"}
+
+
+def _photo_sync_session_request(handler):
+    client = handler.client_address[0]
+    if not photo_sync.lan_ip(client):
+        return _json(handler, 403, {"ok": False})
+    if not _photo_sync_enabled(_photo_feature_settings()):
+        return _json(handler, 409, {"ok": False})
+    try:
+        length = int(handler.headers.get("Content-Length","0"))
+        if handler.headers.get_content_type() != "application/json" or not 0 < length <= 1024:
+            raise ValueError("Invalid request")
+        handler.connection.settimeout(5)
+        raw = handler.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("Invalid request")
+        result = photo_sync.issue_session(json.loads(raw), client, _HOUSE_ID, _photo_sync_pin())
+        return _json(handler, 200, result)
+    except photo_sync.PeerSessionBusy:
+        return _json(handler, 429, {"ok": False})
+    except Exception:
+        return _json(handler, 403, {"ok": False})
 
 
 def _photo_sync_request(handler):
-    if not photo_sync.lan_ip(handler.client_address[0]) or not _photo_sync_enabled(_photo_feature_settings()):
+    client = handler.client_address[0]
+    if not photo_sync.lan_ip(client):
         return _json(handler, 403, {"ok": False})
+    if not _photo_sync_enabled(_photo_feature_settings()):
+        return _json(handler, 409, {"ok": False})
+    token = handler.headers.get("X-IHA-Photo-Session", "")
     if not _PHOTO_SYNC_REQUEST_LOCK.acquire(blocking=False):
         return _json(handler, 429, {"ok": False})
     try:
+        key = photo_sync.session_key(token, client, _photo_sync_pin())
         length = int(handler.headers.get("Content-Length","0"))
         if handler.headers.get_content_type() != "application/octet-stream" or not 0 < length <= photo_sync.MAX_MESSAGE:
             raise ValueError()
@@ -6228,18 +6278,23 @@ def _photo_sync_request(handler):
         raw = handler.rfile.read(length)
         if len(raw) != length:
             raise ValueError()
-        key = _photo_sync_key()
         encrypted = photo_sync.handle_request(_PHOTO_STORE,key,raw)
-        handler.send_response(200)
-        handler.send_header("Content-Type","application/octet-stream")
-        handler.send_header("Content-Length",str(len(encrypted)))
-        handler.send_header("Cache-Control","no-store")
-        handler.send_header("Connection","close")
-        handler.end_headers()
-        handler.close_connection = True
-        handler.wfile.write(encrypted)
     except Exception:
+        # A bad proof must not become an unlimited online PIN guessing oracle.
+        photo_sync.invalidate_session(token, client)
         return _json(handler, 403, {"ok": False})
+    else:
+        try:
+            handler.send_response(200)
+            handler.send_header("Content-Type","application/octet-stream")
+            handler.send_header("Content-Length",str(len(encrypted)))
+            handler.send_header("Cache-Control","no-store")
+            handler.send_header("Connection","close")
+            handler.end_headers()
+            handler.close_connection = True
+            handler.wfile.write(encrypted)
+        except OSError:
+            pass
     finally:
         _PHOTO_SYNC_REQUEST_LOCK.release()
 
@@ -18265,6 +18320,8 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path.startswith("/api/web-mirror/"):
             return _web_mirror_post(self, path)
+        if path == photo_sync.SESSION_PATH:
+            return _photo_sync_session_request(self)
         if path == "/api/photo-sync":
             return _photo_sync_request(self)
         if path == "/api/photo-frame/sync-now":
@@ -18277,20 +18334,6 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
                 value["syncStatus"] += " New check requested."
                 value["syncRequested"] = True
             return _json(self, 200, value)
-        if path == "/api/photo-frame/sync-key":
-            if not _request_client_is_loopback(self):
-                return _json(self, 403, {"ok": False})
-            try:
-                length = int(self.headers.get("Content-Length","0"))
-                if self.headers.get_content_type() != "application/json" or not 0 < length <= 4096:
-                    raise ValueError("Invalid request")
-                self.connection.settimeout(5)
-                payload=json.loads(self.rfile.read(length))
-                _PHOTO_STORE.save_sync_key(payload.get("key") if isinstance(payload,dict) else None)
-                _PHOTO_SYNC_WAKE.set()
-                return _json(self,200,_photo_frame_payload())
-            except (ValueError,TypeError,OSError,KeyError) as exc:
-                return _json(self,400,{"ok":False,"error":str(exc)})
         if path == "/api/photo-frame/settings":
             if not _request_client_is_loopback(self):
                 return _json(self, 403, {"ok": False, "error": "Photo frame settings are local-only."})

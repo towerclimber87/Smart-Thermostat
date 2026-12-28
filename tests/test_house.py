@@ -159,6 +159,22 @@ class HouseTests(unittest.TestCase):
                 QTest.qWait(80)
                 self.assertEqual(window.current_name, "Thermostat")
                 self.assertFalse(house.poll_timer.isActive())
+                # Discovery still records peers in Kid Mode but can never
+                # resurrect the House tab or let an indirect navigation open it.
+                window.house_scan_result({"peers": peers})
+                window.set_page("House")
+                self.assertEqual(window.current_name, "House")
+                window.s.thermostat["kidMode"] = True
+                window.refresh_house_visibility()
+                self.assertEqual(window.current_name, "Thermostat")
+                self.assertTrue(button.isHidden())
+                window.house_scan_result({"peers": peers})
+                window.set_page("House", force=True)
+                self.assertEqual(window.current_name, "Thermostat")
+                self.assertTrue(button.isHidden())
+                window.s.thermostat["kidMode"] = False
+                window.refresh_house_visibility()
+                self.assertFalse(button.isHidden())
                 window.set_navigation_locked(True)
                 self.assertFalse(button.isEnabled())
             finally:

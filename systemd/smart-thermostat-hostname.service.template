@@ -1,0 +1,12 @@
+[Unit]
+Description=Reconcile the thermostat's configured network hostname
+After=systemd-hostnamed.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/iha-panel-hostname.py "@APP_DIR@/data/thermostat-state.json"
+TimeoutStartSec=25
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=full
+ReadWritePaths=/etc
+UMask=0022

@@ -364,6 +364,18 @@ class PhotoUiTests(unittest.TestCase):
                 self.assertEqual(window._screen_brightness_pct,25)
                 window.close_photo_frame()
                 self.assertEqual(window._screen_brightness_pct,25)
+                # Kid Mode must retain the enabled shortcut and allow
+                # read-only playback at the same safety/brightness limits.
+                window.s.thermostat["kidMode"]=True
+                window.refresh_photo_frame()
+                window.sync_visible_page("Thermostat")
+                self.app.processEvents()
+                self.assertTrue(window.photo_frame_button.isVisible())
+                self.assertTrue(window.photo_frame_button.isEnabled())
+                self.assertLess(right(window.sleep_button),left(window.photo_frame_button))
+                window.photo_frame_button.click();self.app.processEvents()
+                self.assertTrue(window.photo_frame_active())
+                window.close_photo_frame()
                 store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=False))
                 window.refresh_photo_frame()
                 self.assertFalse(window.photo_frame_button.isVisible())

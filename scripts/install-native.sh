@@ -448,6 +448,10 @@ done
 # photo importer runs as the non-root application user. Never enable this
 # service globally: the backend starts it only with both photo switches enabled.
 systemctl stop smart-thermostat-photo-share.service 2>/dev/null || true
+# A cloned image may retain a /dev/null unit mask. This is our own optional
+# service, never globally enabled; it remains gated by saved photo settings.
+systemctl unmask smart-thermostat-photo-share.service 2>/dev/null || true
+systemctl --runtime unmask smart-thermostat-photo-share.service 2>/dev/null || true
 # Remove only the exact temporary troubleshooting override now covered by the unit.
 photo_fix=/etc/systemd/system/smart-thermostat-photo-share.service.d/10-ram-inbox-fix.conf
 if [[ -f "$photo_fix" ]] && cmp -s "$photo_fix" <(printf '[Service]\nRuntimeDirectory=\nRuntimeDirectory=smart-thermostat-photo-share\n'); then
@@ -464,7 +468,17 @@ install -o root -g root -m 0755 "$APP_DIR/scripts/photo-share-service.py" /usr/l
 sed -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@APP_USER@|$APP_USER|g" \
   "$APP_DIR/systemd/smart-thermostat-photo-share.service.template" | write_if_changed /etc/systemd/system/smart-thermostat-photo-share.service
 
+# Hostname helper is root-owned and accepts only the saved display name.
+# No broad new sudo permission or device/network configuration changes.
+install -o root -g root -m 0755 "$APP_DIR/scripts/panel-hostname.py" /usr/local/libexec/iha-panel-hostname.py
+sed -e "s|@APP_DIR@|$APP_DIR|g" \
+  "$APP_DIR/systemd/smart-thermostat-hostname.service.template" | write_if_changed /etc/systemd/system/smart-thermostat-hostname.service
+cat "$APP_DIR/systemd/smart-thermostat-hostname.timer" | write_if_changed /etc/systemd/system/smart-thermostat-hostname.timer
+
 systemctl daemon-reload
+systemctl reset-failed smart-thermostat-photo-share.service 2>/dev/null || true
+systemctl enable --now smart-thermostat-hostname.timer || true
+systemctl start --no-block smart-thermostat-hostname.service || true
 systemctl enable smart-thermostat-backend.service
 systemctl enable smart-thermostat-native.service
 systemctl restart smart-thermostat-backend.service

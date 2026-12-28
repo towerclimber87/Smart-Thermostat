@@ -28,7 +28,7 @@ class SharingTests(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.root=Path(root.name)
         self.a,self.b,self.c=(photo_frame.PhotoStore(self.root/n) for n in ("a","b","c"))
-        self.key=photo_sync.key_from_token("a"*100)
+        self.key=b"a"*32
         for store in (self.a,self.b,self.c):
             store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True,syncEnabled=True))
 
@@ -235,10 +235,10 @@ class SharingTests(unittest.TestCase):
         self.assertFalse(self.b.snapshot()["settings"]["networkShareEnabled"])
         peer = {"host":"192.168.1.119", "port":8080}
         sync_peer = photo_sync.sync_peer
-        with patch.multiple(server, _PHOTO_STORE=self.b, _photo_sync_key=lambda: self.key,
+        with patch.multiple(server, _PHOTO_STORE=self.b, _photo_sync_pin=lambda: "0123",
                             _house_discover=Mock(side_effect=OSError("broadcast failed"))), \
              patch.object(photo_sync, "mdns_peers", return_value=[peer]), \
-             patch.object(photo_sync, "sync_peer", side_effect=lambda store, p, key: sync_peer(store, self.a, key, transfer=self.transfer)):
+             patch.object(photo_sync, "sync_peer_automatic", side_effect=lambda store, p, pin: sync_peer(store, self.a, self.key, transfer=self.transfer)):
             self.assertIn("1/1 panels synchronized; 1 local photos", server._photo_sync_once())
         self.assertEqual(self.a.snapshot()["photos"], self.b.snapshot()["photos"])
 

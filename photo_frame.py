@@ -284,7 +284,7 @@ class PhotoStore:
 
     def save_sync_key(self, secret):
         if not isinstance(secret, str) or len(secret)>256 or (secret and len(secret)<20):
-            raise ValueError("Use a shared sync key of at least 20 characters, or clear to use the HA token.")
+            raise ValueError("Use a shared Photo Sync key of at least 20 characters, or clear the key to stop syncing.")
         with self._mutating():
             path = self.directory / ".sync-key"
             if not secret:

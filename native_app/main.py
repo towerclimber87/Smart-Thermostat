@@ -17101,10 +17101,8 @@ class SettingsDialog(QDialog):
                 lines.append(str(share["lastImport"]))
         if settings.get("syncEnabled"):
             lines.append(str(data.get("syncStatus") or "Photo sync enabled"))
-        lines.append("Sync credentials: " + ("custom shared key" if data.get("customSyncKey") else "Home Assistant access token"))
+        lines.append("Photo Sync: automatic LAN connection · no separate key or Home Assistant required")
         self.photo_frame_status.setText("\n".join(lines))
-        self.photo_frame_key.setText("Change Shared Sync Key" if data.get("customSyncKey") else "Set Shared Sync Key (Optional)")
-        self.photo_frame_clear_key.setEnabled(bool(data.get("customSyncKey")))
 
     def refresh_photo_frame_status(self, *, sync_now=False):
         def done(data):
@@ -17115,22 +17113,6 @@ class SettingsDialog(QDialog):
         worker = (lambda: self.s.api.post("/api/photo-frame/sync-now", {}, timeout=3)) if sync_now else (lambda: self.s.api.get("/api/photo-frame/status"))
         self.run_settings_async("photo-frame-status", worker, done,
                                 lambda _error: self.photo_frame_status.setText("Photo Frame status unavailable"))
-
-    def change_photo_frame_sync_key(self, clear=False):
-        if self._settings_write_jobs:
-            return
-        if clear:
-            secret=""
-        else:
-            secret=SecretMiniTextKeyboardDialog.get_text(self,"Shared Photo Sync Key (20+ characters)")
-            if secret is None:
-                return
-            if len(secret)<20:
-                self.photo_frame_status.setText("Use the same shared key of at least 20 characters on each panel.")
-                return
-        self.run_settings_write("photo-sync-key",lambda: self.s.api.post("/api/photo-frame/sync-key",{"key":secret},timeout=6),
-                                self.display_photo_frame_status,
-                                lambda error:self.photo_frame_status.setText("Unable to save sync key: "+str(error)))
 
     def save_photo_frame_settings(self):
         if self._settings_write_jobs:
@@ -19196,7 +19178,7 @@ class SettingsDialog(QDialog):
         self.photo_frame_auto_sleep = PhotoOptionCheckBox("Replace Auto Sleep with Photo Frame")
         for option in (self.photo_frame_enabled,self.photo_frame_auto_sleep,self.photo_frame_shuffle,self.photo_frame_network_share,self.photo_frame_sync):
             photo.layout().addWidget(option)
-        notice = QLabel("Photo playback is limited to 35% brightness. Replace Auto Sleep applies to inactivity and no-motion timeouts only; manual and HA device sleep always turn the display off. A finite photo duration then turns the screen off. Sharing and sync require Photo Frame to be enabled. Sync needs matching HA tokens or a shared key.")
+        notice = QLabel("Photo playback is limited to 35% brightness. Replace Auto Sleep applies to inactivity and no-motion timeouts only; manual and HA device sleep always turn the display off. A finite photo duration then turns the screen off. Sharing and sync require Photo Frame to be enabled on each panel. Photo sync automatically discovers other enabled panels on the private LAN, using the existing Settings PIN with no separate setup. Home Assistant and SMB are not required.")
         notice.setWordWrap(True)
         notice.setStyleSheet("color:#acc2d8; background:transparent; border:0;")
         photo.layout().addWidget(notice)
@@ -19228,15 +19210,6 @@ class SettingsDialog(QDialog):
         self.photo_frame_status = QLabel("Open this section to check network sharing and sync status.")
         self.photo_frame_status.setWordWrap(True)
         photo.layout().addWidget(self.photo_frame_status)
-        self.photo_frame_key = RoundButton("Set Shared Sync Key (Optional)", min_h=44)
-        self.photo_frame_key.clicked.connect(lambda: self.change_photo_frame_sync_key())
-        self.photo_frame_clear_key = RoundButton("Use Home Assistant Token Instead", min_h=44)
-        self.photo_frame_clear_key.clicked.connect(lambda: self.change_photo_frame_sync_key(clear=True))
-        self.photo_frame_clear_key.setEnabled(False)
-        keys = QHBoxLayout()
-        keys.addWidget(self.photo_frame_key)
-        keys.addWidget(self.photo_frame_clear_key)
-        photo.layout().addLayout(keys)
         status_button = RoundButton("Sync Now / Refresh Status", min_h=44)
         status_button.clicked.connect(lambda: self.refresh_photo_frame_status(sync_now=True))
         photo.layout().addWidget(status_button)
@@ -21117,6 +21090,7 @@ class MainWindow(Background):
         }
         self.header.nav.buttons["House"].hide()
         self.house_misses = 0
+        self._house_peers_available = False
         self.house_scan = QTimer(self)
         self.house_scan.timeout.connect(self.check_house_peers)
         self.house_scan.start(15000)
@@ -21438,7 +21412,9 @@ class MainWindow(Background):
                     self.finish_photo_frame_playback()
                 else:
                     self.close_photo_frame()
-        if changed:
+        kid_mode = self.kid_mode_active()
+        if changed or getattr(self, "_photo_layout_kid_mode", None) != kid_mode:
+            self._photo_layout_kid_mode = kid_mode
             self.position_sleep_controls()
 
     def open_photo_frame(self, *, automatic=False):
@@ -21549,6 +21525,7 @@ class MainWindow(Background):
             sleep_y = max(0, self.height() - self.sleep_button.height() - margin) if hasattr(self, "sleep_button") else 0
             if hasattr(self, "photo_frame_button"):
                 photo_enabled = bool(self._photo_snapshot["settings"]["enabled"])
+                # Photo playback is read-only: Kid Mode does not hide the shortcut.
                 show_photo = (photo_enabled and self.current_name == "Thermostat" and not assistant_active
                               and not self._display_sleeping and not self._thermal_protection_active)
                 if self.photo_frame_active() and self.photo_frame_interrupted():
@@ -23108,22 +23085,34 @@ class MainWindow(Background):
         self.run_async("house-discovery", lambda: self.s.api.get("/api/house/peers", timeout=3),
                        self.house_scan_result, lambda _: self.house_scan_result({}))
 
-    def house_scan_result(self, result):
-        # Never move a tab under a finger while its panel is open.
-        if self.current_name == "House":
+    def refresh_house_visibility(self):
+        # Kid Mode hides access to the House UI only; backend discovery remains
+        # available for photo synchronization, updates and Settings PIN changes.
+        if not hasattr(self, "header"):
             return
-        peers = result.get("peers") or []
-        self.house_misses = 0 if peers else self.house_misses + 1
-        if not peers and self.house_misses < 2:
-            return
+        visible = bool(getattr(self, "_house_peers_available", False)) and not self.kid_mode_active()
         nav = self.header.nav
         button = nav.buttons["House"]
-        if button.isHidden() == bool(peers):
-            button.setVisible(bool(peers))
+        if button.isHidden() == visible:
+            button.setVisible(visible)
             nav.layout().activate()
             nav.updateGeometry()
             nav.update()
-        self.pages["House"].populate(peers)
+            self.header._fit_camera_nav()
+        if self.current_name == "House" and self.kid_mode_active():
+            self.set_page("Thermostat", force=True)
+
+    def house_scan_result(self, result):
+        # Never move a tab under a finger while its panel is open, except
+        # when Kid Mode has just removed that page.
+        if self.current_name == "House" and not self.kid_mode_active():
+            return
+        peers = result.get("peers") or []
+        self.house_misses = 0 if peers else self.house_misses + 1
+        if peers or self.house_misses >= 2:
+            self._house_peers_available = bool(peers)
+            self.pages["House"].populate(peers)
+        self.refresh_house_visibility()
 
     def check_auto_navigation(self):
         if self.photo_frame_active():
@@ -23238,6 +23227,10 @@ class MainWindow(Background):
 
     def set_page(self, name: str, force: bool = False, camera_internal: bool = False):
         if name not in self.pages:
+            return
+        if name == "House" and self.kid_mode_active():
+            self.header.set_page(self.current_name)
+            self.refresh_house_visibility()
             return
         if name == "Camera" and not camera_config.get(self.s.config)["enabled"]:
             self.header.set_page(self.current_name)
@@ -23978,6 +23971,7 @@ class MainWindow(Background):
                     self.sync_runtime_only()
 
     def sync_runtime_only(self):
+        self.refresh_house_visibility()
         self.refresh_camera_feature()
         t = self.s.thermostat or {}
         self.header.update_values(t.get("currentTemp"), t.get("targetTemp"))
@@ -24067,6 +24061,7 @@ class MainWindow(Background):
                 trace_runtime(f"UI stall trace failed: {exc}")
 
     def sync_all(self):
+        self.refresh_house_visibility()
         self.refresh_camera_feature()
         t = self.s.thermostat or {}
         self.header.update_values(t.get("currentTemp"), t.get("targetTemp"))
@@ -24074,6 +24069,7 @@ class MainWindow(Background):
             p.sync(self.s.config, self.s.thermostat)
 
     def poll(self):
+        self.refresh_house_visibility()
         self.refresh_photo_frame()
         self.refresh_camera_feature()
         if getattr(self, "_web_restore_in_progress", False):

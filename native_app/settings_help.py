@@ -43,7 +43,7 @@ SECTIONS = {
         "Photo Frame", "Display your photos as a fullscreen slideshow.",
         "Enable the feature to show a photo icon beside the sleep moon and Photo Frame Upload in the Web UI. "
         "Store up to 60 photos. Set seconds per photo, total duration and random order. Playback is capped at 35% brightness. Tap the subtle left/right arrows or the black strips beside the photo to go backward/forward. Tap anywhere else to exit. "
-        "Replace Auto Sleep with Photo Frame substitutes the slideshow for inactivity and no-motion timeouts. A finite automatic slideshow ends in real sleep; the moon button and HA device sleep always turn off the display. Optional Network Photo Sharing uses your Settings PIN. Find iPhone, Android, Windows and Mac addresses via the software/update icon → Photo Frame Link. The shared folder displays compressed photos; deleting one removes it from the library and opted-in synced panels. Enable Sync Photos on each panel with matching HA tokens or a common sync key to share uploads and deletions. Sleep, alarm, thermal protection and screen lock take priority."
+        "Replace Auto Sleep with Photo Frame substitutes the slideshow for inactivity and no-motion timeouts. A finite automatic slideshow ends in real sleep; the moon button and HA device sleep always turn off the display. Optional Network Photo Sharing uses your Settings PIN. Find iPhone, Android, Windows and Mac addresses via the software/update icon → Photo Frame Link. The shared folder displays compressed photos; deleting one removes it from the library and opted-in synced panels. Enable Sync Photos on each participating panel. No new key or pairing is needed: panels securely connect on the trusted private LAN using the existing Settings PIN. Photo sync is independent of Home Assistant and SMB. Kid Mode allows the Photo Frame shortcut. Sleep, alarm, thermal protection and screen lock take priority."
     ),
     "Home Assistant Connection": (
         "Connection", "Enter the server address and long-lived access token.",
@@ -118,7 +118,7 @@ SECTIONS = {
     "Thermostat Unit": (
         "Thermostat Unit", "Name this thermostat so you can identify it.",
         "Give the panel a recognizable name, such as Bedroom or Living Room. The name identifies this unit "
-        "on its touchscreen and in the House view. This does not change the network hostname or any device assignments."
+        "on its touchscreen and in the House view. The network hostname follows the saved name (lowercase, hyphenated) after the installer has run. Device assignments and hardware identity stay unchanged."
     ),
     "Sync": (
         "Sync", "Link thermostats or copy house and camera setup between panels.",
