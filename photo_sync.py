@@ -6,8 +6,9 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
 import time
-from urllib import request
+from urllib import error, request
 from photo_frame import MAX_PHOTOS, MAX_STORED, MAX_SYNC_TOMBSTONES, valid_id
 
 MAX_MESSAGE = 2 * 1024 * 1024
@@ -21,6 +22,42 @@ def lan_ip(value):
         return ip.version == 4 and any(ip in net for net in LAN_RANGES)
     except (ValueError, TypeError):
         return False
+
+
+def mdns_peers():
+    """Use the panel's existing Avahi advertisement as a second discovery path.
+    Ignore advertisements originating on this device and accept only RFC1918 IPv4.
+    The encrypted photo protocol still authenticates every remote endpoint.
+    """
+    try:
+        result = subprocess.run(["avahi-browse", "--resolve", "--terminate", "--parsable",
+                                 "--ignore-local", "_iha-thermostat._tcp"],
+                                capture_output=True, text=True, timeout=4, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    peers = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(";")
+        if len(fields) < 9 or fields[0] != "=" or fields[2] != "IPv4" or fields[4] != "_iha-thermostat._tcp":
+            continue
+        ip = fields[7]
+        try:
+            port = int(fields[8])
+        except ValueError:
+            continue
+        if lan_ip(ip) and 1 <= port <= 65535:
+            peers[(ip, port)] = {"host": ip, "port": port, "name": fields[3][:64]}
+    return list(peers.values())
+
+
+def merge_peers(*groups):
+    peers = {}
+    for group in groups:
+        for peer in group:
+            ip, port = peer.get("host"), peer.get("port")
+            if lan_ip(ip) and type(port) is int and 1 <= port <= 65535:
+                peers.setdefault((ip, port), peer)
+    return list(peers.values())
 
 
 def key_from_token(token):
@@ -92,9 +129,18 @@ def fetch(peer, key, payload):
                           headers={"Content-Type":"application/octet-stream"}, method="POST")
     # No proxy or redirects; only directly discovered RFC1918 addresses.
     opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
-    with opener.open(req, timeout=6) as response:
-        raw = response.read(MAX_MESSAGE+1)
-    return unseal(key, raw, b":response:" + hashlib.sha256(body).digest())
+    # Multiple panels can poll simultaneously. A busy peer is not a credential
+    # mismatch; retry the transient 429 responses without relaxing auth.
+    for attempt in range(3):
+        try:
+            with opener.open(req, timeout=6) as response:
+                raw = response.read(MAX_MESSAGE+1)
+            return unseal(key, raw, b":response:" + hashlib.sha256(body).digest())
+        except error.HTTPError as exc:
+            if exc.code != 429 or attempt == 2:
+                raise
+            exc.close()
+            time.sleep(0.25 * (attempt + 1))
 
 
 def validate_manifest(manifest):

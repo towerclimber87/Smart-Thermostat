@@ -122,6 +122,28 @@ class PhotoStorageTests(unittest.TestCase):
             self.assertEqual(json.loads(h.wfile.getvalue())["photos"],[])
             self.assertEqual(self.store.snapshot()["photos"],[])
 
+    def test_sync_now_is_local_opt_in_only(self):
+        from threading import Event
+        wake = Event()
+        with patch.multiple(server, _PHOTO_STORE=self.store, _PHOTO_SYNC_WAKE=wake):
+            remote = handler(payload={})
+            remote.path = "/api/photo-frame/sync-now"
+            server.SmartThermostatHandler.do_POST(remote)
+            remote.send_response.assert_called_once_with(403)
+            self.assertFalse(wake.is_set())
+            local = handler(client="127.0.0.1", payload={})
+            local.path = remote.path
+            server.SmartThermostatHandler.do_POST(local)
+            self.assertFalse(wake.is_set())
+            self.store.save_settings(dict(photo_frame.DEFAULT_SETTINGS, enabled=True, syncEnabled=True))
+            local = handler(client="127.0.0.1", payload={})
+            local.path = remote.path
+            server.SmartThermostatHandler.do_POST(local)
+            local.send_response.assert_called_once_with(200)
+            self.assertTrue(wake.is_set())
+            self.assertTrue(json.loads(local.wfile.getvalue())["syncRequested"])
+
+
 
 class PhotoUiTests(unittest.TestCase):
     @classmethod
@@ -287,6 +309,20 @@ class PhotoUiTests(unittest.TestCase):
                 window.s.thermostat={"currentTemp":70,"targetTemp":72,"mode":"cool","fan":"auto","intimacyHoldEnabled":True}
                 window.resize(1280,800);window.show();window.sync_visible_page("Thermostat");self.app.processEvents()
                 window.position_sleep_controls();self.assertFalse(window.photo_frame_button.isVisible())
+                # A viewing-only empty panel requests a sync on tap instead of
+                # telling the user to upload the photos a second time.
+                store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True,syncEnabled=True))
+                window.refresh_photo_frame()
+                with patch.object(window, "run_async") as submit:
+                    self.assertFalse(window.open_photo_frame())
+                    submit.assert_called_once()
+                    self.assertEqual(submit.call_args.args[0], "photo-sync-now")
+                    with patch.object(window.s.api, "post", return_value={}) as post:
+                        submit.call_args.args[1]()
+                        post.assert_called_once_with("/api/photo-frame/sync-now", {}, timeout=3)
+                    submit.reset_mock()
+                    self.assertFalse(window.open_photo_frame(automatic=True))
+                    submit.assert_not_called()
                 store.add("red.jpg",jpeg(90,60))
                 store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True))
                 window.refresh_photo_frame()
@@ -317,17 +353,17 @@ class PhotoUiTests(unittest.TestCase):
                 self.assertLess(right(window.intimacy_button),left(window.sleep_button))
                 window.photo_frame_button.click();self.app.processEvents()
                 self.assertTrue(window.photo_frame_active())
-                self.assertEqual(window._screen_brightness_pct,50)
+                self.assertEqual(window._screen_brightness_pct,35)
                 window.set_screen_brightness_percent(90)
-                self.assertEqual(window._screen_brightness_pct,50)
+                self.assertEqual(window._screen_brightness_pct,35)
                 window.close_photo_frame()
                 self.assertFalse(window.photo_frame_active())
                 self.assertEqual(window._screen_brightness_pct,100)
-                window.set_screen_brightness_percent(35)
+                window.set_screen_brightness_percent(25)
                 window.open_photo_frame()
-                self.assertEqual(window._screen_brightness_pct,35)
+                self.assertEqual(window._screen_brightness_pct,25)
                 window.close_photo_frame()
-                self.assertEqual(window._screen_brightness_pct,35)
+                self.assertEqual(window._screen_brightness_pct,25)
                 store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=False))
                 window.refresh_photo_frame()
                 self.assertFalse(window.photo_frame_button.isVisible())
@@ -384,7 +420,7 @@ class PhotoUiTests(unittest.TestCase):
                 self.assertTrue(window.photo_frame_active())
                 self.assertTrue(window._photo_frame_auto_sleep)
                 self.assertFalse(window._display_sleeping)
-                self.assertEqual(window._screen_brightness_pct,50)
+                self.assertEqual(window._screen_brightness_pct,35)
                 # While already in automatic playback, a peer photo addition
                 # enables navigation without restarting the overlay.
                 store.add("b.jpg",jpeg(40,60,"blue"))
@@ -401,7 +437,7 @@ class PhotoUiTests(unittest.TestCase):
                 self.assertTrue(window.photo_frame_active())
                 QTest.mouseClick(left,Qt.LeftButton)
                 self.assertEqual(overlay._previous,previous_id)
-                self.assertEqual(window._screen_brightness_pct,50)
+                self.assertEqual(window._screen_brightness_pct,35)
                 # Leftmost black area is outside the gutter here; it must wake,
                 # not engage the thermostat's edge brightness gesture.
                 from PyQt5.QtCore import QPoint

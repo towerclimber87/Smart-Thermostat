@@ -164,13 +164,20 @@ else
   echo "Native UI dependencies already installed; skipping apt package refresh."
 fi
 
+# Photo sync discovery uses avahi-browse even when Samba is unavailable.
+if ! dpkg-query -W -f='${Status}' avahi-utils 2>/dev/null | grep -q "install ok installed"; then
+  if ! (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends avahi-utils); then
+    echo "Optional mDNS discovery utility unavailable; UDP photo discovery remains available." >&2
+  fi
+fi
+
 # Provision optional photo sharing without starting the distro's default Samba
 # server. Existing Samba installations are not reconfigured or stopped.
 if ! dpkg-query -W -f='${Status}' samba 2>/dev/null | grep -q "install ok installed"; then
   systemctl mask smbd.service nmbd.service samba-ad-dc.service 2>/dev/null || true
 fi
 PHOTO_SHARE_PACKAGES=()
-for pkg in samba samba-vfs-modules avahi-utils; do
+for pkg in samba samba-vfs-modules; do
   if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
     PHOTO_SHARE_PACKAGES+=("$pkg")
   fi
@@ -280,6 +287,13 @@ chown "$APP_USER:$APP_USER" "$RUNTIME_USB_ROOT" 2>/dev/null || true
 write_if_changed "$SUDOERS_FILE" 0440 <<EOF
 $APP_USER ALL=(root) NOPASSWD: $SYSTEMD_RUN_BIN, $SYSTEMCTL_BIN, $MOUNT_BIN, $UMOUNT_BIN
 EOF
+# An unchanged file can still have incorrect owner/mode on an older unit.
+# sudo rejects such a file, including requests to launch the photo share.
+chown root:root "$SUDOERS_FILE"
+chmod 0440 "$SUDOERS_FILE"
+if command -v visudo >/dev/null 2>&1; then
+  visudo -cf "$SUDOERS_FILE" >/dev/null
+fi
 
 # Advertise the native thermostat backend to Home Assistant over mDNS/DNS-SD.
 # The HA custom integration listens for _iha-thermostat._tcp.local.; this Avahi
@@ -445,6 +459,7 @@ fi
 install -d -m 0755 /usr/local/libexec /run/smart-thermostat-photo-inbox
 # Recreate the mount point after reboot without using a conflicting RuntimeDirectory.
 printf '%s\n' 'd /run/smart-thermostat-photo-inbox 0755 root root -' | write_if_changed /etc/tmpfiles.d/smart-thermostat-photo-share.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/smart-thermostat-photo-share.conf || true
 install -o root -g root -m 0755 "$APP_DIR/scripts/photo-share-service.py" /usr/local/libexec/iha-photo-share-service.py
 sed -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@APP_USER@|$APP_USER|g" \
   "$APP_DIR/systemd/smart-thermostat-photo-share.service.template" | write_if_changed /etc/systemd/system/smart-thermostat-photo-share.service

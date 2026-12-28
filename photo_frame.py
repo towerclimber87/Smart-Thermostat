@@ -14,6 +14,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+PHOTO_FRAME_BRIGHTNESS_CAP = 35
 MAX_PHOTOS = 60
 MAX_WIDTH, MAX_HEIGHT = 1280, 800
 MAX_UPLOAD = 2 * 1024 * 1024

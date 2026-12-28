@@ -37,7 +37,7 @@ The native UI service launches X directly with `xinit` on `tty1`. This avoids th
 - `avahi-daemon.service` advertises `_iha-thermostat._tcp.local` for Home Assistant discovery.
 - Discovery IDs now prefer the physical Raspberry Pi serial or a non-loopback MAC address before `/etc/machine-id`, so cloned SD cards do not show up as the same Home Assistant device.
 
-## Photo Frame (17.37)
+## Photo Frame (17.38)
 
 Photo Frame is optional. In **Comfort Setup → Features → Photo Frame**, check
 **Enable Photo Frame** and save. The icon appears to the right of the sleep
@@ -49,7 +49,7 @@ storage (plus the small manifest).
 
 Set seconds per photo (5–300, default 15), total minutes (0 = continuous,
 maximum 1440) and random order. Random playback shuffles each complete cycle.
-During playback the display brightness is capped at 50%; a lower existing
+During playback the display brightness is capped at 35%; a lower existing
 brightness remains lower. The previous brightness or current brightness
 automation target is restored on exit. Tap the subtle left/right arrows or the
 roughly half-inch black strip directly beside the photo to go backward/forward.
@@ -118,7 +118,10 @@ a private LAN IPv4 address and the Settings PIN; do not expose it to the
 Internet. The four-digit PIN is appropriate only on a trusted LAN. No new
 background services run when Photo Frame/network sharing are disabled.
 An already-running unrelated Samba server is not stopped or reconfigured;
-port 445 conflicts are reported in status.
+port 445 conflicts are reported in status. The photo-share coordinator retries
+failed services and the installer repairs its own sudoers file permissions.
+If name publication is unavailable, an otherwise healthy share remains usable
+by its displayed IP address. Sync is independent of Samba.
 
 ### Synchronize photos (optional)
 
@@ -127,8 +130,16 @@ thermostats**, and save. Units on the same discoverable private LAN with the
 same Home Assistant access token can automatically exchange encrypted photos.
 If the HA tokens differ, set the same optional shared sync key (20 or more
 characters) on each participating unit instead. The key is not shown again.
-The sync process checks peers about every 30 seconds and on local web edits; shared-folder changes are picked up by the same peer sync;
-a large initial library may take longer. Uploads merge, and deletions propagate
+The sync process checks peers about every 30 seconds and on local web edits.
+It uses both House discovery and the existing Avahi/mDNS thermostat advertisements;
+busy peers are retried. Shared-folder changes are picked up by the same peer sync;
+a large initial library may take longer. A viewing-only panel does not need
+Network Photo Sharing (SMB) enabled. If its library is empty, tapping Photo Frame
+requests another sync instead of instructing you to upload copies on that panel.
+Use **Sync Now / Refresh Status** under Features → Photo Frame to request a check
+and view the last result; refresh again after a few seconds to see the updated
+peer and photo counts. A denied peer needs matching credentials, sync enabled,
+and a correctly set device clock. No discovered peers means check the LAN. Uploads merge, and deletions propagate
 using persistent IDs/tombstones so an offline peer cannot restore a deleted
 photo on reconnection. If libraries would exceed the 60-photo cap, sync reports
 the conflict rather than silently deleting photos. Other feature preferences

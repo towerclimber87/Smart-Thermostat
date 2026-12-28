@@ -44,10 +44,14 @@ def read_runtime(path):
 
 
 class ShareController:
-    def __init__(self, runtime_dir, status_dir=STATUS_DIR, systemctl=None):
+    def __init__(self, runtime_dir, status_dir=STATUS_DIR, systemctl=None, service_state=None):
         self.control = Path(runtime_dir)/"photo-share-control.json"
         self.status_dir = Path(status_dir)
         self.systemctl = systemctl or self._systemctl
+        self.service_state = service_state or (self._service_state if systemctl is None else lambda: "active")
+        self.retry_at = 0.0
+        self.check_at = 0.0
+        self.started_at = 0.0
         self._lock = threading.RLock()
         self.request = None
         self.fingerprint = None
@@ -57,10 +61,36 @@ class ShareController:
     @staticmethod
     def _systemctl(action):
         command = ["/usr/bin/systemctl", action, SERVICE]
+        if action == "start":
+            # Startup may involve systemd dependencies. Do not hold the
+            # coordinator status lock while the full transaction completes.
+            command.insert(1, "--no-block")
         if os.geteuid() != 0:
             command.insert(0,"/usr/bin/sudo")
             command.insert(1,"-n")
-        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=True)
+        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15, check=True, text=True)
+
+    @staticmethod
+    def _service_state():
+        try:
+            result = subprocess.run(["/usr/bin/systemctl", "show", "-p", "ActiveState", "--value", SERVICE],
+                                    capture_output=True, text=True, timeout=3, check=True)
+            return result.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return "unknown"
+
+    @staticmethod
+    def _start_failure(exc):
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return "Network sharing startup timed out; retrying."
+        # Classify known errors without displaying stderr (which may contain
+        # local paths or unrelated system information).
+        detail = str(getattr(exc, "stderr", "") or "").lower()
+        if "not found" in detail or "not loaded" in detail or "masked" in detail:
+            return "Photo share service missing or masked. Run Fetch Update/native installer."
+        if "password" in detail or "not allowed" in detail or "not in the sudoers" in detail:
+            return "Photo share start permission denied. Run Fetch Update/native installer."
+        return "Network share could not start; retrying. Check photo-share service journal."
 
     def reconcile(self, enabled, name="", ip="", pin=""):
         with self._lock:
@@ -76,6 +106,7 @@ class ShareController:
                         self.message = "Unable to confirm share stopped"
                         return
                 self.started = False
+                self.retry_at = self.check_at = 0.0
                 self.message = reason
                 return
             alias = share_alias(name)
@@ -84,13 +115,26 @@ class ShareController:
                 self.request = {"id":uuid.uuid4().hex,"alias":alias,"ip":ip,"pin":pin}
                 atomic_runtime(self.control,self.request)
                 self.fingerprint = fingerprint
-            if not self.started:
+                self.retry_at = 0.0
+            now = time.monotonic()
+            # A successful systemctl start only queues/starts the supervisor;
+            # it may later fail (e.g. a mount or dependency failure). Recover
+            # from stopped/failed units, but don't interrupt a live supervisor.
+            if self.started and now >= self.check_at:
+                self.check_at = now + 30
+                if self.service_state() in ("inactive", "failed"):
+                    self.started = False
+                    self.message = "Photo share service stopped; restarting."
+            if not self.started and now >= self.retry_at:
+                self.retry_at = now + 30
                 try:
+                    self.started_at = time.time()
                     self.systemctl("start")
                     self.started = True
+                    self.check_at = now + 30
                     self.message = ""
-                except (OSError, subprocess.SubprocessError):
-                    self.message = "Unable to start network share. Run the native installer and check Samba."
+                except (OSError, subprocess.SubprocessError) as exc:
+                    self.message = self._start_failure(exc)
             # Root service watches this control record; no data is rewritten
             # when PIN, configured name and LAN address are unchanged.
 
@@ -101,12 +145,13 @@ class ShareController:
             req = self.request or {}
             alias = req.get("alias") or share_alias(name)
             ip = req.get("ip","")
-            fresh = isinstance(info.get("updatedAt"),(int,float)) and abs(time.time()-info["updatedAt"])<60
+            fresh = (isinstance(info.get("updatedAt"), (int,float)) and
+                     self.started_at <= info["updatedAt"] and abs(time.time()-info["updatedAt"])<60)
             active = bool(enabled and self.started and info.get("id")==req.get("id") and fresh and
                           info.get("state") in ("ready","ip-only"))
-            message = (info.get("message","") if enabled and (info.get("id")==req.get("id") or (self.started and info.get("id")=="" and info.get("state")=="error")) else "") or self.message
+            message = (info.get("message","") if enabled and fresh and (info.get("id")==req.get("id") or (self.started and info.get("id")=="" and info.get("state")=="error")) else "") or self.message
             if enabled and not active and info.get("state") in ("ready","ip-only") and info.get("id")==req.get("id"):
-                message = "Network share heartbeat unavailable; retrying"
+                message = self.message or "Network share heartbeat unavailable; retrying"
             if not message or (enabled and message=="Network sharing is disabled"):
                 message = "Starting network share" if enabled else "Network sharing is disabled"
             host = alias if not (active and info.get("state")=="ip-only") else ip

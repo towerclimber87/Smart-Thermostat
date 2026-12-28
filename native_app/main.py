@@ -141,7 +141,7 @@ from PyQt5.QtWidgets import (
 
 from api import ApiClient, ApiError
 from jarvis_overlay import AssistantOverlay
-from photo_frame import PhotoStore, DEFAULT_SETTINGS
+from photo_frame import PhotoStore, DEFAULT_SETTINGS, PHOTO_FRAME_BRIGHTNESS_CAP
 from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, photo_share_connection_text, photo_share_platform_rows
 
 PHOTO_STORE = PhotoStore(ROOT_DIR / "data" / "photo-frame")
@@ -17073,9 +17073,14 @@ class SettingsDialog(QDialog):
         self.photo_frame_key.setText("Change Shared Sync Key" if data.get("customSyncKey") else "Set Shared Sync Key (Optional)")
         self.photo_frame_clear_key.setEnabled(bool(data.get("customSyncKey")))
 
-    def refresh_photo_frame_status(self):
-        self.run_settings_async("photo-frame-status", lambda: self.s.api.get("/api/photo-frame/status"),
-                                self.display_photo_frame_status,
+    def refresh_photo_frame_status(self, *, sync_now=False):
+        def done(data):
+            self.display_photo_frame_status(data)
+            # Refresh counts, but preserve any unsaved checkbox changes.
+            if isinstance(data, dict) and isinstance(data.get("photos"), list):
+                self.photo_frame_count.setText(f'{len(data["photos"])} of 60 photos stored. Use Photo Frame Upload in the Web UI to manage photos.')
+        worker = (lambda: self.s.api.post("/api/photo-frame/sync-now", {}, timeout=3)) if sync_now else (lambda: self.s.api.get("/api/photo-frame/status"))
+        self.run_settings_async("photo-frame-status", worker, done,
                                 lambda _error: self.photo_frame_status.setText("Photo Frame status unavailable"))
 
     def change_photo_frame_sync_key(self, clear=False):
@@ -19154,7 +19159,7 @@ class SettingsDialog(QDialog):
         self.photo_frame_auto_sleep = PhotoOptionCheckBox("Replace Auto Sleep with Photo Frame")
         for option in (self.photo_frame_enabled,self.photo_frame_auto_sleep,self.photo_frame_shuffle,self.photo_frame_network_share,self.photo_frame_sync):
             photo.layout().addWidget(option)
-        notice = QLabel("Photo playback is limited to 50% brightness. Replace Auto Sleep applies to inactivity and no-motion timeouts only; manual and HA device sleep always turn the display off. A finite photo duration then turns the screen off. Sharing and sync require Photo Frame to be enabled. Sync needs matching HA tokens or a shared key.")
+        notice = QLabel("Photo playback is limited to 35% brightness. Replace Auto Sleep applies to inactivity and no-motion timeouts only; manual and HA device sleep always turn the display off. A finite photo duration then turns the screen off. Sharing and sync require Photo Frame to be enabled. Sync needs matching HA tokens or a shared key.")
         notice.setWordWrap(True)
         notice.setStyleSheet("color:#acc2d8; background:transparent; border:0;")
         photo.layout().addWidget(notice)
@@ -19195,8 +19200,8 @@ class SettingsDialog(QDialog):
         keys.addWidget(self.photo_frame_key)
         keys.addWidget(self.photo_frame_clear_key)
         photo.layout().addLayout(keys)
-        status_button = RoundButton("Refresh Sharing & Sync Status", min_h=44)
-        status_button.clicked.connect(self.refresh_photo_frame_status)
+        status_button = RoundButton("Sync Now / Refresh Status", min_h=44)
+        status_button.clicked.connect(lambda: self.refresh_photo_frame_status(sync_now=True))
         photo.layout().addWidget(status_button)
         self.refresh_photo_frame_settings()
 
@@ -21395,7 +21400,20 @@ class MainWindow(Background):
             return False
         if not self._photo_snapshot["photos"]:
             if not automatic:
-                self.toast.show_message("Upload photos using Photo Frame Upload in the Web UI")
+                if settings["syncEnabled"]:
+                    self.toast.show_message("No local photos yet. Checking synced thermostats…", 4000)
+                    # Wake the backend's existing worker; never fetch images on the UI thread.
+                    if not any(job.startswith("photo-sync-now-") for job in self._main_async_jobs):
+                        def sync_requested(result):
+                            if self._photo_snapshot["photos"] or self.photo_frame_active():
+                                return
+                            self.toast.show_message("Photo sync requested. Try again shortly. Check Features for sync status.", 5000)
+                        self.run_async("photo-sync-now",
+                                       lambda: self.s.api.post("/api/photo-frame/sync-now", {}, timeout=3),
+                                       sync_requested,
+                                       lambda _error: self.toast.show_message("Photo sync unavailable. Check Features → Photo Frame.", 5000))
+                else:
+                    self.toast.show_message("No photos. Enable Sync photos across thermostats or upload in the Web UI.", 5000)
             return False
         self.photo_frame_overlay.setGeometry(self.rect())
         if not self.photo_frame_overlay.start(self._photo_snapshot):
@@ -21404,8 +21422,8 @@ class MainWindow(Background):
             return False
         self._photo_frame_auto_sleep = bool(automatic)
         self._photo_frame_previous_brightness = int(getattr(self,"_screen_brightness_pct",SCREEN_BRIGHTNESS_DEFAULT_PERCENT))
-        if self._photo_frame_previous_brightness > 50:
-            self.set_screen_brightness_percent(50)
+        if self._photo_frame_previous_brightness > PHOTO_FRAME_BRIGHTNESS_CAP:
+            self.set_screen_brightness_percent(PHOTO_FRAME_BRIGHTNESS_CAP)
         self.toast.hide()
         self.position_sleep_controls()
         return self.photo_frame_active()
@@ -22477,7 +22495,7 @@ class MainWindow(Background):
         pct = int(clamp(percent, SCREEN_BRIGHTNESS_MIN_PERCENT, SCREEN_BRIGHTNESS_MAX_PERCENT))
         overlay = getattr(self,"photo_frame_overlay",None)
         if overlay is not None and overlay.active():
-            pct = min(50,pct)
+            pct = min(PHOTO_FRAME_BRIGHTNESS_CAP,pct)
         self._screen_brightness_pct = pct
         self._screen_brightness_pending_pct = pct
         if show_feedback:

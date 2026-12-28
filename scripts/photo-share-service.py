@@ -216,8 +216,13 @@ def run(app_user,app_dir):
                         raise RuntimeError("Port 445 already in use; existing SMB server was not changed")
                     smb=subprocess.Popen(["/usr/sbin/smbd","--foreground","--no-process-group","--configfile="+str(CONFIG)],
                         stdout=subprocess.DEVNULL,stderr=None,start_new_session=True)
-                    alias=subprocess.Popen(["/usr/bin/avahi-publish-address","-R",req["alias"],req["ip"]],
-                        stdout=subprocess.DEVNULL,stderr=None,start_new_session=True)
+                    # mDNS naming is optional: a missing publisher must not
+                    # take down a healthy authenticated IP-based share.
+                    try:
+                        alias=subprocess.Popen(["/usr/bin/avahi-publish-address","-R",req["alias"],req["ip"]],
+                            stdout=subprocess.DEVNULL,stderr=None,start_new_session=True)
+                    except OSError:
+                        alias=None
                     for _ in range(12):
                         if smb.poll() is not None:
                             raise RuntimeError("SMB startup failed; see service journal")
@@ -228,8 +233,9 @@ def run(app_user,app_dir):
                         raise RuntimeError("SMB startup failed; port 445 did not become ready")
                     previous=req
                     heartbeat=time.monotonic()
-                    status(req["id"],"ready" if alias.poll() is None else "ip-only",
-                           "Network share ready" if alias.poll() is None else "Name unavailable; connect using the IP address")
+                    ready=alias is not None and alias.poll() is None
+                    status(req["id"],"ready" if ready else "ip-only",
+                           "Network share ready" if ready else "Name unavailable; connect using the IP address")
                 elif previous==req:
                     if smb is None or smb.poll() is not None or worker is None or worker.poll() is not None:
                         raise RuntimeError("Photo sharing stopped unexpectedly")

@@ -5863,38 +5863,63 @@ def _photo_sync_key():
     return _PHOTO_STORE.sync_key() or photo_sync.key_from_token(_ha_credentials_from_panel_config()[1])
 
 
+def _photo_sync_once():
+    """Sync via UDP House discovery and the existing mDNS service, independently of SMB."""
+    try:
+        key = _photo_sync_key()
+    except Exception:
+        return "Photo sync needs a matching HA token or shared sync key"
+    try:
+        house = _house_discover()
+    except OSError:
+        house = []
+    peers = photo_sync.merge_peers(house, photo_sync.mdns_peers())[:16]
+    if not peers:
+        return "No thermostat peers discovered. Check LAN connectivity and panel versions."
+    synced = conflicts = denied = unavailable = 0
+    for peer in peers:
+        if _PHOTO_SYNC_STOP.is_set() or not _photo_sync_enabled(_photo_feature_settings()):
+            break
+        try:
+            result = photo_sync.sync_peer(_PHOTO_STORE, peer, key)
+            if result == "Synced":
+                synced += 1
+            else:
+                conflicts += 1
+        except error.HTTPError as exc:
+            if exc.code == 403:
+                denied += 1
+            else:
+                unavailable += 1
+            exc.close()
+        except Exception:
+            unavailable += 1
+    if conflicts:
+        return "Photo sync: combined library exceeds 60; delete photos to resolve."
+    count = len(_PHOTO_STORE.snapshot()["photos"])
+    result = f"Photo sync: {synced}/{len(peers)} panels synchronized; {count} local photos."
+    if denied:
+        result += f" {denied} denied: check Sync, matching key/HA token and device time."
+    if unavailable:
+        result += f" {unavailable} unavailable or busy; retrying."
+    return result
+
+
 def _photo_sync_loop():
     global _PHOTO_SYNC_STATUS
     while not _PHOTO_SYNC_STOP.is_set():
+        _PHOTO_SYNC_WAKE.clear()
         enabled = _photo_sync_enabled(_photo_feature_settings())
         if not enabled:
             _PHOTO_SYNC_STATUS = "Photo sync is disabled"
         else:
+            _PHOTO_SYNC_STATUS = "Checking other thermostats for photos…"
             try:
-                key = _photo_sync_key()
-                peers = _house_discover()[:16]
-                synced = 0
-                conflicts = 0
-                unavailable = 0
-                for peer in peers:
-                    if _PHOTO_SYNC_STOP.is_set() or not _photo_sync_enabled(_photo_feature_settings()):
-                        break
-                    try:
-                        result = photo_sync.sync_peer(_PHOTO_STORE, peer, key)
-                        if result == "Synced": synced += 1
-                        else: conflicts += 1
-                    except Exception:
-                        unavailable += 1
-                if conflicts:
-                    _PHOTO_SYNC_STATUS = "Photo sync: combined library exceeds 60; delete photos to resolve."
-                elif synced:
-                    _PHOTO_SYNC_STATUS = f"Photo sync: {synced} panel(s) synchronized" + (f", {unavailable} unavailable or different credentials" if unavailable else "")
-                else:
-                    _PHOTO_SYNC_STATUS = "Waiting for opted-in panels with matching sync credentials"
+                _PHOTO_SYNC_STATUS = _photo_sync_once()
             except Exception:
-                _PHOTO_SYNC_STATUS = "Photo sync requires matching Home Assistant tokens or a shared sync key, and LAN access"
+                _PHOTO_SYNC_STATUS = "Photo sync could not finish; retrying. Check local library and network."
         _PHOTO_SYNC_WAKE.wait(30 if enabled else 5)
-        _PHOTO_SYNC_WAKE.clear()
+
 
 
 def _photo_save_local_settings(payload):
@@ -17910,6 +17935,16 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
             return _web_mirror_post(self, path)
         if path == "/api/photo-sync":
             return _photo_sync_request(self)
+        if path == "/api/photo-frame/sync-now":
+            if not _request_client_is_loopback(self):
+                return _json(self, 403, {"ok": False})
+            value = _photo_frame_payload()
+            if _photo_sync_enabled(value["settings"]):
+                _PHOTO_SYNC_WAKE.set()
+                # Keep the most recent result visible while a new check is queued.
+                value["syncStatus"] += " New check requested."
+                value["syncRequested"] = True
+            return _json(self, 200, value)
         if path == "/api/photo-frame/sync-key":
             if not _request_client_is_loopback(self):
                 return _json(self, 403, {"ok": False})

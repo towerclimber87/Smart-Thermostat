@@ -6,6 +6,9 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import subprocess
+from urllib import error
+from unittest.mock import Mock, patch
 
 import photo_frame
 import photo_share
@@ -203,3 +206,77 @@ class SharingTests(unittest.TestCase):
         template=(Path(__file__).resolve().parents[1]/"systemd/smart-thermostat-photo-share.service.template").read_text()
         self.assertIn("RuntimeDirectory=smart-thermostat-photo-share\n",template)
         self.assertNotIn("RuntimeDirectory=smart-thermostat-photo-share smart-thermostat-photo-inbox",template)
+
+    def test_mdns_discovery_uses_only_private_ipv4_and_merges_duplicates(self):
+        output = "\n".join([
+            "+;eth0;IPv4;Bedroom;_iha-thermostat._tcp;local",
+            "=;eth0;IPv4;Bedroom;_iha-thermostat._tcp;local;bed.local;192.168.1.116;8080",
+            "=;wlan0;IPv4;Bedroom;_iha-thermostat._tcp;local;bed.local;192.168.1.116;8080",
+            "=;eth0;IPv4;Kitchen;_iha-thermostat._tcp;local;kitchen.local;192.168.1.119;8080",
+            "=;eth0;IPv6;Kitchen;_iha-thermostat._tcp;local;kitchen.local;fe80::1;8080",
+            "=;eth0;IPv4;Invalid;_iha-thermostat._tcp;local;no.local;8.8.8.8;8080",
+            "=;eth0;IPv4;Invalid;_iha-thermostat._tcp;local;no.local;192.168.1.120;bad",
+        ])
+        with patch.object(photo_sync.subprocess, "run", return_value=Mock(stdout=output)) as run:
+            peers = photo_sync.mdns_peers()
+            self.assertIn("--ignore-local", run.call_args.args[0])
+        self.assertEqual(len(peers), 2)
+        udp = {"host": "192.168.1.116", "port": 8080, "name": "UDP bedroom"}
+        merged = photo_sync.merge_peers([udp], peers)
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0], udp)
+        with patch.object(photo_sync.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(photo_sync.mdns_peers(), [])
+
+    def test_sync_without_samba_or_udp_discovery(self):
+        import server
+        self.a.add("family.jpg", jpeg(80, 60))
+        # Receiver has sync enabled but local SMB explicitly disabled.
+        self.assertFalse(self.b.snapshot()["settings"]["networkShareEnabled"])
+        peer = {"host":"192.168.1.119", "port":8080}
+        sync_peer = photo_sync.sync_peer
+        with patch.multiple(server, _PHOTO_STORE=self.b, _photo_sync_key=lambda: self.key,
+                            _house_discover=Mock(side_effect=OSError("broadcast failed"))), \
+             patch.object(photo_sync, "mdns_peers", return_value=[peer]), \
+             patch.object(photo_sync, "sync_peer", side_effect=lambda store, p, key: sync_peer(store, self.a, key, transfer=self.transfer)):
+            self.assertIn("1/1 panels synchronized; 1 local photos", server._photo_sync_once())
+        self.assertEqual(self.a.snapshot()["photos"], self.b.snapshot()["photos"])
+
+    def test_busy_peer_is_retried_and_auth_failure_is_not(self):
+        peer = {"host":"192.168.1.119", "port":8080}
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = b"encrypted"
+        busy = error.HTTPError("http://peer", 429, "busy", {}, None)
+        denied = error.HTTPError("http://peer", 403, "denied", {}, None)
+        opener = Mock()
+        opener.open.side_effect = [busy, response]
+        with patch.object(photo_sync.request, "build_opener", return_value=opener), \
+             patch.object(photo_sync, "unseal", return_value={"photos":[], "deleted":[]}), \
+             patch.object(photo_sync.time, "sleep"):
+            self.assertEqual(photo_sync.fetch(peer, self.key, {"op":"manifest"})["photos"], [])
+            self.assertEqual(opener.open.call_count, 2)
+            opener.open.reset_mock()
+            opener.open.side_effect = denied
+            with self.assertRaises(error.HTTPError):
+                photo_sync.fetch(peer, self.key, {"op":"manifest"})
+            self.assertEqual(opener.open.call_count, 1)
+
+    def test_share_start_failure_backoff_and_failed_service_recovery(self):
+        start = Mock(side_effect=[subprocess.CalledProcessError(1, ["systemctl"], stderr="sudo: a password is required"), None, None])
+        service_state = Mock(return_value="failed")
+        s = photo_share.ShareController(self.root/"runtime", self.root/"status", start, service_state)
+        with patch.object(photo_share.time, "monotonic", return_value=100):
+            s.reconcile(True,"Bedroom","192.168.1.116","1234")
+            self.assertIn("permission denied", s.status(True)["message"])
+            s.reconcile(True,"Bedroom","192.168.1.116","1234")
+            self.assertEqual(start.call_count, 1)
+        with patch.object(photo_share.time, "monotonic", return_value=131):
+            s.reconcile(True,"Bedroom","192.168.1.116","1234")
+            self.assertTrue(s.started)
+            self.assertEqual(start.call_count, 2)
+        with patch.object(photo_share.time, "monotonic", return_value=162):
+            s.reconcile(True,"Bedroom","192.168.1.116","1234")
+            self.assertEqual(start.call_count, 3)
+            self.assertTrue(s.started)

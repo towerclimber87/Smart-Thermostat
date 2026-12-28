@@ -1,0 +1,60 @@
+IHA Smart Thermostat — 17.38
+December 28, 2026
+Base: 17.37 (supplied development ZIP)
+
+Photo Frame
+- Cap manual and automatic slideshow playback at 35% display brightness
+  instead of 50%. Keep a lower existing brightness and restore the previous
+  brightness/current automation target on exit.
+- If synced photos have not arrived, tapping the Photo Frame icon requests
+  another background sync rather than instructing the user to upload duplicate
+  photos. If sync is disabled, give the correct opt-in/upload instructions.
+- Features → Photo Frame now has Sync Now / Refresh Status. It shows the
+  current local photo count and the most recent peer-sync result.
+
+Photo library synchronization
+- Combine the existing House UDP discovery with resolved local-network
+  thermostat Avahi/mDNS advertisements. Deduplicate IPv4/port endpoints and
+  keep photo traffic on RFC1918 IPv4 addresses. Sync can operate without a
+  functional local SMB server.
+- Retry peer-busy HTTP 429 responses with short bounded backoff, distinguish
+  rejected requests from unavailable peers, and report synchronized peer
+  count and local photo count.
+- Preserve the existing opt-in switches, encryption, matching HA token or
+  optional shared-key requirement, 60-photo library, deletion history and
+  safe-update persistence. Do not automatically opt in another panel or
+  bypass authentication.
+
+Optional SMB network share
+- Reapply ownership/mode of the installer's sudoers file and recreate the
+  required runtime mount point on install; provision the optional Avahi
+  discovery utility independently of Samba packages.
+- Start the dedicated share without blocking on systemd's full transaction.
+  Retry failed/stopped units at a bounded interval and avoid reporting an old
+  service heartbeat as newly ready. Report known permission/missing-service
+  failures separately instead of one generic startup message.
+- If Avahi name publication cannot launch, keep a healthy authenticated
+  SMB share available using its IP address. Existing unrelated SMB services
+  are left unchanged. No PIN or shared-key values are logged or displayed.
+
+Deployment
+- Merge only the included files into the Development repository, commit/push,
+  then use Fetch Update on participating thermostats (including the photo
+  source). The normal updater preserves device-local data and runs the native
+  installer. No separate photo upload is required on a synced viewing panel.
+- On each participating panel enable Photo Frame and Sync photos across
+  thermostats and save. Network Photo Sharing (SMB) is only needed when that
+  panel should serve a Files/File Explorer share; it is not needed to view
+  photos uploaded elsewhere. Use the same HA token or same optional shared
+  sync key on all participants. Tap Sync Now / Refresh Status, allow time for
+  the initial copy, then tap Photo Frame.
+
+Validation
+- 181 tests discovered: 170 passed, 11 skipped by the existing suite.
+- New coverage includes mDNS filtering/deduplication, UDP discovery failure
+  recovery with SMB disabled, busy-peer retry, authorization of the local
+  sync trigger, empty-library tap, failed-service recovery, and 35% brightness
+  for manual/auto playback with restoration and a lower existing setting.
+- Installer shell syntax and Python syntax checks passed. Live Bedroom Nest
+  service logs and Raspberry Pi hardware were not available; exact cause of
+  its original systemctl startup failure still needs on-device confirmation.
