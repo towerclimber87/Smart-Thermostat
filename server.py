@@ -152,7 +152,7 @@ BABYSITTER_DURATION_MS = 24 * 60 * 60 * 1000
 ARRIVING_AWAY_BYPASS_MS = int(float(os.environ.get("SMART_THERMOSTAT_ARRIVING_BYPASS_MINUTES", "120") or "120") * 60000)
 MANUAL_RETURN_HOME_DURATION_MS = 6 * 60 * 60 * 1000
 INTIMACY_HOLD_TARGET_F = 66
-INTIMACY_HOLD_DURATION_MS = 6 * 60 * 60 * 1000
+INTIMACY_HOLD_DURATION_MS = 2 * 60 * 60 * 1000
 SYNC_ARM_DURATION_SECONDS = max(5.0, float(os.environ.get("SMART_THERMOSTAT_SYNC_ARM_SECONDS", "30") or "30"))
 CONFIG_WEB_PORTAL_TIMEOUT_SECONDS = max(60.0, float(os.environ.get("SMART_THERMOSTAT_CONFIG_PORTAL_TIMEOUT_SECONDS", "900") or "900"))
 MANUAL_HARDWARE_TIMEOUT_SECONDS = max(0.0, float(os.environ.get("SMART_THERMOSTAT_MANUAL_HARDWARE_TIMEOUT_SECONDS", "300") or "300"))
@@ -1420,13 +1420,13 @@ def _intimacy_restore_target(thermostat: dict) -> float:
 def _start_intimacy_hold(thermostat: dict, *, duration_ms: int | None = None) -> dict:
     now_ms = int(time.time() * 1000)
     duration = int(duration_ms or INTIMACY_HOLD_DURATION_MS)
-    duration = max(60_000, min(duration, 24 * 60 * 60 * 1000))
+    duration = max(60_000, min(duration, INTIMACY_HOLD_DURATION_MS))
     current = _merge_thermostat_state(thermostat)
     if not current.get("intimacyHoldEnabled", True):
         return current
     existing_hold = _normalize_intimacy_hold(current.get("intimacyHold"))
     if existing_hold.get("active"):
-        # Re-arming an already active (or just-expired) hold restarts the six-hour
+        # Re-arming an already active (or just-expired) hold restarts the two-hour
         # clock without losing the real comfort target saved by the first press.
         previous_target = existing_hold.get("previousTargetTemp")
         if previous_target is None:
@@ -8990,7 +8990,7 @@ def _handle_thermostat_update_locked(payload: dict) -> tuple[dict, dict, dict]:
             incoming.get("intimacyHoldDurationSeconds", incoming.get("intimacy_hold_duration_seconds")),
             INTIMACY_HOLD_DURATION_MS / 1000,
             60,
-            24 * 60 * 60,
+            INTIMACY_HOLD_DURATION_MS / 1000,
         )
         existing = _start_intimacy_hold(existing, duration_ms=int(duration_seconds * 1000))
         intimacy_action_applied = "on"
@@ -9164,7 +9164,8 @@ def _handle_thermostat_update_locked(payload: dict) -> tuple[dict, dict, dict]:
     }
     intimacy_target_text = f"{_intimacy_hold_target_f(existing):g}°F"
     if intimacy_action_applied == "on":
-        command_result["reason"] = f"Intimacy hold enabled at {intimacy_target_text} for six hours."
+        duration_text = "two hours" if duration_seconds == INTIMACY_HOLD_DURATION_MS / 1000 else f"{duration_seconds / 60:g} minutes"
+        command_result["reason"] = f"Intimacy hold enabled at {intimacy_target_text} for {duration_text}."
     elif intimacy_action_applied == "off":
         command_result["reason"] = "Intimacy hold disabled; normal thermostat behavior resumed."
     elif intimacy_action_applied == "blocked":

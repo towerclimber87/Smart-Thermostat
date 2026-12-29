@@ -164,9 +164,9 @@ SECTIONS = {
         "Saved settings remain, and other panels controlling the same media player may still enforce their own Volume Lock."
     ),
     "Intimacy Hold": (
-        "Intimacy Hold", "Set the six-hour two-person temperature hold.",
+        "Intimacy Hold", "Set the two-hour two-person temperature hold.",
         "Enable the two-person button and select its target temperature. While the hold is active, it "
-        "overrides schedules, Away/Arriving and manual setpoint changes for six hours unless ended early."
+        "overrides schedules, Away/Arriving and manual setpoint changes for two hours unless ended early."
     ),
     "Person Tracking": (
         "Person Tracking", "Choose people shown on the thermostat's main screen.",
@@ -227,7 +227,7 @@ CONTROLS = {
     "unitName": ("Thermostat name", SECTIONS["Thermostat Unit"][2]),
     "jarvisAnnouncementVolumePercent": ("Announcement volume", "The percentage volume used for JARVIS announcements."),
     "jarvisResponseHoldSeconds": ("Response display time", "How many seconds the JARVIS response remains visible on the screen."),
-    "intimacyHoldTargetTemp": ("Intimacy hold temperature", "The target temperature used while the enabled six-hour hold is active."),
+    "intimacyHoldTargetTemp": ("Intimacy hold temperature", "The target temperature used while the enabled two-hour hold is active."),
 }
 
 

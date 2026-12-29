@@ -187,6 +187,9 @@ def clamp(n, low, high):
     return max(low, min(high, n))
 
 
+INTIMACY_HOLD_DURATION_SECONDS = 2 * 60 * 60
+
+
 def intimacy_hold_enabled(thermostat: dict | None) -> bool:
     """Keep the feature enabled for installations without the new setting."""
     t = thermostat if isinstance(thermostat, dict) else {}
@@ -2146,14 +2149,14 @@ class SyncButton(QAbstractButton):
 
 
 class IntimacyHoldButton(QAbstractButton):
-    """Small six-hour configurable comfort override beside Fan and Sleep."""
+    """Small two-hour configurable comfort override beside Fan and Sleep."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(54, 54)
         self._target_temp = 66
-        self.setToolTip("Intimacy hold: 66°F for 6 hours")
+        self.setToolTip("Intimacy hold: 66°F for 2 hours")
         self._active = False
         self._remaining = 0
 
@@ -2162,7 +2165,7 @@ class IntimacyHoldButton(QAbstractButton):
             self._target_temp = int(clamp(round(float(target_temp)), 40, 100))
         except (TypeError, ValueError):
             self._target_temp = 66
-        self.setToolTip(f"Intimacy hold: {self._target_temp}°F for 6 hours")
+        self.setToolTip(f"Intimacy hold: {self._target_temp}°F for 2 hours")
 
     def setActive(self, active: bool, remaining: int = 0):
         self._active = bool(active)
@@ -7978,19 +7981,22 @@ class ThermostatScreen(Page):
         self.sync_control = sync_button
 
     def _fan_bar(self):
-        # Compact floating fan status pill. Tap it for available fan modes.
-        lay = QHBoxLayout()
+        # Stack the caption above the status pill to keep it visible even
+        # when the gallery shortcuts require the narrower fan control.
+        lay = QVBoxLayout()
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(6)
-        label = QLabel("FAN")
+        lay.setSpacing(2)
+        label = QLabel("Fan")
         self.fan_caption = label
-        label.setFont(font(8, QFont.Black, 15))
-        label.setStyleSheet("color:#9ca6bb; background:transparent; border:0;")
+        label.setFont(font(8, QFont.Bold, 10))
+        label.setStyleSheet("color:#bac8db; background:transparent; border:0;")
+        label.setAlignment(Qt.AlignCenter)
         self.fan_status_button = RoundButton("Auto", active=False, min_h=38)
         self.fan_status_button.setFixedSize(86, 38)
+        self.fan_status_button.setAccessibleName("Fan mode")
         self.fan_status_button.clicked.connect(self.show_fan_menu)
-        lay.addWidget(label)
-        lay.addWidget(self.fan_status_button)
+        lay.addWidget(label, 0, Qt.AlignHCenter)
+        lay.addWidget(self.fan_status_button, 0, Qt.AlignHCenter)
         return lay
 
     def cooling_is_active(self, t: dict | None = None) -> bool:
@@ -19095,7 +19101,7 @@ class SettingsDialog(QDialog):
         self.photo_frame_persistent = PersistentGalleryToggle()
         self.photo_frame_gallery.valueChanged.connect(self.photo_frame_persistent.set_gallery)
         photo.layout().addWidget(self.photo_frame_persistent)
-        persistent_hint = QLabel("Tap the gallery for climate or audio controls. It returns after 30 seconds without touch. Persistent mode ignores the total slideshow duration.")
+        persistent_hint = QLabel("With Persistent enabled, either gallery shortcut stays open. Tap the center for climate or audio controls; your selected persistent gallery resumes after 30 seconds without touch.")
         persistent_hint.setWordWrap(True)
         persistent_hint.setStyleSheet("color:#acc2d8; background:transparent; border:0;")
         photo.layout().addWidget(persistent_hint)
@@ -19425,7 +19431,7 @@ class SettingsDialog(QDialog):
         self.update_house_sync_widgets()
 
         intimacy = self.add_section("Intimacy Hold", 4, 1, 1, 2)
-        intimacy_note = QLabel("Set the temperature used by the two-person button on the main thermostat screen. The hold remains active for six hours unless you turn it off early.")
+        intimacy_note = QLabel("Set the temperature used by the two-person button on the main thermostat screen. The hold remains active for two hours unless you turn it off early.")
         intimacy_note.setWordWrap(True)
         intimacy_note.setFont(font(8, QFont.Bold))
         intimacy_note.setStyleSheet("color:#9fb0c8; background:transparent; border:0;")
@@ -20979,6 +20985,7 @@ class MainWindow(Background):
         self.photo_frame_overlay.playbackEnded.connect(self.finish_photo_frame_playback)
         self._photo_frame_auto_sleep = False
         self._photo_frame_persistent = False
+        self._photo_frame_manual_override = False
         self._persistent_gallery_retry_at = 0.0
         self._photo_snapshot = {"settings": dict(DEFAULT_SETTINGS), "photos": [], "revision": ""}
         self.sleep_button.clicked.connect(lambda: self.enter_display_sleep(manual=True))
@@ -21358,7 +21365,8 @@ class MainWindow(Background):
                 self.close_photo_frame()
             elif (getattr(self, "_photo_frame_persistent", False) and
                   (not data["settings"]["persistentGallery"] or
-                   self._active_gallery != data["settings"]["autoSleepGallery"])):
+                   (not getattr(self, "_photo_frame_manual_override", False) and
+                    self._active_gallery != data["settings"]["autoSleepGallery"]))):
                 self.close_photo_frame()
             elif (getattr(self, "_photo_frame_auto_sleep", False)
                   and not data["settings"]["replaceAutoSleep"]):
@@ -21387,7 +21395,12 @@ class MainWindow(Background):
             return False
         if automatic or persistent:
             gallery = settings["autoSleepGallery"]
-        persistent = settings["persistentGallery"] and gallery == settings["autoSleepGallery"]
+        # In persistent mode an explicit shortcut selects a temporary
+        # continuous gallery, even when it differs from the idle preference.
+        # The configured autoSleepGallery is never changed by a shortcut.
+        manual_override = (not automatic and not persistent and settings["persistentGallery"]
+                           and gallery != settings["autoSleepGallery"])
+        persistent = settings["persistentGallery"] and (gallery == settings["autoSleepGallery"] or manual_override)
         snapshot = self._artwork_snapshot if gallery == "artwork" else self._photo_snapshot
         if not snapshot["photos"]:
             if not automatic:
@@ -21414,6 +21427,7 @@ class MainWindow(Background):
                 self.toast.show_message("No readable photos. Check the photo library.")
             return False
         self._photo_frame_persistent = persistent
+        self._photo_frame_manual_override = manual_override
         self._photo_frame_auto_sleep = bool(automatic and not persistent)
         self._photo_frame_previous_brightness = int(getattr(self,"_screen_brightness_pct",SCREEN_BRIGHTNESS_DEFAULT_PERCENT))
         if self._photo_frame_previous_brightness > PHOTO_FRAME_BRIGHTNESS_CAP:
@@ -21505,6 +21519,7 @@ class MainWindow(Background):
         self.photo_frame_overlay.stop()
         self._photo_frame_auto_sleep = False
         self._photo_frame_persistent = False
+        self._photo_frame_manual_override = False
         previous = getattr(self,"_photo_frame_previous_brightness",None)
         self._photo_frame_previous_brightness = None
         target = getattr(self,"_screen_brightness_automation_target",None)
@@ -21567,7 +21582,6 @@ class MainWindow(Background):
                     if page.fan_lay.contentsMargins().right() != right:
                         page.fan_lay.setContentsMargins(0, 0, right, 0)
                     compact_photo_controls = photo_enabled and (show_art or self.width() < 1200 or (not page.mode_buttons["babysitter"].isHidden() and self.width() < 1400))
-                    page.fan_caption.setVisible(not compact_photo_controls)
                     fan_width = 54 if compact_photo_controls else 86
                     if page.fan_status_button.width() != fan_width:
                         page.fan_status_button.setFixedWidth(fan_width)
@@ -21830,16 +21844,16 @@ class MainWindow(Background):
         hold_target = intimacy_hold_target_f(thermostat)
 
         if turning_on:
-            self._intimacy_optimistic_until = time.monotonic() + (6 * 60 * 60)
+            self._intimacy_optimistic_until = time.monotonic() + INTIMACY_HOLD_DURATION_SECONDS
             thermostat["targetTemp"] = hold_target
             thermostat["intimacyHold"] = {
                 "active": True,
                 "startedAt": now_ms,
-                "expiresAt": now_ms + (6 * 60 * 60 * 1000),
+                "expiresAt": now_ms + INTIMACY_HOLD_DURATION_SECONDS * 1000,
                 "targetTemp": hold_target,
             }
             self.intimacy_button.setTargetTemp(hold_target)
-            self.intimacy_button.setActive(True, 6 * 60 * 60)
+            self.intimacy_button.setActive(True, INTIMACY_HOLD_DURATION_SECONDS)
             self.header.update_values(thermostat.get("currentTemp"), hold_target)
             self.sync_visible_page("Thermostat")
         else:
@@ -21858,7 +21872,7 @@ class MainWindow(Background):
                 return
             target_text = intimacy_hold_target_text(self.s.thermostat if isinstance(self.s.thermostat, dict) else thermostat)
             self.toast.show_message(
-                f"{target_text} hold on for 6 hours" if turning_on else f"{target_text} hold off — normal schedule resumed",
+                f"{target_text} hold on for 2 hours" if turning_on else f"{target_text} hold off — normal schedule resumed",
                 2600,
             )
 
@@ -21872,7 +21886,7 @@ class MainWindow(Background):
             "intimacy-hold-on" if turning_on else "intimacy-hold-off",
             lambda: self.s.api.thermostat_update({
                 "intimacyHoldAction": "on" if turning_on else "off",
-                "intimacyHoldDurationSeconds": 6 * 60 * 60,
+                "intimacyHoldDurationSeconds": INTIMACY_HOLD_DURATION_SECONDS,
                 "commandSource": "touchscreen",
             }),
             done,

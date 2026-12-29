@@ -1,0 +1,35 @@
+IHA Smart Thermostat 17.56
+December 29, 2026
+Base: 17.55 (426ac451670d62f0e08e6ae3fcaa92e458eed02f)
+
+Intimacy Hold
+- New holds last two hours (7,200 seconds) in both the touchscreen and backend.
+- Legacy client requests for six hours are capped at two hours; shorter explicit
+  API durations remain valid. Existing in-progress holds keep their saved
+  expiration until stopped or expired. Manual Return Home is unchanged.
+- Countdown, toast, tooltips and Settings help reflect the new duration.
+
+Thermostat screen
+- Place a centered "Fan" caption directly above the existing On/Off/Auto
+  dropdown, including compact layouts with Photo and Artwork shortcuts.
+- Existing fan selection and cooling protection behavior is unchanged.
+
+Persistent gallery
+- With Persistent Photo/Artwork enabled, tapping either manual gallery shortcut
+  starts continuous playback, ignoring the finite slideshow duration.
+- The manually chosen gallery stays visible without modifying the configured
+  persistent gallery. Exiting to controls restarts the existing 30-second
+  inactivity timer; it then opens the configured persistent gallery.
+- With Persistent disabled, existing finite-duration manual and automatic
+  playback behavior is unchanged.
+- Manual/HA sleep, safety, alarms, locks, thermal protection and camera/JARVIS
+  priority remain in place. Existing sync and brightness behavior is retained.
+
+Validation
+- Full hardware-free unittest suite: 270 tests, 259 passed, 11 Excel tests
+  skipped because openpyxl is unavailable in the system Python; no failures.
+- Final native glass UI suite: all 11 passed, including the actual Intimacy
+  button's optimistic countdown and API request.
+- Gallery tests exercise the fan caption at compact widths, manual override
+  in both directions, finite-duration suppression, and 30-second idle return.
+- Real Raspberry Pi touchscreen and HVAC hardware have not been tested.

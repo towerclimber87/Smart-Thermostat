@@ -42,6 +42,32 @@ class IntimacyFeatureTests(unittest.TestCase):
         with patch.object(server, "_read_panel_config_record", return_value={"config": {}}):
             self.assertIs(server._config_settings_current()["intimacyHoldEnabled"], False)
 
+    def test_new_hold_is_two_hours_and_expires_normally(self):
+        start = 1_800_000_000
+        with patch.object(server.time, "time", return_value=start):
+            result = self.command(intimacyHoldAction="on")
+        self.assertTrue(result["accepted"])
+        self.assertIn("two hours", result["reason"])
+        self.assertEqual(self.state["intimacyHold"]["expiresAt"] -
+                         self.state["intimacyHold"]["startedAt"], 7_200_000)
+        with patch.object(server.time, "time", return_value=start + 7199):
+            self.assertTrue(server._apply_intimacy_hold_runtime(self.state)[1])
+        with patch.object(server.time, "time", return_value=start + 7200):
+            restored, active, changed = server._apply_intimacy_hold_runtime(self.state)
+        self.assertFalse(active)
+        self.assertTrue(changed)
+        self.assertEqual(restored["targetTemp"], 74)
+        self.assertFalse(restored["intimacyHold"]["active"])
+
+    def test_old_client_cannot_request_six_hour_hold(self):
+        self.assertTrue(self.command(intimacyHoldAction="on", intimacyHoldDurationSeconds=21600)["accepted"])
+        hold = self.state["intimacyHold"]
+        self.assertEqual(hold["expiresAt"] - hold["startedAt"], 7_200_000)
+        # Existing clients may still request a shorter custom hold.
+        self.assertTrue(self.command(intimacyHoldAction="on", intimacyHoldDurationSeconds=900)["accepted"])
+        hold = self.state["intimacyHold"]
+        self.assertEqual(hold["expiresAt"] - hold["startedAt"], 900_000)
+
     def test_disabling_active_hold_restores_comfort_and_allows_setpoint(self):
         self.assertTrue(self.command(intimacyHoldAction="on")["accepted"])
         self.assertTrue(server._intimacy_hold_is_active(self.state))

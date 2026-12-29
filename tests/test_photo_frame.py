@@ -487,6 +487,13 @@ class PhotoUiTests(unittest.TestCase):
                     self.assertLess(right(window.intimacy_button),left(window.sleep_button))
                     self.assertLess(right(window.pages["Thermostat"].fan_status_button),left(window.intimacy_button))
                     self.assertLess(right(window.pages["Thermostat"].mode_rail),left(window.pages["Thermostat"].fan_status_button))
+                    page = window.pages["Thermostat"]
+                    self.assertTrue(page.fan_caption.isVisible())
+                    self.assertEqual(page.fan_caption.text(), "Fan")
+                    self.assertLess(page.fan_caption.mapTo(window, page.fan_caption.rect().bottomLeft()).y(),
+                                    page.fan_status_button.mapTo(window, QPoint(0, 0)).y())
+                    self.assertLessEqual(abs(page.fan_caption.mapTo(window, page.fan_caption.rect().center()).x() -
+                                             page.fan_status_button.mapTo(window, page.fan_status_button.rect().center()).x()), 2)
                 import time
                 window.s.thermostat["presenceHomeOverride"]={"active":True,"reason":"babysitter","expiresAt":int(time.time()*1000)+60000}
                 window.sync_visible_page("Thermostat")
@@ -721,6 +728,41 @@ class PhotoUiTests(unittest.TestCase):
                 window.check_display_sleep_idle()
                 self.assertTrue(window.photo_frame_active())
                 self.assertEqual(window._active_gallery,"photos")
+                # Exit to the controls, explicitly select the alternate
+                # gallery, and wait far beyond the idle/duration timers.
+                # Refresh and idle ticks must never switch it to Photos.
+                for preferred, alternate in (("photos", "artwork"), ("artwork", "photos")):
+                    with patch.object(window,"audio_page_is_music_playing",return_value=False):
+                        window.photo_frame_overlay.click()
+                    settings(enabled=True,persistentGallery=True,autoSleepGallery=preferred,durationMinutes=1)
+                    shortcut = window.artwork_button if alternate == "artwork" else window.photo_frame_button
+                    shortcut.click()
+                    self.assertTrue(window.photo_frame_active())
+                    self.assertTrue(window._photo_frame_persistent)
+                    self.assertTrue(window._photo_frame_manual_override)
+                    self.assertEqual(window._active_gallery, alternate)
+                    self.assertFalse(window.photo_frame_overlay._duration_timer.isActive())
+                    self.assertEqual(store.snapshot()["settings"]["autoSleepGallery"], preferred)
+                    image_id = window.photo_frame_overlay._previous
+                    window._last_user_activity_at = time.monotonic()-120
+                    window.refresh_photo_frame()
+                    window.check_display_sleep_idle()
+                    window.photo_frame_overlay._duration_timer.timeout.emit()
+                    self.assertTrue(window.photo_frame_active())
+                    self.assertEqual(window._active_gallery, alternate)
+                    self.assertEqual(window.photo_frame_overlay._previous, image_id)
+                    with patch.object(window,"audio_page_is_music_playing",return_value=False):
+                        window.photo_frame_overlay.click()
+                    self.assertFalse(window._photo_frame_manual_override)
+                    self.assertFalse(window.photo_frame_active())
+                    window._last_user_activity_at = time.monotonic()-29
+                    window.check_display_sleep_idle()
+                    self.assertFalse(window.photo_frame_active())
+                    window._last_user_activity_at = time.monotonic()-31
+                    window.check_display_sleep_idle()
+                    self.assertTrue(window.photo_frame_active())
+                    self.assertFalse(window._photo_frame_manual_override)
+                    self.assertEqual(window._active_gallery, preferred)
                 window.enter_display_sleep(manual=True)
                 window._last_user_activity_at=time.monotonic()-31
                 window.check_display_sleep_idle()

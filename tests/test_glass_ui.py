@@ -286,6 +286,22 @@ class GlassUiTests(unittest.TestCase):
                 self.assertLess(right(page.fan_status_button), left(window.intimacy_button))
                 self.assertLess(right(window.intimacy_button), left(window.sleep_button))
                 self.assertLessEqual(abs(center_y(window.intimacy_button) - center_y(window.sleep_button)), 5)
+                # The real button immediately displays and submits two hours.
+                prior = dict(window.s.thermostat)
+                with patch.object(window,"run_async") as submit:
+                    window.intimacy_button.click()
+                    hold = window.s.thermostat["intimacyHold"]
+                    self.assertEqual(hold["expiresAt"] - hold["startedAt"], 7200000)
+                    self.assertEqual(window.intimacy_button._remaining, 7200)
+                    self.assertIn("2 hours", window.intimacy_button.toolTip())
+                    self.assertEqual(submit.call_args.args[0], "intimacy-hold-on")
+                    with patch.object(window.s.api,"thermostat_update") as send:
+                        submit.call_args.args[1]()
+                        self.assertEqual(send.call_args.args[0]["intimacyHoldDurationSeconds"], 7200)
+                window._intimacy_toggle_running = False
+                window._intimacy_optimistic_until = 0
+                window.s.thermostat = prior
+                window.sync_visible_page("Thermostat")
                 self.assertTrue(page.mode_buttons["cool"].property("quietSelected"))
                 self.assertIs(page.mode_rail.active_button(), page.mode_buttons["cool"])
                 # Confirm that real backend snapshots drive the arch, including
