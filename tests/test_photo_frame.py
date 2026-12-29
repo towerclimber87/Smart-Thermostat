@@ -154,7 +154,9 @@ class PhotoStorageTests(unittest.TestCase):
             self.assertEqual(self.store.snapshot()["photos"],[])
 
     def test_web_gallery_upload_delete(self):
-        attrs={"_CONFIG_WEB_PORTAL_ENABLED_UNTIL":0.0,"_CONFIG_WEB_PORTAL_STARTED_AT":0.0,
+        from threading import Event
+        wake = Event()
+        attrs={"_PHOTO_SYNC_WAKE":wake,"_CONFIG_WEB_PORTAL_ENABLED_UNTIL":0.0,"_CONFIG_WEB_PORTAL_STARTED_AT":0.0,
                "_CONFIG_WEB_PORTAL_LAST_ACTIVITY_AT":0.0,"_CONFIG_WEB_PORTAL_TOKEN":"","_PHOTO_STORE":self.store}
         self.store.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True))
         with patch.multiple(server,**attrs):
@@ -171,6 +173,8 @@ class PhotoStorageTests(unittest.TestCase):
             record=json.loads(h.wfile.getvalue())
             self.assertFalse(record["photos"])
             self.assertEqual(record["artwork"][0]["name"],"Painting.jpg")
+            self.assertTrue(wake.is_set())
+            wake.clear()
             h=handler(token,payload={"gallery":"artwork","id":record["artwork"][0]["id"]})
             server._web_mirror_post(h,"/api/web-mirror/photo-frame/delete")
             h.send_response.assert_called_once_with(200)

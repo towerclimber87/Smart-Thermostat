@@ -174,7 +174,7 @@ peers whose update start could not be confirmed. A launch
 acknowledgement is not a guarantee that installation has finished successfully.
 Each panel retains its own update checks, configuration, and rollback safeguards.
 
-## Photo Frame (17.54)
+## Photo Frame (17.55)
 
 Photo Frame is optional. In **Comfort Setup → Features → Photo Frame**, check
 **Enable Frame** and save. The modern Photos button appears to the right of the sleep
@@ -281,7 +281,7 @@ failed services and the installer repairs its own sudoers file permissions. Vers
 If name publication is unavailable, an otherwise healthy share remains usable
 by its displayed IP address. Sync is independent of Samba.
 
-### Synchronize photos (17.47)
+### Synchronize photos (17.55)
 
 Photo sync is entirely independent of Home Assistant and SMB. Enable Photo
 Frame and **Sync galleries** on each participating panel and
@@ -294,10 +294,14 @@ but no longer used. Photos and tombstones remain intact. The protocol assumes
 a trusted private LAN, not hostile-network password-authenticated pairing;
 PINs and photos are never sent in plaintext peer requests. Kid Mode retains
 the enabled Photo Frame shortcut.
-The sync process checks peers about every 30 seconds and on local web edits.
-It uses both House discovery and the existing Avahi/mDNS thermostat advertisements;
-busy peers are retried. Shared-folder changes are picked up by the same peer sync;
-a large initial library may take longer. A viewing-only panel does not need
+The sync process checks peers about every 30 seconds and wakes immediately on
+local web uploads or shortly after successful SMB imports (a one-second RAM-only
+marker check). On 17.55 and newer peers, the uploading panel sends missing photos
+and artwork directly through the existing encrypted peer session, without waiting
+for the recipient to poll. Older peers continue to pull normally. It uses both
+House discovery and the existing Avahi/mDNS thermostat advertisements; busy or
+offline peers are retried. A large initial library may take longer. No additional
+persistent sync queue or repeated image writes are required. A viewing-only panel does not need
 Network Photo Sharing (SMB) enabled. If its library is empty, tapping Photo Frame
 requests another sync instead of instructing you to upload copies on that panel.
 Use **Sync Now / Refresh Status** under Features → Photo Frame to request a check

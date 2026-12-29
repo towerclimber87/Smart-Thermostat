@@ -86,6 +86,45 @@ class AutomaticPhotoTests(unittest.TestCase):
         self.client = self.peers[local]["host"]
         return photo_sync.sync_peer_automatic(self.stores[local], self.peers[remote], pin or self.pins[local])
 
+    def test_source_upload_pushes_to_all_online_displays(self):
+        source = self.stores[0]
+        photo = source.add("new-family.jpg", jpeg(80,60))["photos"][0]
+        art = source.artwork.add("new-wall-art.jpg", jpeg(80,60,"blue"))["photos"][0]
+        # Only the source initiates the exchange: recipients do not poll.
+        for i in (1,2):
+            self.assertEqual(self.pull(0,i),"Synced")
+            peer = self.stores[i]
+            self.assertEqual(peer.snapshot()["photos"],[photo])
+            self.assertEqual(peer.artwork.snapshot()["photos"],[art])
+            self.assertEqual(peer.path_for(photo["id"]).read_bytes(),source.path_for(photo["id"]).read_bytes())
+            self.assertEqual(peer.artwork.path_for(art["id"]).read_bytes(),source.artwork.path_for(art["id"]).read_bytes())
+        # Idle passes never rewrite images or the receiver manifest.
+        before = self.stores[1].manifest.stat().st_mtime_ns
+        self.assertEqual(self.pull(0,1),"Synced")
+        self.assertEqual(before,self.stores[1].manifest.stat().st_mtime_ns)
+        # A receiver that was offline is picked up by the regular retry.
+        new = source.add("after-offline.jpg",jpeg(80,60,"green"))["photos"][-1]
+        self.assertEqual(self.pull(0,1),"Synced")
+        self.assertNotIn(new,self.stores[2].snapshot()["photos"])
+        self.assertEqual(self.pull(0,2),"Synced")
+        self.assertIn(new,self.stores[2].snapshot()["photos"])
+        self.stores[2].remove(new["id"])
+        self.assertEqual(self.pull(0,2),"Synced")
+        self.assertNotIn(new,self.stores[2].snapshot()["photos"])
+        self.assertNotIn(new,source.snapshot()["photos"])
+
+    def test_push_rejects_wrong_pin_and_disabled_receiver(self):
+        self.stores[0].add("private.jpg",jpeg(80,60))
+        with self.assertRaises(error.HTTPError) as denied:
+            self.pull(0,1,"9999")
+        self.assertEqual(denied.exception.code,403)
+        self.assertFalse(self.stores[1].snapshot()["photos"])
+        self.stores[1].save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True,syncEnabled=False))
+        with self.assertRaises(error.HTTPError) as disabled:
+            self.pull(0,1)
+        self.assertEqual(disabled.exception.code,409)
+        self.assertFalse(self.stores[1].snapshot()["photos"])
+
     def test_automatic_three_panel_merge_and_offline_deletions(self):
         self.stores[0].add("family.jpg", jpeg(80,60))
         self.assertEqual(self.pull(1,0), "Synced")

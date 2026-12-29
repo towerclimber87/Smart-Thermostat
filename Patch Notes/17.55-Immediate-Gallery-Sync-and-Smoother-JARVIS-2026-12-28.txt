@@ -1,0 +1,7 @@
+Smart Thermostat 17.55 — Immediate Gallery Sync / Smooth JARVIS
+- Source panel now sends missing photos and artwork to compatible enabled peers during its existing encrypted sync pass, in addition to pulling.
+- Web uploads wake the coordinator; successful Samba imports signal via RAM-only markers checked at one-second intervals. Regular 30-second discovery/retry remains available for offline or busy peers.
+- Older peers retain pull-only compatibility; update all displays to 17.55 for immediate direct delivery.
+- Existing Settings PIN, LAN restrictions, authenticated encryption, opt-in, gallery separation, image limits and tombstones are retained. Unchanged photos are not rewritten.
+- JARVIS targets ~30 FPS using a precise timer, interpolated motion, softer speech-driven peaks, cached static background, lower initial particle density and adaptive detail. Camera priority, voice playback and gallery restoration are unchanged.
+- Rendering performance was measured offscreen, not on the Raspberry Pi.

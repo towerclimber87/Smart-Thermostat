@@ -24,7 +24,7 @@ IN_Q_OVERFLOW=0x00004000
 EXTENSIONS={".jpg",".jpeg",".png",".webp"}
 
 
-def import_file(store, inbox, name):
+def import_file(store, inbox, name, *, status=None):
     if Path(name).name != name or name.startswith(".") or Path(name).suffix.lower() not in EXTENSIONS:
         return "Unsupported file; use JPEG, PNG or WebP: " + safe_name(name), False
     path=inbox/name
@@ -42,6 +42,8 @@ def import_file(store, inbox, name):
         if (current.st_ino,current.st_mtime_ns,current.st_size)!=(before.st_ino,before.st_mtime_ns,before.st_size):
             return "File changed before import: "+safe_name(name),False
         store.add(name,raw,original_file=True)
+        if status is not None:
+            signal_gallery_change(status)
         # Only remove the uploaded original after the atomic library commit and
         # only if it is still the same file. Never remove unsupported originals.
         current=path.lstat()
@@ -234,6 +236,15 @@ class PhotoMirror:
         return True
 
 
+def signal_gallery_change(status):
+    # Existing service runtime directory is RAM-backed. A separate marker
+    # survives later status/error messages; no SD writes are added.
+    try:
+        atomic_runtime(status.with_suffix(".changed"), {"change": uuid.uuid4().hex})
+    except OSError:
+        pass  # regular synchronization still retries
+
+
 def run(store,inbox,status):
     libc=ctypes.CDLL(None,use_errno=True)
     fd=libc.inotify_init1(os.O_NONBLOCK|os.O_CLOEXEC)
@@ -279,7 +290,7 @@ def run(store,inbox,status):
                 del pending[name]
                 if name in mirror.entries or not (inbox/name).exists():
                     continue
-                message,_=import_file(store,inbox,name)
+                message,_=import_file(store,inbox,name,status=status)
                 atomic_runtime(status,{"message":message},0o644)
                 break
             try:

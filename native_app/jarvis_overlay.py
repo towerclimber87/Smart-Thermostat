@@ -8,7 +8,7 @@ import time
 from bisect import bisect_right
 
 from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer
-from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QRadialGradient, QPolygonF
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QRadialGradient, QPolygonF, QPixmap
 from PyQt5.QtWidgets import QWidget
 
 
@@ -124,7 +124,10 @@ class AssistantOverlay(QWidget):
     downloaded, decoded, or written to disk during a session.
     """
 
-    PARTICLES = 12000
+    # Start at a realistic Raspberry Pi budget rather than freezing while
+    # the original 12k-particle renderer gradually reduces its detail.
+    PARTICLES = 4500
+    FRAME_INTERVAL_MS = 33
     MOTION_STEP = 1.0 / 30.0
 
     def __init__(self, parent=None):
@@ -153,13 +156,16 @@ class AssistantOverlay(QWidget):
         self._motion_accumulator = 0.0
         self._last_motion_tick = time.monotonic()
         self._particles, self._stars = self._make_cloud()
-        self._detail_levels = (self.PARTICLES, 9000, 6400, 4500)
+        self._detail_levels = (self.PARTICLES, 3200, 2200, 1500)
         self._detail_index = 0
         self._slow_frames = 0
         self._visible_particles = self._particles
         self._pens = self._make_pens()
+        self._background = QPixmap()
+        self._previous_motion = (self.phase, self._flow, self._energy, tuple(self._delayed_energy))
         self.animation = QTimer(self)
-        self.animation.setInterval(60)
+        self.animation.setTimerType(Qt.PreciseTimer)
+        self.animation.setInterval(self.FRAME_INTERVAL_MS)
         self.animation.timeout.connect(self.advance_animation)
         self.hide()
 
@@ -257,7 +263,7 @@ class AssistantOverlay(QWidget):
                 for shine in range(3):
                     alpha=min(250,(92,154,211)[depth] + (0,22,39)[shine])
                     pen=QPen(QColor(r,g,b,alpha))
-                    pen.setWidthF((1.30,1.80,2.45)[shine])
+                    pen.setWidthF((1.45,1.95,2.55)[shine])
                     pen.setCapStyle(Qt.RoundCap)
                     pens.append(pen)
         return pens
@@ -269,6 +275,7 @@ class AssistantOverlay(QWidget):
         if not self.animation.isActive():
             self._last_motion_tick = time.monotonic()
             self._motion_accumulator = 0.0
+            self._previous_motion = (self.phase, self._flow, self._energy, tuple(self._delayed_energy))
             self.animation.start()
 
     def _reset_motion(self):
@@ -276,6 +283,7 @@ class AssistantOverlay(QWidget):
         self._delayed_energy = [0.0] * 10
         self._motion_accumulator = 0.0
         self._last_motion_tick = time.monotonic()
+        self._previous_motion = (self.phase, self._flow, self._energy, tuple(self._delayed_energy))
 
     def set_status(self, payload: object) -> bool:
         data = payload if isinstance(payload, dict) else {}
@@ -367,6 +375,7 @@ class AssistantOverlay(QWidget):
     def hideEvent(self, event):
         self.animation.stop()
         self._reset_motion()
+        self._background = QPixmap()  # no full-screen cache while not visible
         super().hideEvent(event)
 
     def advance_animation(self):
@@ -377,7 +386,7 @@ class AssistantOverlay(QWidget):
         self.update()
 
     def _advance_motion(self, elapsed):
-        """Update the approved 30 Hz motion dynamics at the original 60 ms UI tick."""
+        """Advance the 30 Hz wave model; interpolate between updates when painting."""
         if not self.is_active():
             return
         elapsed = max(0.0, float(elapsed))
@@ -386,18 +395,29 @@ class AssistantOverlay(QWidget):
         # After a stall don't spend a large amount of time replaying old frames;
         # the speech timeline still advances. The 300 ms wave uses virtual
         # 30 Hz motion steps irrespective of the number of Qt paints.
-        self._motion_accumulator += min(elapsed, 0.24)
+        self._motion_accumulator += min(elapsed, 0.10)
         step = self.MOTION_STEP
         while self._motion_accumulator + 1e-9 >= step:
             self._motion_accumulator = max(0.0, self._motion_accumulator - step)
+            self._previous_motion = (self.phase, self._flow, self._energy, tuple(self._delayed_energy))
             target = 0.0
             if self._speech_active and self._speech_envelope is not None:
                 target = self._speech_envelope.level_at(
                     max(0.0, self._speech_elapsed - self._motion_accumulator))
-            self._energy += (target - self._energy) * (0.78 if target > self._energy else 0.30)
+            self._energy += (target - self._energy) * (0.55 if target > self._energy else 0.26)
             self._delayed_energy = [self._energy] + self._delayed_energy[:-1]
             self.phase = (self.phase + 0.028 + 0.028 * self._energy) % (math.pi * 400.0)
             self._flow = (self._flow + 0.12 + 0.20 * self._energy) % math.tau
+
+    def _visual_motion(self):
+        """Interpolate one step behind the simulation, avoiding 0/2-step hops."""
+        old_phase, old_flow, old_energy, old_history = self._previous_motion
+        fraction = clamp(self._motion_accumulator / self.MOTION_STEP, 0.0, 1.0)
+        phase = old_phase + ((self.phase-old_phase) % (math.pi*400.0))*fraction
+        flow = old_flow + ((self._flow-old_flow) % math.tau)*fraction
+        energy = old_energy + (self._energy-old_energy)*fraction
+        history = [a+(b-a)*fraction for a,b in zip(old_history,self._delayed_energy)]
+        return phase, flow, energy, history
 
     def mousePressEvent(self, event):
         event.accept()
@@ -405,7 +425,7 @@ class AssistantOverlay(QWidget):
     def touchEvent(self, event):
         event.accept()
 
-    def _draw_cloud(self, p, cx, cy, radius, phase, energy):
+    def _draw_cloud(self, p, cx, cy, radius, phase, flow, energy, history):
         # Voice-like peaks drive a spring-like outward
         # expansion; a delayed wave travels toward the tips of the plumes.
         yaw=phase*0.31
@@ -416,8 +436,7 @@ class AssistantOverlay(QWidget):
         cc,sc=math.cos(bank),math.sin(bank)
         a=math.sin(phase*2.25)
         b=math.cos(phase*1.65)
-        fs,fc=math.sin(self._flow),math.cos(self._flow)
-        history=self._delayed_energy
+        fs,fc=math.sin(flow),math.cos(flow)
         scale=radius*(0.73+energy*0.125+0.016*math.sin(phase*1.1))
         limit=radius*0.975
         limit2=limit*limit
@@ -462,17 +481,36 @@ class AssistantOverlay(QWidget):
                         p.drawPoints(QPolygonF(batches[idx]))
 
     def _record_render_duration(self, seconds):
-        # The stock wall-panel tick is 60 ms. Leave time for other Qt events
-        # and reduce fidelity only after sustained rendering pressure. Keep
-        # the reduced tier for this process rather than visibly oscillating.
-        if seconds > 0.044:
+        # A 33 ms frame must leave headroom for the rest of the UI. Reduce
+        # detail after sustained pressure, never oscillate between tiers.
+        if seconds > 0.022:
             self._slow_frames += 1
         else:
             self._slow_frames = max(0, self._slow_frames - 1)
-        if self._slow_frames >= 6 and self._detail_index < len(self._detail_levels) - 1:
+        if self._slow_frames >= 4 and self._detail_index < len(self._detail_levels) - 1:
             self._detail_index += 1
             self._visible_particles = self._particles[:self._detail_levels[self._detail_index]]
             self._slow_frames = 0
+
+    def _background_for_size(self, w, h, cx, cy, radius):
+        if self._background.size() == self.size() and not self._background.isNull():
+            return self._background
+        self._background = QPixmap(w,h)
+        bg_painter = QPainter(self._background)
+        bg = QRadialGradient(QPointF(cx,cy),max(w,h)*0.66)
+        bg.setColorAt(0,QColor("#152e40"))
+        bg.setColorAt(0.43,QColor("#0b1d2c"))
+        bg.setColorAt(1,QColor("#040b14"))
+        bg_painter.fillRect(self.rect(),bg)
+        bg_painter.setPen(Qt.NoPen)
+        atmosphere = QRadialGradient(QPointF(cx,cy),radius*1.23)
+        atmosphere.setColorAt(0,QColor(31,117,125,46))
+        atmosphere.setColorAt(0.56,QColor(21,88,118,22))
+        atmosphere.setColorAt(1,QColor(0,0,0,0))
+        bg_painter.setBrush(atmosphere)
+        bg_painter.drawEllipse(QPointF(cx,cy),radius*1.23,radius*1.23)
+        bg_painter.end()
+        return self._background
 
     def paintEvent(self, event):
         started=time.perf_counter()
@@ -480,24 +518,10 @@ class AssistantOverlay(QWidget):
         p.setRenderHint(QPainter.Antialiasing,True)
         w,h=max(1,self.width()),max(1,self.height())
         unit=max(0.55,min(w/1280,h/800))
-        phase=self.phase
-        energy=self._energy
+        phase,flow,energy,history=self._visual_motion()
         cx,cy=w*0.5,h*0.46
         radius=min(w*0.39,h*0.345)
-        # Unlike the old HUD, no invented device metadata, grids, or
-        # instrumentation. Give the particle form room to breathe.
-        bg=QRadialGradient(QPointF(cx,cy),max(w,h)*0.66)
-        bg.setColorAt(0,QColor("#152e40"))
-        bg.setColorAt(0.43,QColor("#0b1d2c"))
-        bg.setColorAt(1,QColor("#040b14"))
-        p.fillRect(self.rect(),bg)
-        p.setPen(Qt.NoPen)
-        atmosphere=QRadialGradient(QPointF(cx,cy),radius*1.23)
-        atmosphere.setColorAt(0,QColor(31,117,125,40+int(energy*20)))
-        atmosphere.setColorAt(0.56,QColor(21,88,118,22))
-        atmosphere.setColorAt(1,QColor(0,0,0,0))
-        p.setBrush(atmosphere)
-        p.drawEllipse(QPointF(cx,cy),radius*1.23,radius*1.23)
+        p.drawPixmap(0,0,self._background_for_size(w,h,cx,cy,radius))
         # A single fine boundary ring, with a faint moving highlight.
         ring=radius*1.02
         p.setBrush(Qt.NoBrush)
@@ -528,7 +552,7 @@ class AssistantOverlay(QWidget):
         cool.setColorAt(1,QColor(0,0,0,0))
         p.setBrush(cool)
         p.drawEllipse(QPointF(cool_x,cool_y),radius*0.47,radius*0.47)
-        self._draw_cloud(p,cx,cy,radius,phase,energy)
+        self._draw_cloud(p,cx,cy,radius,phase,flow,energy,history)
 
         # Only real, useful information: the assistant's name, current
         # state, and optional response or actionable error from the backend.

@@ -6206,11 +6206,34 @@ def _photo_sync_once():
     return result
 
 
+def _photo_share_change_signature():
+    """Cheap RAM-file stats; changed only by successful Samba imports."""
+    signature = []
+    for name in ("status.changed", "artwork.changed"):
+        try:
+            stat = (_PHOTO_SHARE.status_dir / "import" / name).stat()
+            signature.append((stat.st_ino,stat.st_mtime_ns))
+        except OSError:
+            signature.append(None)
+    return tuple(signature)
+
+
+def _wait_for_photo_sync(enabled, signature):
+    deadline = time.monotonic() + (30 if enabled else 5)
+    while not _PHOTO_SYNC_STOP.is_set():
+        if enabled and _photo_share_change_signature() != signature:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or _PHOTO_SYNC_WAKE.wait(min(1,remaining) if enabled else remaining):
+            return
+
+
 def _photo_sync_loop():
     global _PHOTO_SYNC_STATUS
     while not _PHOTO_SYNC_STOP.is_set():
         _PHOTO_SYNC_WAKE.clear()
         enabled = _photo_sync_enabled(_photo_feature_settings())
+        signature = _photo_share_change_signature() if enabled else None
         if not enabled:
             _PHOTO_SYNC_STATUS = "Photo sync is disabled"
         else:
@@ -6219,7 +6242,7 @@ def _photo_sync_loop():
                 _PHOTO_SYNC_STATUS = _photo_sync_once()
             except Exception:
                 _PHOTO_SYNC_STATUS = "Photo sync could not finish; retrying. Check local library and network."
-        _PHOTO_SYNC_WAKE.wait(30 if enabled else 5)
+        _wait_for_photo_sync(enabled, signature)
 
 
 

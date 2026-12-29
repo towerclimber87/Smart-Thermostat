@@ -216,18 +216,67 @@ class SharingTests(unittest.TestCase):
         self.assertIn("path = /run/smart-thermostat-photo-inbox/Artwork",config)
         self.assertEqual(config.count("guest ok = no"),2)
 
+    def test_samba_import_marker_wakes_coordinator_without_disk_queue(self):
+        import server
+        import threading
+        importer=load_script("photo-share-importer")
+        status_dir=self.root/"runtime"
+        import_dir=status_dir/"import";import_dir.mkdir(parents=True)
+        controller=Mock(status_dir=status_dir)
+        wait=Mock(return_value=False)
+        wake=Mock(wait=wait)
+        with patch.multiple(server,_PHOTO_SHARE=controller,_PHOTO_SYNC_WAKE=wake,
+                            _PHOTO_SYNC_STOP=threading.Event()):
+            initial=server._photo_share_change_signature()
+            self.a.save_settings(dict(photo_frame.DEFAULT_SETTINGS,enabled=True,syncEnabled=True,networkShareEnabled=True))
+            inbox=self.root/"inbox"
+            inbox.mkdir()
+            (inbox/"painting.jpg").write_bytes(jpeg(40,30))
+            def import_artwork(timeout):
+                message, imported=importer.import_file(self.a.artwork,inbox,"painting.jpg",status=import_dir/"artwork.json")
+                self.assertTrue(imported,message)
+                return False
+            wait.side_effect=import_artwork
+            server._wait_for_photo_sync(True,initial)
+            self.assertNotEqual(initial,server._photo_share_change_signature())
+            wait.assert_called_once()
+            self.assertLessEqual(wait.call_args.args[0],1)
+            marker=import_dir/"artwork.changed"
+            self.assertTrue(marker.exists())
+            self.assertIn("change",photo_share.read_runtime(marker))
+
+    def test_authenticated_offer_integrity_and_tombstone(self):
+        from base64 import b64encode
+        photo=self.a.add("family.jpg",jpeg(40,30))["photos"][0]
+        data=self.a.path_for(photo["id"]).read_bytes()
+        payload={"op":"offer","photo":photo,"data":b64encode(data).decode()}
+        self.assertEqual(self.transfer(self.b,self.key,payload),{"accepted":True})
+        revision=self.b.snapshot()["revision"]
+        self.assertEqual(self.transfer(self.b,self.key,payload),{"accepted":True})
+        self.assertEqual(self.b.snapshot()["revision"],revision)
+        bad={**photo,"id":"f"*32,"sha256":"a"*64}
+        with self.assertRaisesRegex(ValueError,"integrity"):
+            self.transfer(self.b,self.key,dict(payload,photo=bad))
+        self.b.remove(photo["id"])
+        self.assertEqual(self.transfer(self.b,self.key,payload),{"accepted":True})
+        self.assertFalse(self.b.snapshot()["photos"])
+
     def test_legacy_peer_does_not_receive_artwork(self):
         self.a.artwork.add("painting.jpg",jpeg(40,30))
         self.a.add("family.jpg",jpeg(40,30))
+        self.b.add("local-only.jpg",jpeg(40,30,"blue"))
         requests=[]
         def old_transfer(peer,key,payload):
             requests.append(payload)
             self.assertNotIn("gallery",payload)
+            self.assertNotEqual(payload["op"],"offer")
             result=self.transfer(peer,key,payload)
             result.pop("galleries",None)
+            result.pop("pushPhotos",None)
             return result
         self.assertEqual(photo_sync.sync_peer(self.b,self.a,self.key,transfer=old_transfer),"Synced")
-        self.assertEqual(len(self.b.snapshot()["photos"]),1)
+        self.assertEqual(len(self.b.snapshot()["photos"]),2)
+        self.assertEqual(len(self.a.snapshot()["photos"]),1)
         self.assertFalse(self.b.artwork.snapshot()["photos"])
 
     def test_samba_config_contains_permanent_device_fixes(self):

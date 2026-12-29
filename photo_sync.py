@@ -275,6 +275,7 @@ def handle_request(store, key, raw):
         response = selected.sync_manifest()
         if gallery == "photos":
             response["galleries"] = ["photos", "artwork"]
+            response["pushPhotos"] = True
     elif payload.get("op") == "photo":
         photo_id = payload.get("id")
         snapshot = selected.snapshot()
@@ -284,6 +285,26 @@ def handle_request(store, key, raw):
         if not data or len(data) > MAX_STORED:
             raise ValueError("Invalid photo size")
         response = {"id":photo_id, "data":base64.b64encode(data).decode()}
+    elif payload.get("op") == "offer":
+        # Only an authenticated, opted-in peer can send a bounded image.
+        # Use the same hash, JPEG, tombstone and capacity checks as pulls.
+        photo = payload.get("photo")
+        records, _ = validate_manifest({"photos": [photo], "deleted": []})
+        photo = records[0]
+        encoded = payload.get("data")
+        if not isinstance(encoded, str) or len(encoded) > MAX_STORED*2:
+            raise ValueError("Invalid peer image")
+        data = base64.b64decode(encoded, validate=True)
+        if len(data) != photo["bytes"]:
+            raise ValueError("Invalid peer photo size")
+        try:
+            selected.add_synced(photo["id"], photo["name"], data, photo["sha256"])
+        except ValueError as exc:
+            if str(exc) != "Photo library is full (60 photos)":
+                raise
+            response = {"accepted": False, "reason": "capacity"}
+        else:
+            response = {"accepted": True}
     else:
         raise ValueError("Unknown photo sync operation")
     return seal(key, response, aad)
@@ -344,18 +365,19 @@ def validate_manifest(manifest):
 
 def sync_peer(store, peer, key, *, transfer=fetch):
     manifest = transfer(peer,key,{"op":"manifest"})
-    photo_result = _merge_gallery(store, peer, key, manifest, transfer)
+    push = manifest.get("pushPhotos") is True
+    photo_result = _merge_gallery(store, peer, key, manifest, transfer, push=push)
     # Older firmware only understands photos. Never send artwork to it.
     if "artwork" in manifest.get("galleries", []):
         art_manifest = transfer(peer,key,{"op":"manifest","gallery":"artwork"})
         art_result = _merge_gallery(store.artwork, peer, key, art_manifest,
-                                    lambda p,k,q: transfer(p,k,dict(q,gallery="artwork")))
+                                    lambda p,k,q: transfer(p,k,dict(q,gallery="artwork")), push=push)
         if art_result != "Synced":
             return art_result
     return photo_result
 
 
-def _merge_gallery(store, peer, key, manifest, transfer):
+def _merge_gallery(store, peer, key, manifest, transfer, *, push=False):
     photos, deleted = validate_manifest(manifest)
     value = store.apply_deletions(deleted)
     known = {p["id"] for p in value["photos"]}
@@ -363,6 +385,8 @@ def _merge_gallery(store, peer, key, manifest, transfer):
     missing = [p for p in photos if p["id"] not in known and p["id"] not in tombstones]
     if len(known)+len(missing)>MAX_PHOTOS:
         return "Library limit would be exceeded; delete photos before merging"
+    if push:
+        remote_ids = {p["id"] for p in photos}
     for p in missing:
         result = transfer(peer,key,{"op":"photo","id":p["id"]})
         if result.get("id")!=p["id"] or not isinstance(result.get("data"),str) or len(result["data"])>MAX_STORED*2:
@@ -371,4 +395,26 @@ def _merge_gallery(store, peer, key, manifest, transfer):
         if len(data)!=p["bytes"]:
             raise ValueError("Invalid peer photo size")
         store.add_synced(p["id"],p["name"],data,p["sha256"])
+    if push:
+        # Send local-only images in the same authenticated session, rather
+        # than waiting for the other panel's next independent pull.
+        for photo in store.sync_manifest()["photos"]:
+            if photo["id"] in remote_ids or photo["id"] in deleted:
+                continue
+            # Check opt-in again between images, including after a long pull.
+            settings = store.snapshot()["settings"]
+            if not (settings["enabled"] and settings["syncEnabled"]):
+                raise PeerSyncDisabled("Photo sync disabled")
+            try:
+                data = store.path_for(photo["id"]).read_bytes()
+            except FileNotFoundError:
+                continue
+            if len(data) != photo["bytes"] or hashlib.sha256(data).hexdigest() != photo["sha256"]:
+                raise ValueError("Local photo changed during sync")
+            result = transfer(peer,key,{"op":"offer","photo":photo,
+                                       "data":base64.b64encode(data).decode()})
+            if result.get("accepted") is not True:
+                if result.get("reason") == "capacity":
+                    return "Library limit would be exceeded; delete photos before merging"
+                raise ValueError("Peer did not accept photo")
     return "Synced"

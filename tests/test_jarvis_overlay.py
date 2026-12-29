@@ -176,18 +176,41 @@ class JarvisOverlayTests(unittest.TestCase):
             self.assertFalse(o.grab().isNull())
 
     def test_detail_budget_preserves_plume_mix(self):
+        from PyQt5.QtCore import Qt
         o = self.overlay
+        self.assertEqual(o.animation.interval(),33)
+        self.assertEqual(o.animation.timerType(),Qt.PreciseTimer)
         self.assertEqual(len(o._visible_particles),o.PARTICLES)
-        for _ in range(5):
-            o._record_render_duration(0.05)
+        for _ in range(3):
+            o._record_render_duration(0.025)
         self.assertEqual(len(o._visible_particles),o.PARTICLES)
-        for _ in range(13):
-            o._record_render_duration(0.05)
-        self.assertEqual(len(o._visible_particles),4500)
+        for _ in range(9):
+            o._record_render_duration(0.025)
+        self.assertEqual(len(o._visible_particles),1500)
         for _ in range(20):
             o._record_render_duration(0.08)
-        self.assertEqual(len(o._visible_particles),4500)
+        self.assertEqual(len(o._visible_particles),1500)
         self.assertEqual({particle[5] for particle in o._visible_particles},{0,1,2})
+
+    def test_interpolated_motion_and_cached_background(self):
+        o = self.overlay
+        self.status("speaking", spokenResponse="Hello, sir.", speechPlayed=True)
+        self.tick(dt=o.MOTION_STEP)
+        phase1 = o._visual_motion()[0]
+        self.tick(dt=o.MOTION_STEP/2)
+        phase2 = o._visual_motion()[0]
+        self.assertGreater(phase2,phase1)
+        self.assertLess(phase2,o.phase)
+        o.grab()
+        key=o._background.cacheKey()
+        self.tick()
+        o.grab()
+        self.assertEqual(o._background.cacheKey(),key)
+        o.resize(640,400)
+        o.grab()
+        self.assertNotEqual(o._background.cacheKey(),key)
+        o.hide()
+        self.assertTrue(o._background.isNull())
 
     def test_main_exports_same_widget(self):
         import main
