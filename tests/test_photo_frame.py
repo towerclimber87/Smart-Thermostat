@@ -232,6 +232,46 @@ class PhotoUiTests(unittest.TestCase):
             self.assertFalse(overlay._duration_timer.isActive())
             parent.close()
 
+    def test_compact_gallery_source_toggle(self):
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtTest import QTest
+        from PyQt5.QtWidgets import QHBoxLayout, QWidget
+        from photo_frame_ui import GallerySourceToggle, PersistentGalleryToggle
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        source = GallerySourceToggle()
+        persistent = PersistentGalleryToggle()
+        layout.addWidget(source)
+        layout.addStretch(1)
+        layout.addWidget(persistent)
+        source.valueChanged.connect(persistent.set_gallery)
+        changes = []
+        source.valueChanged.connect(changes.append)
+        container.resize(1280,100)
+        container.show()
+        self.app.processEvents()
+        try:
+            self.assertEqual(source.width(),264)
+            self.assertEqual(source.value(),0)
+            photos, artwork = source._group.button(0),source._group.button(1)
+            self.assertTrue(photos.isChecked())
+            self.assertFalse(artwork.isChecked())
+            QTest.mouseClick(artwork,Qt.LeftButton)
+            self.assertEqual(source.value(),1)
+            self.assertEqual(persistent.text(),"Persistent Artwork")
+            self.assertFalse(photos.isChecked())
+            QTest.mouseClick(artwork,Qt.LeftButton)
+            self.assertEqual(changes,[1])
+            QTest.mouseClick(photos,Qt.LeftButton)
+            self.assertEqual(persistent.text(),"Persistent Photo")
+            source.setValue(1)
+            self.assertEqual(source.value(),1)
+            self.assertEqual(persistent.text(),"Persistent Artwork")
+            self.assertEqual(changes,[1,0,1])
+            self.assertFalse(source.grab().isNull())
+        finally:
+            container.close()
+
     def test_persistent_toggle_and_automatic_page_peel(self):
         import time
         from PyQt5.QtCore import Qt

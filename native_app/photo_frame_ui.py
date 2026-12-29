@@ -3,7 +3,7 @@ import time
 from PyQt5.QtCore import QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF, QFont, QPainterPath, QLinearGradient
 from PyQt5.QtCore import QPointF
-from PyQt5.QtWidgets import QAbstractButton, QCheckBox, QSizePolicy
+from PyQt5.QtWidgets import QAbstractButton, QButtonGroup, QCheckBox, QHBoxLayout, QSizePolicy, QWidget
 from photo_frame import MAX_PHOTOS, shuffled_cycle
 
 
@@ -90,6 +90,75 @@ class PhotoOptionCheckBox(QCheckBox):
         p.setFont(QFont("Arial",14,QFont.Bold))
         p.setPen(QColor(247,251,255) if enabled else QColor(140,160,170))
         p.drawText(QRectF(48,0,max(0,self.width()-54),self.height()),Qt.AlignVCenter|Qt.AlignLeft|Qt.TextWordWrap,self.text())
+
+
+class _GallerySegment(QAbstractButton):
+    def __init__(self, label, parent):
+        super().__init__(parent)
+        self.setText(label)
+        self.setAccessibleName(label)
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        selected, enabled = self.isChecked(), self.isEnabled()
+        inset = QRectF(self.rect()).adjusted(1,1,-1,-1)
+        if selected or self.isDown():
+            fill = QColor(50,127,119) if self.isDown() else QColor(34,91,91)
+            p.setBrush(fill if enabled else QColor(51,70,79))
+            p.setPen(QPen(QColor(118,226,198,220 if enabled else 80),1.2))
+            p.drawRoundedRect(inset,18,18)
+        elif self.hasFocus():
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(133,166,185,150),1,Qt.DotLine))
+            p.drawRoundedRect(inset,18,18)
+        p.setFont(QFont("Arial",14,QFont.Bold if selected else QFont.Normal))
+        p.setPen(QColor(247,251,255) if selected and enabled else
+                 QColor(181,205,221) if enabled else QColor(112,132,145))
+        p.drawText(self.rect(),Qt.AlignCenter,self.text())
+
+
+class GallerySourceToggle(QWidget):
+    """Compact, exclusive two-option control: tap a label to select it."""
+    valueChanged = pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(264,50)
+        self.setAccessibleName("Display gallery")
+        self.setAccessibleDescription("Select Photos or Artwork for automatic sleep and persistent display")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4,4,4,4)
+        layout.setSpacing(2)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        for value,label in enumerate(("Photos","Artwork")):
+            button = _GallerySegment(label,self)
+            self._group.addButton(button,value)
+            layout.addWidget(button,1)
+            if value == 0:
+                button.setChecked(True)
+            button.toggled.connect(lambda checked, value=value:
+                                   self.valueChanged.emit(value) if checked else None)
+
+    def value(self):
+        return self._group.checkedId()
+
+    def setValue(self, value):
+        button = self._group.button(int(value))
+        if button is not None:
+            button.setChecked(True)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(QColor(12,25,39))
+        p.setPen(QPen(QColor(133,166,185,125),1.3))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1,1,-1,-1),24,24)
 
 
 class PersistentGalleryToggle(PhotoOptionCheckBox):

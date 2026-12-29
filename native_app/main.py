@@ -150,7 +150,7 @@ from pin_signal import PinSignalEdit, RoundedPinDialog
 from peer_updates import discovered_update_peers, fetch_peer_updates
 from update_dialog import FetchUpdateDialog
 import camera_config
-from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, PersistentGalleryToggle, photo_share_connection_text, photo_share_platform_rows
+from photo_frame_ui import PhotoFrameButton, PhotoFrameOverlay, PhotoOptionCheckBox, GallerySourceToggle, PersistentGalleryToggle, photo_share_connection_text, photo_share_platform_rows
 
 PHOTO_STORE = PhotoStore(ROOT_DIR / "data" / "photo-frame")
 
@@ -19088,14 +19088,9 @@ class SettingsDialog(QDialog):
         photo.layout().addWidget(self.photo_frame_network_share)
         source = QHBoxLayout()
         source.addWidget(QLabel("Display gallery:"))
-        source.addWidget(QLabel("Photos"))
-        self.photo_frame_gallery = TouchFriendlySlider(Qt.Horizontal)
-        self.photo_frame_gallery.setRange(0,1)
-        self.photo_frame_gallery.setSingleStep(1)
-        self.photo_frame_gallery.setMinimumHeight(44)
-        self.photo_frame_gallery.setAccessibleName("Automatic sleep gallery: Photos or Artwork")
-        source.addWidget(self.photo_frame_gallery,1)
-        source.addWidget(QLabel("Artwork"))
+        self.photo_frame_gallery = GallerySourceToggle()
+        source.addWidget(self.photo_frame_gallery)
+        source.addStretch(1)
         photo.layout().addLayout(source)
         self.photo_frame_persistent = PersistentGalleryToggle()
         self.photo_frame_gallery.valueChanged.connect(self.photo_frame_persistent.set_gallery)

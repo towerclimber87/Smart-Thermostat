@@ -1,0 +1,4 @@
+Smart Thermostat 17.54 — Compact Gallery Selector
+- Replaced the full-width Photos / Artwork slider with a compact, two-option segmented toggle.
+- Selected option is highlighted; tapping either label updates the persistent gallery label immediately.
+- Saved gallery selection, slideshow behavior, and camera/JARVIS priorities are unchanged.

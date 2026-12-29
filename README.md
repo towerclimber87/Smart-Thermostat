@@ -174,7 +174,7 @@ peers whose update start could not be confirmed. A launch
 acknowledgement is not a guarantee that installation has finished successfully.
 Each panel retains its own update checks, configuration, and rollback safeguards.
 
-## Photo Frame (17.53)
+## Photo Frame (17.54)
 
 Photo Frame is optional. In **Comfort Setup → Features → Photo Frame**, check
 **Enable Frame** and save. The modern Photos button appears to the right of the sleep
@@ -220,7 +220,7 @@ released immediately when the animation ends or is interrupted.
 **Replace Auto Sleep** is an additional optional checkbox,
 disabled by default. When both Photo Frame and this option are enabled, the
 existing touch-inactivity and no-motion auto-off timeouts start the photo
-slideshow instead of turning the display off. Use the Photos / Artwork slider to select which gallery automatic sleep displays. The manual sleep moon and any
+slideshow instead of turning the display off. Use the compact Photos / Artwork toggle to select which gallery automatic sleep displays. The manual sleep moon and any
 Home Assistant entity rule configured to sleep the screen still turn the
 display completely off, even when a slideshow is already active. A tap outside
 the navigation strips exits the automatic frame without passing the touch to the thermostat controls.
