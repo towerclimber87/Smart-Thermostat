@@ -22189,6 +22189,10 @@ class MainWindow(Background):
         # Visible siblings beneath an opaque app are not legitimate targets.
         # In particular, never invoke a hidden launcher tile through Draw Pad.
         app_root = apps.surface if modal is None and apps and apps.surface.isVisible() else None
+        # The nonmodal game invitation is layered above the app surface.
+        banner = getattr(getattr(apps, "games", None), "banner", None)
+        if modal is None and banner is not None and banner.isVisible() and banner.rect().contains(banner.mapFromGlobal(global_point)):
+            app_root = banner
         direct = self._button_ancestor(QApplication.widgetAt(global_point))
         if (direct is not None and direct.isVisible() and direct.isEnabled() and
                 (app_root is None or app_root.isAncestorOf(direct))):
@@ -23123,7 +23127,10 @@ class MainWindow(Background):
                 self.wake_display_screen(source="motion")
             return
 
-        if self.photo_frame_active() or self.apps_display_active() or self.camera_trigger_active():
+        if self.apps_display_active():
+            self.close_idle_game(settings, motion=True)
+            return
+        if self.photo_frame_active() or self.camera_trigger_active():
             return
         if not bool(settings.get("motionAutoSleepEnabled")):
             return
@@ -23137,9 +23144,30 @@ class MainWindow(Background):
         if now - float(getattr(self, "_last_motion_activity_at", now)) >= timeout_seconds:
             self.enter_automatic_display_sleep()
 
+    def close_idle_game(self, settings, *, motion=False):
+        # A game is resumable RAM state, unlike unsent Draw Pad ink. Respect
+        # configured power-saving timeouts if someone walks away mid-match.
+        apps = getattr(self, "apps_controller", None)
+        if (not apps or apps.mode != "games" or not apps.surface.isVisible()
+                or apps.temporary.isVisible() or self.camera_trigger_active()
+                or self.background_interaction_busy()):
+            return
+        enabled = "motionAutoSleepEnabled" if motion else "inactivityAutoOffEnabled"
+        minutes = "motionAutoSleepMinutes" if motion else "inactivityAutoOffMinutes"
+        default = 5 if motion else DEFAULT_SCREEN_INACTIVITY_MINUTES
+        last = "_last_motion_activity_at" if motion else "_last_user_activity_at"
+        if (settings.get(enabled) and time.monotonic()-getattr(self,last,time.monotonic())
+                >= max(60,int(settings.get(minutes,default))*60)):
+            apps.close()
+            self.set_page("Thermostat",force=True)
+            self.enter_automatic_display_sleep()
+
     def check_display_sleep_idle(self):
         try:
-            if self.apps_display_active() or self.camera_trigger_active():
+            if self.apps_display_active():
+                self.close_idle_game(self.current_screen_display_settings())
+                return
+            if self.camera_trigger_active():
                 return
             if self.photo_frame_active():
                 return

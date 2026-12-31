@@ -39,6 +39,8 @@ import photo_frame
 import photo_share
 import photo_sync
 import draw_pad
+import family_games
+_GAME_CENTER = family_games.Games()
 
 _DRAW_INBOX = draw_pad.Inbox()
 _DRAW_RECEIVE_LOCK = threading.BoundedSemaphore(2)
@@ -18229,7 +18231,7 @@ def _draw_get(handler, path, query):
     if not _request_client_is_loopback(handler):
         return _json(handler, 403, {"ok": False})
     if path == "/api/apps/status":
-        return _json(handler, 200, _DRAW_INBOX.status())
+        return _json(handler, 200, {**_DRAW_INBOX.status(), "gameMatch": _GAME_CENTER.snapshot()})
     if path == "/api/apps/locks":
         try:
             return _json(handler, 200, {"ok": True, "locks": _draw_locks()})
@@ -18262,7 +18264,83 @@ def _draw_get(handler, path, query):
     return _json(handler, 404, {"ok": False})
 
 
+def _games_allowed():
+    return (not _draw_locks().get("games", False) and not _screen_lock_status_payload()["locked"]
+            and not _thermal_protection_status().get("active"))
+
+
+def _games_post(handler, path):
+    center = _GAME_CENTER
+    if path in (family_games.SESSION, family_games.INVITE, family_games.RPC):
+        client = handler.client_address[0]
+        if not photo_sync.lan_ip(client):
+            return _json(handler, 403, {"ok": False})
+        try:
+            if path == family_games.SESSION:
+                if not _games_allowed():
+                    raise ValueError("Games locked.")
+                body = json.loads(_draw_read_body(handler, 1024))
+                return _json(handler, 200, photo_sync.issue_session(body, client, _HOUSE_ID, _photo_sync_pin(), game=True))
+            raw = _draw_read_body(handler, family_games.LIMIT, "application/octet-stream")
+            if path == family_games.INVITE:
+                key = photo_sync.session_key(handler.headers.get("X-IHA-Game-Session", ""), client,
+                                             _photo_sync_pin(), game=True)
+                payload = photo_sync.unseal(key, raw, b":game:"+path.encode())
+                try:
+                    if not _games_allowed(): raise ValueError("Games locked.")
+                    center.receive_invite(client, payload)
+                    result = {"ok": True}
+                except ValueError as exc:
+                    result = {"ok": False, "error": str(exc)}
+                reply = family_games.response(key, raw, result)
+            else:
+                reply = center.rpc(handler.headers.get("X-IHA-Game-Match", ""), client, raw, _games_allowed())
+        except photo_sync.PeerSessionBusy:
+            return _json(handler, 429, {"ok": False})
+        except Exception:
+            return _json(handler, 403, {"ok": False, "error": "Game peer unavailable."})
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/octet-stream")
+        handler.send_header("Content-Length", str(len(reply)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.close_connection = True
+        try: handler.wfile.write(reply)
+        except OSError: pass
+        return
+    if not _request_client_is_loopback(handler):
+        return _json(handler, 403, {"ok": False})
+    if not center.operation.acquire(blocking=False):
+        return _json(handler, 409, {"ok": False, "error": "Game request already in progress."})
+    try:
+        body = json.loads(_draw_read_body(handler, 4096))
+        if not isinstance(body, dict) or not _games_allowed():
+            raise ValueError("Games are locked or unavailable.")
+        if path == family_games.BASE + "/invite":
+            # Only peers returned by the existing discovery system are used.
+            peers = _house_discover()
+            peer = next((p for p in peers if p["id"] == body.get("peerId")), None)
+            if peer is None: raise ValueError("That room is no longer online.")
+            local = _read_thermostat_record()["thermostat"].get("name")
+            match = center.invite(peer, body.get("game"), _photo_sync_pin(), family_games.name(local),
+                                  handler.server.server_address[1])
+        elif path == family_games.BASE + "/action":
+            match = center.local_action(body)
+        else:
+            return _json(handler, 404, {"ok": False})
+        return _json(handler, 200, {"ok": True, "match": match})
+    except (ValueError, OSError, TypeError, KeyError) as exc:
+        return _json(handler, 400, {"ok": False, "error": str(exc)})
+    except Exception:
+        return _json(handler, 503, {"ok": False, "error": "Game connection unavailable."})
+    finally:
+        center.operation.release()
+
+
 def _draw_post(handler, path):
+    if path.startswith(family_games.BASE + "/"):
+        return _games_post(handler, path)
     if path not in (draw_pad.SESSION_PATH, draw_pad.RECEIVE_PATH):
         if not _request_client_is_loopback(handler):
             return _json(handler, 403, {"ok": False})

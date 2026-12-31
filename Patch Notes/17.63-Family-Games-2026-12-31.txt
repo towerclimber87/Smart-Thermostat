@@ -1,0 +1,65 @@
+Smart Thermostat 17.63 | December 31, 2026
+Base: attached 17.62 (including the Draw Pad Clear/action-rail update).
+
+NEW: Games
+- Add a third native Apps tile: Games. Hold for two seconds to PIN-lock or
+  unlock it independently using the existing Settings PIN.
+- Four games only: Tic-Tac-Toe, Connect Four, Checkers and Chess. Select
+  a game, then a named thermostat discovered by the existing House LAN
+  discovery. The inviting panel plays first.
+- An incoming invitation offers Accept or Decline with a live countdown.
+  It is nonmodal; both endpoints expire unaccepted invitations after
+  60 seconds, with no retry queue or persistent notification. No sound.
+  The banner does not interrupt camera, alarm/safety, lock, manual/HA
+  sleep, assistant or Draw Pad editing. Sleeping panels are not woken.
+- Accept opens the game when presentation conditions permit. Back releases
+  the game widgets without losing the match; Apps > Games resumes it.
+  Configured inactivity/motion auto-sleep can close the game UI while the
+  RAM match remains resumable. A match supports resignation and new games.
+
+BOARDS AND RULES
+- Original pre-rendered 3D maple/ebony chess piece sprites, wood-grain
+  squares, algebraic coordinates, player's orientation, selection and
+  legal destinations. No 3D engine or runtime rendering dependencies.
+- Chess: legal piece movement, self-check protection, castling, en
+  passant, promotion choice, check/checkmate/stalemate, insufficient
+  material, automatic threefold and 50-move draws. Casual untimed play;
+  no computer opponent or tournament clocks.
+- American-style checkers: mandatory captures, chained jumps, kings,
+  promotion ends a jump sequence, win when opponent has no legal move.
+- Connect Four: gravity, four-in-a-row in all directions and full-board
+  draw. Tic-Tac-Toe: three-in-a-row and full-board draw.
+
+RESOURCE / NETWORK DESIGN
+- One active two-panel match per thermostat. Host authoritative move
+  validation and revision control. No new process/service, package or
+  Home Assistant dependency. No microphone, speakers or audio.
+- Existing Settings PIN ephemeral encrypted LAN invitation exchange,
+  separate rate-limited single-use session namespace, encrypted
+  per-match capability for moves, restricted to selected peer addresses.
+  Same Settings PIN is required on participating panels.
+- Reuse the existing local Apps status polling, with no network discovery
+  until a user selects a game or refreshes the room list. Only an open
+  guest game checks its host, at about one-second intervals; no remote
+  game polling while closed, interrupted or asleep. No game SD writes.
+- All match/invite data volatile, one bounded prior finished snapshot for
+  up to five minutes so both players see the result. Backend restart
+  clears matches. Static chess/wood art totals under 400 KiB compressed;
+  images are loaded only when the board opens. Supporting/Game-Art
+  contains the offline Blender source, not needed on the Pi.
+- If a room becomes unreachable the guest shows a connection warning
+  and can abandon a disconnected match; no offline replay queue.
+
+VALIDATION
+- Focused tests: rules, invitation expiry boundary, authenticated HTTP
+  invite/accept/play/completion, access controls, touchscreen hit targets,
+  camera priority, selected chess moves and UI cleanup.
+- Full offscreen automated regression suite: 293 tests, 282 passed,
+  11 skipped. Inspected the 1000x620 chess screen visually.
+- Physical Pi touchscreen performance, multicast/broadcast network
+  discovery and real multi-room deployment remain to be verified.
+
+INSTALL
+- Overlay all changed files on current 17.62 Development; deploy/restart
+  all participating thermostats using the existing update process.
+- No apt/pip installs. Existing Draw Pad Clear button changes preserved.

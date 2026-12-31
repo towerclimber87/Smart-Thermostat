@@ -14,7 +14,7 @@ from urllib import request
 
 import photo_sync
 
-APP_NAMES = ("drawPad", "storage")
+APP_NAMES = ("drawPad", "storage", "games")
 MAX_IMAGE = 512 * 1024
 MAX_BODY = 720 * 1024
 DURATION = 60

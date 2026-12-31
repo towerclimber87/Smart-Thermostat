@@ -722,3 +722,16 @@ to return. Drawings are intentionally RAM-only and are lost if the backend
 restarts. Hold either app icon for two seconds and enter the main Settings PIN
 to lock or unlock that app locally. Locks survive restarts; receiving live
 drawing announcements is independent of those app locks.
+
+### Family Games (17.63)
+Open **Apps → Games**, select Tic-Tac-Toe, Connect Four, Checkers or Chess,
+and select another thermostat on the same trusted LAN. Both panels must be
+updated and use the same Settings Access PIN. Invitations expire after
+60 seconds if not accepted; they are silent and never wake a sleeping
+screen. Play by tapping a square or column (chess/checkers: select the
+piece, then a highlighted legal destination). The inviting room goes
+first. Back closes the board but keeps the match in RAM; reopen Games to
+resume. Each panel supports one match at a time. The Apps tile can be
+independently PIN-locked by holding it for two seconds. Matches are not
+saved to disk and are lost on backend reboot. No new packages, services,
+or Home Assistant integration are required.

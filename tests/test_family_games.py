@@ -1,0 +1,178 @@
+"""Rules, volatile matches, authenticated transport and actual native UI."""
+import copy
+import os
+import sys
+import threading
+import time
+import unittest
+from contextlib import ExitStack
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch, Mock
+import family_games as fg
+import game_rules as rules
+import photo_sync
+import server
+import draw_pad
+from test_web_mirror import handler
+
+def move(s,a,b,p=""):
+    rules.apply(s,[a,b,p],s["turn"])
+
+def chess_at(board,turn=0,castle="",ep=-1):
+    s=rules.initial("chess");s.update(board=list(board),turn=turn,castle=castle,ep=ep,repetitions={});return s
+
+class RulesTests(unittest.TestCase):
+    def test_tic_win_and_draw(self):
+        s=rules.initial("tic")
+        for i in (0,3,1,4,2):move(s,-1,i)
+        self.assertEqual(s["result"],"0")
+        self.assertEqual(rules.legal(s),[])
+        with self.assertRaises(ValueError):move(s,-1,5)
+        s=rules.initial("tic")
+        for i in (0,1,2,4,3,5,7,6,8):move(s,-1,i)
+        self.assertEqual(s["result"],"draw")
+    def test_connect_four_gravity_and_win(self):
+        s=rules.initial("four")
+        for i in (0,1,0,1,0,1,0):move(s,-1,i)
+        self.assertEqual(s["result"],"0")
+        self.assertEqual([s["board"][i] for i in (14,21,28,35)],["X"]*4)
+        s=rules.initial("four")
+        for i in (0,0,0,0,0,0):move(s,-1,i)
+        self.assertNotIn([-1,0,""],rules.legal(s))
+    def test_checkers_forced_capture_chain_and_crown(self):
+        s=rules.initial("checkers");s["board"]=["."]*64
+        for i,p in [(42,"w"),(35,"b"),(21,"b"),(53,"w"),(1,"b")]:s["board"][i]=p
+        self.assertEqual(rules.legal(s),[[42,28,""]])
+        move(s,42,28);self.assertEqual(s["turn"],0);self.assertEqual(s["forced"],28)
+        move(s,28,14);self.assertEqual(s["turn"],1);self.assertEqual(s["board"][21],".")
+        s=rules.initial("checkers");s["board"]=["."]*64;s["board"][10]="w";s["board"][44]="b"
+        move(s,10,1);self.assertEqual(s["board"][1],"W")
+    def test_chess_opening_count_and_fools_mate(self):
+        s=rules.initial("chess")
+        self.assertEqual(len(rules.legal(s)),20)
+        count=0
+        for m in rules.legal(s):
+            c=copy.deepcopy(s);rules.apply(c,m,0);count+=len(rules.legal(c))
+        self.assertEqual(count,400)
+        for a,b in [(53,45),(12,28),(54,38),(3,39)]:move(s,a,b)
+        self.assertEqual(s["result"],"1");self.assertTrue(rules.public(s)["check"])
+    def test_en_passant_castle_promotion_and_stalemate(self):
+        s=rules.initial("chess")
+        for a,b in [(52,36),(8,16),(36,28),(11,27)]:move(s,a,b)
+        self.assertIn([28,19,""],rules.legal(s));move(s,28,19)
+        self.assertEqual(s["board"][27],".")
+        s=chess_at("r...k..r"+"."*48+"R...K..R",castle="KQkq")
+        self.assertIn([60,62,""],rules.legal(s));move(s,60,62)
+        self.assertEqual(s["board"][61],"R");self.assertEqual(s["board"][62],"K")
+        s=chess_at("....kr.."+"."*48+"R...K..R",castle="KQ")
+        self.assertNotIn([60,62,""],rules.legal(s))
+        b=["."]*64;b[60]="K";b[4]="k";b[8]="P"
+        s=chess_at(b);self.assertEqual({m[2] for m in rules.legal(s) if m[:2]==[8,0]},set("qrbn"))
+        move(s,8,0,"n");self.assertEqual(s["board"][0],"N");self.assertEqual(s["result"],"draw")
+    def test_chess_repetition_and_pin(self):
+        s=rules.initial("chess")
+        for _ in range(2):
+            for a,b in [(62,45),(6,21),(45,62),(21,6)]:move(s,a,b)
+        self.assertEqual(s["result"],"draw")
+        b=["."]*64
+        for i,p in ((60,"K"),(52,"R"),(4,"r"),(0,"k")):b[i]=p
+        s=chess_at(b);self.assertNotIn([52,51,""],rules.legal(s))
+
+class TransportTests(unittest.TestCase):
+    def test_expiry_exactly_60_seconds_and_busy(self):
+        clock=[10.];g=fg.Games(lambda:clock[0])
+        payload=dict(id="a"*32,key="b"*64,game="chess",name="Kitchen",port=8080,ttl=60)
+        g.receive_invite("192.168.1.20",payload)
+        self.assertEqual(g.snapshot()["remaining"],60)
+        with self.assertRaises(ValueError):g.receive_invite("192.168.1.21",payload)
+        clock[0]=69.99;self.assertGreater(g.snapshot()["remaining"],0)
+        clock[0]=70.;self.assertEqual(g.snapshot(),{})
+        with self.assertRaises(ValueError):g.local_action({"id":"a"*32,"action":"accept"})
+        self.assertEqual(fg.Games().snapshot(),{})
+
+    def test_real_encrypted_lan_invite_accept_move_and_result(self):
+        host,guest=fg.Games(),fg.Games()
+        with patch.object(photo_sync,"lan_ip",return_value=True), patch.object(server,"_photo_sync_pin",return_value="4321"), patch.object(server,"_games_allowed",return_value=True):
+            http=ThreadingHTTPServer(("127.0.0.1",0),server.SmartThermostatHandler)
+            t=threading.Thread(target=http.serve_forever,daemon=True);t.start()
+            port=http.server_address[1];peer=dict(host="127.0.0.1",port=port,id=server._HOUSE_ID,name="Bedroom")
+            try:
+                with patch.object(server,"_GAME_CENTER",guest):
+                    m=host.invite(peer,"tic","4321","Kitchen",port)
+                    self.assertEqual(m["phase"],"waiting")
+                    self.assertEqual(guest.snapshot()["room"],"Kitchen")
+                    self.assertNotIn("key",guest.snapshot())
+                with patch.object(server,"_GAME_CENTER",host):
+                    mid=m["id"]
+                    def guest_act(action,**kwargs):return guest.local_action(dict(id=mid,action=action,**kwargs))
+                    self.assertEqual(guest_act("accept")["phase"],"active")
+                    self.assertEqual(host.snapshot()["player"],0)
+                    self.assertEqual(guest.snapshot()["player"],1)
+                    with self.assertRaises(ValueError):guest_act("move",move=[-1,0,""],revision=0)
+                    for i in (0,1):
+                        host.local_action(dict(id=mid,action="move",move=[-1,i,""],revision=2*i))
+                        m=guest_act("status")
+                        self.assertEqual(m["state"]["board"][i],"X")
+                        guest_act("move",move=[-1,3+i,""],revision=2*i+1)
+                    host.local_action(dict(id=mid,action="move",move=[-1,2,""],revision=4))
+                    host.local_action(dict(id=mid,action="forget"))
+                    self.assertEqual(guest_act("status")["state"]["result"],"0")
+                    self.assertEqual(guest_act("forget"),{})
+                    self.assertEqual(host.snapshot(),{})
+            finally:http.shutdown();http.server_close();t.join(1)
+    def test_remote_local_api_denied_and_pin_lock(self):
+        with patch.object(server,"_games_allowed",return_value=False):
+            for ip in ("192.168.1.8","127.0.0.1"):
+                h=handler(client=ip,payload={"action":"move"})
+                server._games_post(h,fg.BASE+"/action")
+                self.assertNotEqual(h.send_response.call_args.args[0],200)
+        self.assertEqual(draw_pad.locks({"appLocks":{"games":True}})["games"],True)
+
+os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"native_app"))
+from PyQt5.QtCore import QTimer, QCoreApplication, QEvent, Qt
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication
+import main
+import apps_ui
+from camera_view import CameraController,CameraScreen
+
+class GamesUITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
+
+    def test_board_selection_and_banner_expiry_priority(self):
+        with ExitStack() as stack:
+            for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state","poll_visible_page_now","refresh_alarm_state","update_sync_button_state","_ui_stall_watchdog","run_async"):
+                stack.enter_context(patch.object(main.MainWindow,name,lambda *a,**k:None))
+            stack.enter_context(patch.object(main.MainWindow,"read_screen_brightness_percent",return_value=100))
+            stack.enter_context(patch.object(main.Page,"run_async",lambda *a,**k:None))
+            stack.enter_context(patch.object(CameraController,"tick",lambda *a:None))
+            stack.enter_context(patch.object(CameraScreen,"poll",lambda *a:None))
+            stack.enter_context(patch.object(apps_ui.AppsController,"submit",lambda *a,**k:False))
+            w=main.MainWindow()
+            try:
+                for timer in w.findChildren(QTimer):timer.stop()
+                w.resize(1000,620);w.show();self.app.processEvents()
+                c=w.apps_controller;g=c.games
+                self.assertIn("games",c.page.tiles)
+                invite=dict(id="a"*32,phase="incoming",room="Kitchen",game="chess",remaining=60,player=1)
+                g.update(invite);self.app.processEvents()
+                self.assertTrue(g.banner.isVisible());self.assertEqual(w._button_at_touch_point(g.b_accept.mapToGlobal(g.b_accept.rect().center())),g.b_accept)
+                with patch.object(w,"camera_presentation_active",return_value=True):
+                    g.reconcile_banner();self.assertFalse(g.banner.isVisible())
+                g.deadline=time.monotonic()-1;g.expired();self.assertFalse(g.banner.isVisible());self.assertEqual(g.match,{})
+                g.update(invite);self.assertFalse(g.banner.isVisible())
+                w.set_page("Apps");g.match=dict(id="b"*32,phase="active",room="Bedroom",game="chess",player=0,state=rules.public(rules.initial("chess")))
+                g.open();self.app.processEvents()
+                self.assertEqual(len(g.board.cells),64)
+                self.assertLessEqual(g.board.geometry().bottom(),620)
+                g.tap(52);self.assertEqual(g.selected,52)
+                with patch.object(g,"send") as send:
+                    g.tap(36);send.assert_called_once_with("move",move=[52,36,""],revision=0)
+                if os.environ.get("GAME_SCREENSHOT"):w.grab().save(os.environ["GAME_SCREENSHOT"])
+                c.close();self.assertIsNone(g.board)
+            finally:
+                self.app.removeEventFilter(w);w.close();w.deleteLater()
+                QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete);self.app.processEvents()

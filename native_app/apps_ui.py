@@ -11,7 +11,9 @@ from PyQt5.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPaint
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QDialog, QGridLayout, QHBoxLayout, QLabel, QPushButton,
                              QScrollArea, QSizePolicy, QSpacerItem, QVBoxLayout, QWidget)
 
-NAMES = {"drawPad": "Draw Pad", "storage": "Storage"}
+from games_ui import GameCenter
+
+NAMES = {"drawPad": "Draw Pad", "storage": "Storage", "games": "Games"}
 COLORS = ("#111827", "#e53935", "#1976ed", "#f8c51b", "#16a86a", "#8a43d5", "#ffffff")
 
 
@@ -31,7 +33,7 @@ def app_icon(key, locked=False):
     p = QPainter(pix)
     p.setRenderHint(QPainter.Antialiasing)
     grad = QLinearGradient(0, 0, 116, 116)
-    a, b = ("#5ac8ff", "#1461e8") if key == "drawPad" else ("#c09aff", "#7540da")
+    a, b = ("#5ac8ff", "#1461e8") if key == "drawPad" else ("#70c59d", "#247458") if key == "games" else ("#c09aff", "#7540da")
     grad.setColorAt(0, QColor(a)); grad.setColorAt(1, QColor(b))
     p.setPen(Qt.NoPen); p.setBrush(grad)
     p.drawRoundedRect(QRectF(2, 2, 112, 112), 26, 26)
@@ -46,6 +48,11 @@ def app_icon(key, locked=False):
         p.drawLine(54, 79, 88, 38)
         p.setPen(QPen(QColor("#ffce58"), 7, Qt.SolidLine, Qt.RoundCap))
         p.drawLine(60, 72, 84, 43)
+    elif key == "games":
+        p.drawRoundedRect(QRectF(22, 36, 72, 48), 15, 15)
+        p.drawLine(35, 60, 55, 60); p.drawLine(45, 50, 45, 70)
+        p.setBrush(QColor("#ffdb85")); p.setPen(Qt.NoPen)
+        p.drawEllipse(QRectF(69, 49, 10, 10)); p.drawEllipse(QRectF(80, 62, 10, 10))
     else:
         p.drawRoundedRect(QRectF(24, 43, 68, 46), 8, 8)
         p.drawRoundedRect(QRectF(20, 27, 76, 17), 5, 5)
@@ -509,6 +516,7 @@ class AppsController(QObject):
         self.status_timer = QTimer(self)
         self.status_timer.setInterval(1000)
         self.status_timer.timeout.connect(self.tick)
+        self.games = GameCenter(self)
         self.status_timer.start()
         page.opened.connect(self.open_app)
         page.held.connect(self.manage_lock)
@@ -568,6 +576,8 @@ class AppsController(QObject):
                 self.notify("App locked. Hold the icon for two seconds to unlock.")
             elif key == "drawPad":
                 self.open_draw()
+            elif key == "games":
+                self.games.open()
             else:
                 self.open_storage()
         self.refresh_locks(opened)
@@ -615,6 +625,8 @@ class AppsController(QObject):
                 item.widget().deleteLater()
 
     def close(self):
+        if self.mode == "games":
+            self.games.closed()
         self.mode = ""
         if self.canvas:
             self.canvas.reset()
@@ -937,7 +949,9 @@ class AppsController(QObject):
         loaded_id = self.loaded_id
         instance = self.instance
         def read():
+            observed = time.monotonic()
             data = self.api.get("/api/apps/status")
+            data["_observed"] = observed
             ids = data.get("ids") or []
             if ids and data.get("remaining", 0) > 0 and (ids[0] != loaded_id or data.get("instance") != instance):
                 try:
@@ -951,6 +965,8 @@ class AppsController(QObject):
         self.reconcile()
 
     def apply_status(self, data):
+        if "gameMatch" in data:
+            self.games.update(data["gameMatch"], data.get("_observed"))
         instance = data.get("instance", "")
         if instance != self.instance:
             self.loaded_id = ""
@@ -1104,10 +1120,11 @@ class AppsController(QObject):
         return self.temporary.isVisible() or self.surface.isVisible()
 
     def editor_active(self):
-        return self.mode == "draw" and self.surface.isVisible() and not self.temporary.isVisible()
+        return self.mode in ("draw", "games") and self.surface.isVisible() and not self.temporary.isVisible()
 
     def reconcile(self, *, force_layer=False):
         w = self.window
+        self.games.reconcile_banner()
         bounds = w.rect()
         if self.surface.geometry() != bounds:
             self.surface.setGeometry(bounds)

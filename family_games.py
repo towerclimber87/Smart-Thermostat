@@ -1,0 +1,185 @@
+"""One RAM-only, host-authoritative family match per panel.
+
+Existing PIN-authenticated ephemeral exchange admits invitations. A distinct
+random 256-bit match capability authenticates subsequent encrypted RPCs.
+No game service, thread, retry queue, database or periodic network discovery.
+"""
+from __future__ import annotations
+import copy
+import hashlib
+import re
+import secrets
+import threading
+import time
+from urllib import request
+import photo_sync
+import game_rules
+
+BASE = "/api/apps/games"
+SESSION = BASE + "/session"
+INVITE = BASE + "/invite-peer"
+RPC = BASE + "/rpc"
+LIMIT = 32768
+TTL = 60
+ID = re.compile(r"[a-f0-9]{32}")
+KEY = re.compile(r"[a-f0-9]{64}")
+
+def exchange(peer, path, header, token, key, data):
+    raw=photo_sync.seal(key,data,b":game:"+path.encode())
+    req=request.Request(photo_sync._peer_address(peer)+path, data=raw,
+        headers={"Content-Type":"application/octet-stream",header:token},method="POST")
+    opener=request.build_opener(request.ProxyHandler({}),photo_sync.NoRedirect())
+    with opener.open(req,timeout=3) as response:
+        result=photo_sync.unseal(key,response.read(LIMIT+1),b":game-reply:"+hashlib.sha256(raw).digest())
+    if result.get("ok") is not True:raise ValueError(result.get("error") or "Other room unavailable.")
+    return result
+
+def response(key,raw,result):
+    return photo_sync.seal(key,result,b":game-reply:"+hashlib.sha256(raw).digest())
+
+def name(s):
+    return str(s or "Thermostat")[:64].strip() or "Thermostat"
+
+class Games:
+    def __init__(self,clock=time.monotonic):
+        self.clock=clock;self.lock=threading.RLock();self.operation=threading.Lock();self.match=None;self.previous=None
+
+    def expire(self):
+        m=self.match
+        if m and m["phase"] in ("waiting","incoming") and not m.get("joining") and self.clock()>=m["deadline"]:
+            self.match=None
+
+    def remember_finished(self):
+        m=self.match
+        if m and m["host"] and m["phase"] in ("finished","declined"):
+            self.previous=(self.clock()+300,m,self.snapshot())
+
+    def occupied(self):
+        self.expire()
+        return self.match is not None and self.match["phase"] in ("waiting","incoming","active")
+
+    def snapshot(self):
+        with self.lock:
+            self.expire();m=self.match
+            if self.previous and self.previous[0]<=self.clock():self.previous=None
+            if not m:return {}
+            s={"id":m["id"],"game":m["game"],"phase":m["phase"],"room":m["peer"]["name"],"player":0 if m["host"] else 1}
+            if m["phase"] in ("waiting","incoming"):
+                s["remaining"]=max(0,m["deadline"]-self.clock())
+            if m.get("state"):s["state"]=m["state"]
+            return copy.deepcopy(s)
+
+    def invite(self,peer,game,pin,local_name,port):
+        photo_sync._peer_address(peer)
+        if game not in game_rules.GAMES:raise ValueError("Unknown game.")
+        with self.lock:
+            if self.occupied():raise ValueError("Finish or leave your current match first.")
+            self.remember_finished()
+            m=dict(id=secrets.token_hex(16),key=secrets.token_bytes(32),host=True,peer=peer,
+                   game=game,phase="waiting",deadline=self.clock()+TTL)
+            self.match=m
+        try:
+            token,key=photo_sync.open_session(peer,pin,path=SESSION)
+            exchange(peer,INVITE,"X-IHA-Game-Session",token,key,
+                dict(id=m["id"],key=m["key"].hex(),game=game,name=local_name,port=port,
+                     ttl=max(0,m["deadline"]-self.clock())))
+        except Exception:
+            with self.lock:
+                if self.match is m and m["phase"]=="waiting":self.match=None
+            raise
+        return self.snapshot()
+
+    def receive_invite(self,client,payload):
+        mid,secret,game,port,ttl=(payload.get(k) for k in ("id","key","game","port","ttl"))
+        if not (isinstance(mid,str) and ID.fullmatch(mid) and isinstance(secret,str) and KEY.fullmatch(secret)
+                and isinstance(game,str) and game in game_rules.GAMES and type(port) is int and 1<=port<=65535
+                and type(ttl) in (int,float) and 0<ttl<=TTL):
+            raise ValueError("Invalid or expired invitation.")
+        peer=dict(host=client,port=port,name=name(payload.get("name")))
+        photo_sync._peer_address(peer)
+        with self.lock:
+            if self.occupied():raise ValueError("Other room is busy.")
+            self.remember_finished()
+            self.match=dict(id=mid,key=bytes.fromhex(secret),host=False,peer=peer,game=game,
+                phase="incoming",deadline=self.clock()+ttl)
+
+    def host_action(self,m,payload,player):
+        action=payload.get("action")
+        phase=m["phase"]
+        if action=="status":pass
+        elif action=="accept" and player==1:
+            if phase=="waiting":
+                m["phase"]="active";m["engine"]=game_rules.initial(m["game"]);m["state"]=game_rules.public(m["engine"])
+            elif phase not in ("active","finished"):raise ValueError("Invitation expired.")
+        elif action=="decline" and player==1 and phase=="waiting":
+            m["phase"]="declined"
+        elif action=="leave":
+            if phase=="active":
+                m["engine"]["result"]=str(1-player);m["engine"]["revision"]+=1
+                m["state"]=game_rules.public(m["engine"]);m["phase"]="finished"
+            elif phase=="waiting" and player==0:m["phase"]="declined"
+        elif action=="move" and phase=="active":
+            if type(payload.get("revision")) is not int or payload["revision"]!=m["engine"]["revision"]:
+                raise ValueError("Board changed. Try again.")
+            game_rules.apply(m["engine"],payload.get("move"),player)
+            m["state"]=game_rules.public(m["engine"])
+            if m["engine"]["result"]:m["phase"]="finished"
+        else:raise ValueError("Game action unavailable.")
+        return self.snapshot()
+
+    def rpc(self,mid,client,raw,allowed=True):
+        with self.lock:
+            self.expire();m=self.match
+            if not m or not m["host"] or m["id"]!=mid or m["peer"]["host"]!=client:
+                previous=self.previous
+                if previous and previous[0]>self.clock() and previous[1]["id"]==mid and previous[1]["peer"]["host"]==client:
+                    key=previous[1]["key"]
+                    payload=photo_sync.unseal(key,raw,b":game:"+RPC.encode())
+                    if payload.get("action") in ("status","leave","accept"):
+                        return response(key,raw,{"ok":True,"match":previous[2]})
+                raise ValueError("Match unavailable.")
+            key=m["key"];payload=photo_sync.unseal(key,raw,b":game:"+RPC.encode())
+            try:
+                if not allowed and payload.get("action") not in ("status","leave","decline"):
+                    raise ValueError("Games unavailable in the other room.")
+                snapshot=self.host_action(m,payload,1)
+                return response(key,raw,{"ok":True,"match":snapshot})
+            except ValueError as e:
+                return response(key,raw,{"ok":False,"error":str(e)})
+
+    def local_action(self,payload):
+        action=payload.get("action")
+        with self.lock:
+            self.expire();m=self.match
+            if not m or payload.get("id")!=m["id"]:
+                raise ValueError("Invitation expired or match unavailable.")
+            if action=="forget":
+                # Only finished/declined matches or disconnected guests may
+                # be abandoned locally; an active host must resign first.
+                if m["host"] and m["phase"] in ("active","waiting"):
+                    raise ValueError("Leave the match first.")
+                self.remember_finished();self.match=None;return {}
+            if m["host"]:return self.host_action(m,payload,0)
+            if m["phase"]=="incoming" and action not in ("accept","decline"):
+                raise ValueError("Accept the invitation first.")
+            if action=="accept":m["joining"]=True
+            data={k:payload[k] for k in ("action","move","revision") if k in payload}
+        try:
+            reply=exchange(m["peer"],RPC,"X-IHA-Game-Match",m["id"],m["key"],data)["match"]
+        except Exception:
+            with self.lock:
+                m.pop("joining",None)
+            # A decline never sticks locally even if the other panel is gone.
+            if action=="decline":
+                with self.lock:
+                    if self.match is m:self.match=None
+                return {}
+            raise
+        with self.lock:
+            m.pop("joining",None)
+            if self.match is not m:return self.snapshot()
+            if reply.get("id")!=m["id"] or reply.get("game")!=m["game"]:raise ValueError("Invalid match reply.")
+            m["phase"]=reply["phase"]
+            if reply.get("state"):m["state"]=reply["state"]
+            if action=="decline":self.match=None
+            return self.snapshot()

@@ -1,0 +1,319 @@
+"""Native, on-demand Games UI, with static rendered wooden chess art."""
+from __future__ import annotations
+import math
+from pathlib import Path
+import time
+from PyQt5.QtCore import Qt, QRectF, QTimer, QSize
+from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QRadialGradient, QLinearGradient
+from PyQt5.QtWidgets import QWidget, QPushButton, QLabel, QHBoxLayout, QVBoxLayout, QGridLayout, QScrollArea, QSizePolicy
+from game_rules import GAMES
+
+ART = Path(__file__).resolve().parent / "game_art"
+
+def action(text, color="#344860"):
+    b=QPushButton(text)
+    b.setMinimumHeight(48)
+    b.setStyleSheet("QPushButton{background:"+color+";color:white;border:0;border-radius:10px;padding:8px;font-size:18px;font-weight:700;} QPushButton:disabled{background:#303c4d;color:#8090a0;} QPushButton:pressed{background:#526984;}")
+    return b
+
+def label(text="",size=18,color="#d2dfef",bold=False):
+    l=QLabel(text);l.setTextFormat(Qt.PlainText);l.setWordWrap(True)
+    l.setStyleSheet(f"color:{color};font-size:{size}px;font-weight:{'700' if bold else '400'};background:transparent;")
+    return l
+
+class Square(QPushButton):
+    def __init__(self,game,index,art):
+        super().__init__();self.game=game;self.index=index;self.art=art;self.piece=".";self.mark="";self.setFocusPolicy(Qt.NoFocus)
+        self.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Expanding);self.setMinimumSize(0,0)
+        self.setAccessibleName(str(index));self.setAttribute(Qt.WA_AcceptTouchEvents,True)
+
+    def set_cell(self,piece,mark):
+        if (piece,mark)!=(self.piece,self.mark):self.piece=piece;self.mark=mark;self.update()
+
+    def paintEvent(self,event):
+        p=QPainter(self);p.setRenderHint(QPainter.Antialiasing);p.setRenderHint(QPainter.SmoothPixmapTransform)
+        r=QRectF(self.rect()); n=min(r.width(),r.height())
+        if self.game in ("chess","checkers"):
+            dark=(self.index//8+self.index%8)%2
+            pix=self.art.get("dark" if dark else "light")
+            if pix and not pix.isNull():p.drawPixmap(r,pix,QRectF(pix.rect()))
+            else:p.fillRect(r,QColor("#795137" if dark else "#e6c69a"))
+        elif self.game=="four":
+            p.fillRect(r,QColor("#245a99"));p.setPen(Qt.NoPen);p.setBrush(QColor("#142b44"));p.drawEllipse(r.adjusted(n*.10,n*.10,-n*.10,-n*.10))
+        else:
+            p.fillRect(r,QColor("#24384b"))
+            p.setPen(QPen(QColor("#486277"),2));p.drawRect(r.adjusted(1,1,-1,-1))
+        if self.mark in ("selected","last"):p.fillRect(r,QColor(252,218,94,110 if self.mark=="selected" else 65))
+        if self.piece!=".":
+            if self.game=="chess":
+                pix=self.art.get(("w" if self.piece.isupper() else "b")+self.piece.lower())
+                if pix and not pix.isNull():p.drawPixmap(r.adjusted(1,1,-1,-1),pix,QRectF(pix.rect()))
+            elif self.game in ("checkers","four"):
+                warm=self.piece in ("w","W","X")
+                a,b=("#e26345","#922c25") if warm else (("#fce383","#d1911d") if self.game=="four" else ("#5c6065","#17191d"))
+                q=r.adjusted(n*.10,n*.10,-n*.10,-n*.10)
+                p.setPen(Qt.NoPen);p.setBrush(QColor(0,0,0,100));p.drawEllipse(q.translated(1,n*.045))
+                g=QRadialGradient(q.center().x()-n*.12,q.center().y()-n*.16,n*.6);g.setColorAt(0,QColor(a));g.setColorAt(1,QColor(b))
+                p.setBrush(g);p.setPen(QPen(QColor(b),max(1,n*.025)));p.drawEllipse(q)
+                p.setBrush(Qt.NoBrush);p.setPen(QPen(QColor(a),max(1,n*.018)));p.drawEllipse(q.adjusted(n*.065,n*.065,-n*.065,-n*.065))
+                if self.game=="checkers" and self.piece.isupper():
+                    p.setFont(QFont("DejaVu Sans",max(10,int(n*.29)),QFont.Bold));p.setPen(QColor("#f7e0ad"));p.drawText(q,Qt.AlignCenter,"K")
+            else:
+                p.setPen(QPen(QColor("#74c8ff" if self.piece=="X" else "#ffba73"),max(3,n*.09),Qt.SolidLine,Qt.RoundCap))
+                q=r.adjusted(n*.25,n*.25,-n*.25,-n*.25)
+                if self.piece=="X":p.drawLine(q.topLeft(),q.bottomRight());p.drawLine(q.topRight(),q.bottomLeft())
+                else:p.setBrush(Qt.NoBrush);p.drawEllipse(q)
+        if self.game=="chess":
+            # On both orientations, labels follow algebraic square names.
+            row,col=divmod(self.index,8)
+            p.setFont(QFont("DejaVu Sans",max(6,int(n*.11)),QFont.Bold))
+            p.setPen(QColor("#e6cfab" if (row+col)%2 else "#795638"))
+            if col==getattr(self,"label_col",0):p.drawText(r.adjusted(2,1,-1,-1),Qt.AlignTop|Qt.AlignLeft,str(8-row))
+            if row==getattr(self,"label_row",7):p.drawText(r.adjusted(1,1,-2,-1),Qt.AlignBottom|Qt.AlignRight,chr(97+col))
+        if self.mark=="target":
+            p.setPen(Qt.NoPen);p.setBrush(QColor(55,172,105,200));p.drawEllipse(r.center(),n*.10,n*.10)
+        elif self.mark=="selected":
+            p.setBrush(Qt.NoBrush);p.setPen(QPen(QColor("#ffdb70"),3));p.drawRect(r.adjusted(2,2,-2,-2))
+        p.end()
+
+class Board(QWidget):
+    def __init__(self,game,player,clicked):
+        super().__init__();self.game=game;self.cells={};self.rows,self.cols=(3,3) if game=="tic" else (6,7) if game=="four" else (8,8)
+        art={}
+        if game in ("chess","checkers"):
+            for key in ("light","dark"):art[key]=QPixmap(str(ART/(key+".png")))
+        if game=="chess":
+            for key in [a+b for a in "wb" for b in "pnbrqk"]:art[key]=QPixmap(str(ART/(key+".png")))
+        layout=QGridLayout(self);layout.setContentsMargins(7,7,7,7);layout.setSpacing(0)
+        self.setStyleSheet("background:#65452e;border-radius:7px;")
+        for pos in range(self.rows*self.cols):
+            i=self.rows*self.cols-1-pos if player==1 and game in ("chess","checkers") else pos
+            b=Square(game,i,art);b.label_col=7 if player else 0;b.label_row=0 if player else 7;b.clicked.connect(lambda _,i=i:clicked(i));layout.addWidget(b,pos//self.cols,pos%self.cols);self.cells[i]=b
+        self.setSizePolicy(QSizePolicy.Fixed,QSizePolicy.Fixed)
+
+    def resize_to(self,width,height):
+        cell=max(20,min((width-14)//self.cols,(height-14)//self.rows))
+        size=QSize(cell*self.cols+14,cell*self.rows+14)
+        if self.size()!=size:self.setFixedSize(size)
+
+    def set_position(self,state,selected,targets):
+        last=state.get("last",[])
+        for i,p in enumerate(state["board"]):
+            mark="selected" if i==selected else "target" if i in targets else "last" if i in last else ""
+            self.cells[i].set_cell(p,mark)
+
+class GameCenter:
+    """Lives inside AppsController; widgets and remote polling only when needed."""
+    def __init__(self,controller):
+        self.c=controller;self.w=controller.window;self.match={};self.deadline=0.;self.expiry=QTimer(controller)
+        self.expiry.setSingleShot(True);self.expiry.timeout.connect(self.expired)
+        self.banner=None;self.banner_text=None;self.b_accept=None;self.b_decline=None
+        self.view=None;self.board=None;self.key=None;self.selected=-1;self.promotion=[];self.promo_box=None
+        self.state_text=None;self.error_text=None;self.countdown=None;self.inflight=False;self.last_action=0.;self.disconnect=False
+        self.last_refresh=0.;self.expired_id=None;self.choice=None;self.waiting_for_peers=False;self.lobby_generation=0
+
+    def open(self):
+        self.c.mode="games";self.show_view(force=True);self.c.reconcile();self.w.position_sleep_controls()
+
+    def closed(self):
+        self.view=None;self.board=None;self.key=None;self.choice=None;self.selected=-1;self.promotion=[]
+        self.lobby_generation+=1;self.waiting_for_peers=False
+
+    def expired(self):
+        if self.match.get("phase") in ("incoming","waiting") and time.monotonic()>=self.deadline:
+            self.expired_id=self.match.get("id");self.match={};self.hide_banner()
+            if self.c.mode=="games":self.show_view(force=True)
+
+    def update(self,match,observed=None):
+        if self.inflight or (observed is not None and observed<self.last_action):return
+        old=self.match
+        self.match=match if isinstance(match,dict) else {}
+        phase=self.match.get("phase")
+        if phase in ("incoming","waiting") and self.match.get("id")==self.expired_id:
+            self.match={};phase=None
+        if phase in ("incoming","waiting"):
+            until=time.monotonic()+min(60,max(0,self.match.get("remaining",0)))
+            if old.get("id")==self.match.get("id") and old.get("phase")==phase and self.deadline:
+                until=min(until,self.deadline)
+            self.deadline=until
+            self.expiry.start(max(1,math.ceil((until-time.monotonic())*1000)))
+        else:self.expiry.stop();self.deadline=0
+        if self.c.mode=="games":
+            if self.match.get("id")!=old.get("id") or self.match.get("phase")!=old.get("phase") or (not self.choice and self.key is None):
+                self.show_view(force=True)
+            else:self.show_view()
+        self.reconcile_banner()
+        if (self.c.mode=="games" and self.match.get("player")==1 and phase=="active"
+                and self.c.surface.isVisible() and not self.inflight and time.monotonic()-self.last_refresh>=(4 if self.disconnect else 1)):
+            self.last_refresh=time.monotonic();self.send("status",quiet=True)
+
+    def hide_banner(self):
+        if self.banner:self.banner.hide()
+
+    def reconcile_banner(self):
+        if self.match.get("phase")!="incoming" or time.monotonic()>=self.deadline:
+            self.hide_banner();return
+        w=self.w
+        if (w.photo_frame_interrupted() or w.camera_presentation_active() or w.assistant_overlay.is_active()
+                or self.c.temporary.isVisible() or self.c.mode=="draw" or (self.c.locks or {}).get("games")):
+            self.hide_banner();return
+        if self.banner is None:
+            self.banner=QWidget(w);self.banner.setObjectName("gameInvite");self.banner.setStyleSheet("QWidget#gameInvite{background:#203850;border:2px solid #5c92c2;border-radius:15px;}")
+            root=QVBoxLayout(self.banner);root.setContentsMargins(14,10,14,10);root.setSpacing(8)
+            self.banner_text=label("",19,"white",True);root.addWidget(self.banner_text)
+            row=QHBoxLayout();self.b_accept=action("Accept","#187a53");self.b_decline=action("Decline","#526174")
+            self.b_accept.clicked.connect(lambda:self.send("accept"));self.b_decline.clicked.connect(lambda:self.send("decline"));row.addWidget(self.b_accept);row.addWidget(self.b_decline);root.addLayout(row)
+        self.banner_text.setText(f'{self.match["room"]} invites you to {GAMES[self.match["game"]]}  ·  {max(0,math.ceil(self.deadline-time.monotonic()))}s')
+        self.b_accept.setEnabled(not self.inflight);self.b_decline.setEnabled(not self.inflight)
+        width=min(520,w.width()-28);self.banner.setFixedWidth(width);self.banner.adjustSize();self.banner.move((w.width()-width)//2,12);self.banner.show();self.banner.raise_()
+
+    def command(self,path,payload,quiet=False,on_success=None):
+        if self.inflight:return
+        self.inflight=True;self.render()
+        def done(result):
+            self.inflight=False;self.last_action=time.monotonic();self.disconnect=False
+            new=result.get("match") or {}
+            if not quiet or (new.get("state") or {}).get("revision")!=(self.match.get("state") or {}).get("revision"):
+                self.selected=-1;self.promotion=[]
+            self.update(new)
+            if on_success:on_success()
+            self.render()
+        def failed(error):
+            self.inflight=False;self.last_action=time.monotonic();self.disconnect=True
+            if not quiet:self.c.notify(str(error)[:160])
+            else:self.last_refresh=time.monotonic()
+            self.render();self.reconcile_banner()
+        if not self.c.submit("game-command",lambda:self.c.api.post(path,payload,timeout=12 if path.endswith("/invite") else 5),done,failed):
+            self.inflight=False
+
+    def send(self,act,quiet=False,**extra):
+        if not self.match:return
+        if act in ("accept","decline") and self.deadline<=time.monotonic():self.expired();return
+        def accepted():
+            if (act=="accept" and self.match.get("phase")=="active" and not self.w.photo_frame_interrupted()
+                    and not self.w.camera_presentation_active() and not self.w.assistant_overlay.is_active()):
+                if self.w.photo_frame_active():self.w.close_photo_frame()
+                self.c.close()
+                self.w.set_page("Apps",force=True);self.open()
+        self.command("/api/apps/games/action",dict(id=self.match["id"],action=act,**extra),quiet,accepted if act=="accept" else None)
+
+    def choose(self,game):
+        self.choice=game;self.show_view(force=True)
+        self.scan()
+
+    def scan(self):
+        if self.waiting_for_peers:return
+        self.waiting_for_peers=True;generation=self.lobby_generation
+        self.peers_label.setText("Finding rooms…")
+        def done(data):
+            if generation!=self.lobby_generation:return
+            self.waiting_for_peers=False
+            if not self.choice or self.c.mode!="games":return
+            peers=data.get("peers") or []
+            self.peers_label.setText("Choose a room" if peers else "No other thermostats found. Tap Refresh.")
+            for i in reversed(range(self.peers_layout.count())):
+                item=self.peers_layout.takeAt(i)
+                if item.widget():item.widget().deleteLater()
+            for peer in peers[:64]:
+                b=action(str(peer.get("name","Thermostat")));b.setAccessibleName("Invite "+str(peer.get("name")))
+                b.clicked.connect(lambda _,pid=peer["id"]:self.command("/api/apps/games/invite",{"peerId":pid,"game":self.choice}))
+                self.peers_layout.addWidget(b)
+            self.peers_layout.addStretch()
+        def failed(_):done({})
+        if not self.c.submit("game-discover",lambda:self.c.api.get("/api/house/peers",timeout=4),done,failed):self.waiting_for_peers=False
+
+    def show_view(self,force=False):
+        if self.c.mode!="games":return
+        phase=self.match.get("phase","");game=self.match.get("game")
+        key=(self.match.get("id"),phase,self.choice)
+        if not force and self.key==key:self.render();return
+        self.key=key;self.board=None;self.state_text=None;self.error_text=None;self.countdown=None;self.promo_box=None
+        self.selected=-1;self.promotion=[];self.lobby_generation+=1;self.waiting_for_peers=False
+        root=self.c.section(GAMES.get(game or self.choice,"Games"),self.c.close)
+        self.view=root
+        if phase in ("active","finished") and self.match.get("state"):
+            self.choice=None;state=self.match["state"];row=QHBoxLayout();root.addLayout(row,1)
+            self.board=Board(game,self.match["player"],self.tap)
+            self.board.resize_to(max(160,int(self.w.width()*.63)),max(160,self.w.height()-106))
+            row.addWidget(self.board,0,Qt.AlignVCenter)
+            side=QVBoxLayout();side.setSpacing(12);row.addLayout(side,1)
+            side.addWidget(label("Playing "+self.match["room"],24,"white",True))
+            color=("White" if self.match["player"]==0 else "Black") if game=="chess" else ("Red" if self.match["player"]==0 else "Black" if game=="checkers" else "Yellow") if game!="tic" else ("X" if self.match["player"]==0 else "O")
+            side.addWidget(label("You play "+color,19))
+            self.state_text=label("",24,"#92d4b5",True);side.addWidget(self.state_text)
+            self.error_text=label("",16,"#ffbb81");side.addWidget(self.error_text)
+            self.promo_box=QWidget();prom=QGridLayout(self.promo_box);prom.setContentsMargins(0,0,0,0)
+            for i,(ch,title) in enumerate(zip("qrbn",("Queen","Rook","Bishop","Knight"))):
+                b=action(title);b.clicked.connect(lambda _,p=ch:self.promote(p));prom.addWidget(b,i//2,i%2)
+            side.addWidget(self.promo_box);self.promo_box.hide();side.addStretch()
+            b=action("New game" if phase=="finished" else "Resign", "#8f3f43" if phase!="finished" else "#287a59")
+            b.clicked.connect(lambda:self.send("forget" if phase=="finished" else "leave"));side.addWidget(b)
+            if self.match["player"]==1 and phase=="active":
+                self.abandon=action("Leave disconnected game");self.abandon.clicked.connect(lambda:self.send("forget"));side.addWidget(self.abandon);self.abandon.hide()
+            else:self.abandon=None
+        elif phase in ("waiting","incoming"):
+            self.choice=None;root.addStretch()
+            root.addWidget(label(("Waiting for " if phase=="waiting" else "Invitation from ")+self.match["room"],30,"white",True),0,Qt.AlignCenter)
+            self.countdown=label("",22);self.countdown.setAlignment(Qt.AlignCenter);root.addWidget(self.countdown)
+            if phase=="incoming":
+                b=action("Accept","#287a59");b.clicked.connect(lambda:self.send("accept"));root.addWidget(b)
+                b=action("Decline");b.clicked.connect(lambda:self.send("decline"));root.addWidget(b)
+            root.addStretch()
+        elif phase=="declined":
+            root.addStretch();root.addWidget(label("Invitation declined or cancelled.",24,"white",True),0,Qt.AlignCenter)
+            b=action("New game");b.clicked.connect(lambda:self.send("forget"));root.addWidget(b);root.addStretch()
+        elif self.choice:
+            b=action("Choose a different game");b.clicked.connect(self.back_to_lobby);root.addWidget(b)
+            self.peers_label=label("Finding rooms…",22);root.addWidget(self.peers_label)
+            scroll=QScrollArea();scroll.setWidgetResizable(True);child=QWidget();self.peers_layout=QVBoxLayout(child);scroll.setWidget(child);root.addWidget(scroll,1)
+            b=action("Refresh");b.clicked.connect(self.scan);root.addWidget(b)
+        else:
+            grid=QGridLayout();grid.setSpacing(16);root.addLayout(grid,1)
+            for i,(game,title) in enumerate(GAMES.items()):
+                b=action(title,["#315e8a","#28669b","#9a4c39","#72543e"][i]);b.setMinimumHeight(105)
+                b.setStyleSheet(b.styleSheet()+"QPushButton{font-size:27px;}")
+                b.clicked.connect(lambda _,g=game:self.choose(g));grid.addWidget(b,i//2,i%2)
+        self.render()
+
+    def back_to_lobby(self):
+        self.choice=None;self.show_view(force=True)
+
+    def render(self):
+        if self.c.mode!="games" or self.view is None:return
+        if self.countdown is not None:
+            self.countdown.setText(f"{max(0,math.ceil(self.deadline-time.monotonic()))} seconds remaining")
+        if self.board is None:return
+        s=self.match.get("state") or {};phase=self.match.get("phase");player=self.match.get("player")
+        if not s:return
+        result=s.get("result")
+        if result:message="Draw" if result=="draw" else "You won!" if result==str(player) else self.match["room"]+" won"
+        elif s["turn"]==player:message="Your turn"+(" — check!" if s.get("check") else "")
+        else:message="Waiting for "+self.match["room"]
+        self.state_text.setText(message)
+        self.error_text.setText("Connection interrupted. Retrying…" if self.disconnect else "Sending…" if self.inflight and s.get("turn")==player else "Choose a piece, then its destination." if s["game"] in ("chess","checkers") and s["turn"]==player and not result else "")
+        if getattr(self,"abandon",None):self.abandon.setVisible(self.disconnect)
+        if s.get("forced",-1)>=0 and s["turn"]==player:self.selected=s["forced"]
+        targets={m[1] for m in s["legal"] if m[0]==self.selected} if self.selected>=0 and s["turn"]==player else set()
+        self.board.resize_to(max(160,int(self.w.width()*.63)),max(160,self.w.height()-106))
+        self.board.set_position(s,self.selected,targets)
+        self.promo_box.setVisible(bool(self.promotion))
+
+    def tap(self,i):
+        if self.inflight:return
+        s=self.match.get("state",{})
+        if s.get("result") or s.get("turn")!=self.match.get("player") or not s:return
+        moves=s["legal"]
+        if s["game"] in ("tic","four"):
+            j=i%7 if s["game"]=="four" else i
+            m=[-1,j,""]
+            if m in moves:self.send("move",move=m,revision=s["revision"])
+            return
+        choices=[m for m in moves if m[0]==self.selected and m[1]==i]
+        if choices:
+            if len(choices)>1:self.promotion=choices;self.render()
+            else:self.send("move",move=choices[0],revision=s["revision"])
+        elif any(m[0]==i for m in moves):self.selected=i;self.promotion=[];self.render()
+
+    def promote(self,piece):
+        for m in self.promotion:
+            if m[2]==piece:self.send("move",move=m,revision=self.match["state"]["revision"]);break

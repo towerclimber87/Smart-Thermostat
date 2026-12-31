@@ -85,6 +85,9 @@ _SESSION_LOCK = threading.Lock()
 _DRAW_SESSIONS = {}
 _DRAW_ATTEMPTS = {}
 _DRAW_SESSION_LOCK = threading.Lock()
+_GAME_SESSIONS = {}
+_GAME_ATTEMPTS = {}
+_GAME_SESSION_LOCK = threading.Lock()
 
 
 class PeerSessionBusy(ValueError):
@@ -128,8 +131,9 @@ def _pin_check(key, pin):
     return hmac.new(key, b"photo-session-pin:" + pin.encode("ascii"), hashlib.sha256).digest()
 
 
-def issue_session(payload, client, instance, pin, *, draw=False):
-    sessions, attempts_by_ip, lock = (_DRAW_SESSIONS, _DRAW_ATTEMPTS, _DRAW_SESSION_LOCK) if draw else (_SESSIONS, _ATTEMPTS, _SESSION_LOCK)
+def issue_session(payload, client, instance, pin, *, draw=False, game=False):
+    sessions, attempts_by_ip, lock = ((_GAME_SESSIONS, _GAME_ATTEMPTS, _GAME_SESSION_LOCK) if game else
+        (_DRAW_SESSIONS, _DRAW_ATTEMPTS, _DRAW_SESSION_LOCK) if draw else (_SESSIONS, _ATTEMPTS, _SESSION_LOCK))
     if not lan_ip(client) or not valid_pin(pin) or not isinstance(payload, dict):
         raise ValueError("Photo session unavailable")
     if payload.get("houseId") not in (None, "", instance):
@@ -161,12 +165,13 @@ def issue_session(payload, client, instance, pin, *, draw=False):
         server_pub = _public(private)
         token = secrets.token_hex(16)
         key = _session_key(private, client_pub, pin, token, instance, client_pub, server_pub)
-        sessions[token] = (now + (30.0 if draw else _SESSION_TTL), client, key, _pin_check(key, pin))
+        sessions[token] = (now + (30.0 if draw or game else _SESSION_TTL), client, key, _pin_check(key, pin))
     return {"ok":True, "session":token, "houseId":instance, "publicKey":server_pub.hex()}
 
 
-def session_key(token, client, pin, *, draw=False):
-    sessions, lock = (_DRAW_SESSIONS, _DRAW_SESSION_LOCK) if draw else (_SESSIONS, _SESSION_LOCK)
+def session_key(token, client, pin, *, draw=False, game=False):
+    sessions, lock = ((_GAME_SESSIONS, _GAME_SESSION_LOCK) if game else
+        (_DRAW_SESSIONS, _DRAW_SESSION_LOCK) if draw else (_SESSIONS, _SESSION_LOCK))
     _hex(token, 16)
     with lock:
         record = sessions.get(token)
@@ -175,7 +180,7 @@ def session_key(token, client, pin, *, draw=False):
         if not hmac.compare_digest(record[3], _pin_check(record[2], pin)):
             del sessions[token]
             raise ValueError("Photo session credentials changed")
-        if draw:
+        if draw or game:
             del sessions[token]  # single-use: encrypted requests cannot be replayed
         return record[2]
 
