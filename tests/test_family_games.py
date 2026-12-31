@@ -121,6 +121,72 @@ class TransportTests(unittest.TestCase):
                     self.assertEqual(guest_act("forget"),{})
                     self.assertEqual(host.snapshot(),{})
             finally:http.shutdown();http.server_close();t.join(1)
+    def test_authenticated_host_and_guest_end_with_lost_push_fallback(self):
+        # Real encrypted HTTP, switching the single test listener to the
+        # receiving panel for each direction (production uses two listeners).
+        with patch.object(photo_sync,"lan_ip",return_value=True), patch.object(server,"_photo_sync_pin",return_value="4321"), patch.object(server,"_games_allowed",return_value=True):
+            http=ThreadingHTTPServer(("127.0.0.1",0),server.SmartThermostatHandler)
+            t=threading.Thread(target=http.serve_forever,daemon=True);t.start()
+            port=http.server_address[1];peer=dict(host="127.0.0.1",port=port,id=server._HOUSE_ID,name="Bedroom")
+            try:
+                for terminator,finished,drop_push in ((0,False,False),(1,False,False),(0,True,False),(1,True,False),(0,False,True)):
+                    with self.subTest(terminator=terminator,finished=finished,drop_push=drop_push):
+                        host,guest=fg.Games(),fg.Games()
+                        with patch.object(server,"_GAME_CENTER",guest):
+                            mid=host.invite(peer,"tic","4321","Kitchen",port)["id"]
+                        with patch.object(server,"_GAME_CENTER",host):
+                            guest.local_action(dict(id=mid,action="accept"))
+                            if finished:
+                                for i in (0,1):
+                                    host.local_action(dict(id=mid,action="move",move=[-1,i,""],revision=2*i))
+                                    guest.local_action(dict(id=mid,action="move",move=[-1,3+i,""],revision=2*i+1))
+                                host.local_action(dict(id=mid,action="move",move=[-1,2,""],revision=4))
+                                self.assertEqual(guest.local_action(dict(id=mid,action="status"))["phase"],"finished")
+                        if terminator==0:
+                            with patch.object(server,"_GAME_CENTER",guest):
+                                if drop_push:
+                                    with patch.object(fg,"exchange",side_effect=OSError("peer temporarily offline")):
+                                        host.local_action(dict(id=mid,action="leave"))
+                                    self.assertEqual(guest.snapshot()["phase"],"active")
+                                    with patch.object(server,"_GAME_CENTER",host):
+                                        guest.local_action(dict(id=mid,action="status"))
+                                else:
+                                    host.local_action(dict(id=mid,action="end" if finished else "leave"))
+                        else:
+                            with patch.object(server,"_GAME_CENTER",host):
+                                guest.local_action(dict(id=mid,action="end" if finished else "leave"))
+                        for center in (host,guest):
+                            snapshot=center.snapshot()
+                            self.assertEqual(snapshot["phase"],"ended")
+                            self.assertEqual(snapshot["endedBy"],terminator)
+                            self.assertEqual(snapshot["endReason"],"end" if finished else "resign")
+                            self.assertEqual(snapshot["state"]["result"],"0" if finished else str(1-terminator))
+                            self.assertFalse(center.occupied())
+                        # A normal local cleanup does not lose the final result for a late guest.
+                        host.local_action(dict(id=mid,action="forget"))
+                        self.assertEqual(host.snapshot(),{})
+                        self.assertEqual(host.previous[2]["phase"],"ended")
+            finally:http.shutdown();http.server_close();t.join(1)
+
+    def test_end_notice_authenticated_idempotent_and_ignores_stale_reply(self):
+        host,guest=fg.Games(),fg.Games()
+        mid="a"*32;key=b"x"*32;peer={"host":"192.168.1.10","port":8080,"name":"Room"}
+        engine=rules.initial("tic")
+        guest.match=dict(id=mid,key=key,host=False,peer=peer,game="tic",phase="active",state=rules.public(engine))
+        stale=dict(guest.snapshot())
+        terminal=dict(action="end_notice",endedBy=0,endReason="resign",state=rules.public(engine))
+        raw=photo_sync.seal(key,terminal,b":game:"+fg.RPC.encode())
+        with self.assertRaises(ValueError):guest.rpc(mid,"192.168.1.11",raw)
+        with self.assertRaises(Exception):guest.rpc(mid,peer["host"],photo_sync.seal(b"z"*32,terminal,b":game:"+fg.RPC.encode()))
+        def status_race(*args):
+            guest.rpc(mid,peer["host"],raw,allowed=False)
+            return {"match":stale}
+        with patch.object(fg,"exchange",side_effect=status_race):
+            self.assertEqual(guest.local_action(dict(id=mid,action="status"))["phase"],"ended")
+        guest.rpc(mid,peer["host"],raw)
+        self.assertEqual(guest.snapshot()["phase"],"ended")
+        self.assertFalse(guest.occupied())
+
     def test_remote_local_api_denied_and_pin_lock(self):
         with patch.object(server,"_games_allowed",return_value=False):
             for ip in ("192.168.1.8","127.0.0.1"):
@@ -133,7 +199,7 @@ os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"native_app"))
 from PyQt5.QtCore import QTimer, QCoreApplication, QEvent, Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication,QPushButton,QLabel
 import main
 import apps_ui
 from camera_view import CameraController,CameraScreen
@@ -173,6 +239,55 @@ class GamesUITests(unittest.TestCase):
                     g.tap(36);send.assert_called_once_with("move",move=[52,36,""],revision=0)
                 if os.environ.get("GAME_SCREENSHOT"):w.grab().save(os.environ["GAME_SCREENSHOT"])
                 c.close();self.assertIsNone(g.board)
+                # Four illustrated launcher tiles, not text-only buttons.
+                g.match={};w.resize(800,480);g.open();self.app.processEvents()
+                tiles=[b for b in c.surface.findChildren(QPushButton) if b.isVisible() and b.accessibleName() in rules.GAMES.values()]
+                self.assertEqual(len(tiles),4)
+                self.assertEqual(len({b.icon().cacheKey() for b in tiles}),4)
+                self.assertTrue(all(not b.icon().isNull() and b.size()==c.page.tiles["games"][0].size() for b in tiles))
+                self.assertTrue(all(b.mapTo(c.surface,b.rect().bottomRight()).x()<w.width() for b in tiles))
+                if os.environ.get("GAME_LOBBY_SCREENSHOT"):w.grab().save(os.environ["GAME_LOBBY_SCREENSHOT"])
+                QTest.mouseClick(next(b for b in tiles if b.accessibleName()=="Connect Four"),Qt.LeftButton)
+                self.assertEqual(g.choice,"four")
+                g.back_to_lobby()
+                # Explicit end clears either player's visible board and goes
+                # home, while a natural finish remains to show its result.
+                g.match=dict(id="c"*32,phase="active",room="Bedroom",game="tic",player=1,state=rules.public(rules.initial("tic")))
+                g.show_view(force=True)
+                completed=copy.deepcopy(g.match);completed["phase"]="finished";completed["state"]["result"]="0"
+                g.update(completed);self.assertIsNotNone(g.board);self.assertEqual(w.current_name,"Apps")
+                terminal={**completed,"phase":"ended","endedBy":0,"endReason":"end"}
+                g.update(terminal);self.assertEqual(w.current_name,"Thermostat");self.assertEqual(c.mode,"");self.assertIsNone(g.board)
+                w.set_page("Apps");g.open()
+                g.update(terminal);self.assertEqual(c.mode,"games");self.assertEqual(w.current_name,"Apps")
+                g.update(completed);self.assertIsNone(g.board)  # stale response cannot resurrect a finished board
+                # Starting a new game locally stays in its menu; the same
+                # terminal snapshot on the other panel still goes home.
+                active=dict(id="d"*32,phase="finished",room="Bedroom",game="tic",player=0,state=completed["state"])
+                g.update(active)
+                g.inflight=True
+                g.send("end",new_game=True)
+                self.assertEqual(g.pending_end,(active["id"],"end",True))
+                g.inflight=False
+                with patch.object(g,"send") as send:
+                    g.flush_end()
+                    send.assert_called_once_with("end",new_game=True)
+                self.assertIsNone(g.pending_end)
+                g.update({**active,"phase":"ended","endedBy":0,"endReason":"end"},new_game=True)
+                self.assertEqual(c.mode,"games");self.assertIsNone(g.board)
+                # Camera remains in charge and returns to Thermostat after end.
+                g.update({**active,"id":"e"*32,"phase":"active"})
+                w.camera_controller.prior="Apps"
+                with patch.object(w,"camera_trigger_active",return_value=True),patch.object(w,"set_page") as switch:
+                    g.update({**active,"id":"e"*32,"phase":"ended","endedBy":1,"endReason":"resign"})
+                    switch.assert_not_called()
+                    self.assertEqual(w.camera_controller.prior,"Thermostat")
+                w.camera_controller.prior=None;self.assertEqual(c.mode,"")
+                # Ending a background match must not dismiss unsent drawing.
+                w.set_page("Apps");c.open_draw();canvas=c.canvas
+                g.update({**active,"id":"f"*32,"phase":"ended","endedBy":1,"endReason":"resign"})
+                self.assertIs(c.canvas,canvas);self.assertEqual(c.mode,"draw")
+                c.close()
             finally:
                 self.app.removeEventFilter(w);w.close();w.deleteLater()
                 QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete);self.app.processEvents()

@@ -51,7 +51,7 @@ class Games:
 
     def remember_finished(self):
         m=self.match
-        if m and m["host"] and m["phase"] in ("finished","declined"):
+        if m and m["host"] and m["phase"] in ("finished","declined","ended"):
             self.previous=(self.clock()+300,m,self.snapshot())
 
     def occupied(self):
@@ -67,6 +67,8 @@ class Games:
             if m["phase"] in ("waiting","incoming"):
                 s["remaining"]=max(0,m["deadline"]-self.clock())
             if m.get("state"):s["state"]=m["state"]
+            if m["phase"]=="ended":
+                s["endedBy"]=m["endedBy"];s["endReason"]=m["endReason"]
             return copy.deepcopy(s)
 
     def invite(self,peer,game,pin,local_name,port):
@@ -113,11 +115,17 @@ class Games:
             elif phase not in ("active","finished"):raise ValueError("Invitation expired.")
         elif action=="decline" and player==1 and phase=="waiting":
             m["phase"]="declined"
-        elif action=="leave":
+        elif action in ("leave","end"):
+            # A natural win/draw remains "finished" until a player explicitly
+            # ends it. A resignation ends the match and awards the other player.
             if phase=="active":
                 m["engine"]["result"]=str(1-player);m["engine"]["revision"]+=1
-                m["state"]=game_rules.public(m["engine"]);m["phase"]="finished"
+                m["state"]=game_rules.public(m["engine"])
+                m.update(phase="ended",endedBy=player,endReason="resign")
+            elif phase=="finished":
+                m.update(phase="ended",endedBy=player,endReason="end")
             elif phase=="waiting" and player==0:m["phase"]="declined"
+            elif phase!="ended":raise ValueError("Game action unavailable.")
         elif action=="move" and phase=="active":
             if type(payload.get("revision")) is not int or payload["revision"]!=m["engine"]["revision"]:
                 raise ValueError("Board changed. Try again.")
@@ -130,17 +138,32 @@ class Games:
     def rpc(self,mid,client,raw,allowed=True):
         with self.lock:
             self.expire();m=self.match
+            if m and not m["host"] and m["id"]==mid and m["peer"]["host"]==client:
+                # Host-to-guest terminal notice uses the very same encrypted
+                # match capability, source-address check and replay-safe ID.
+                # It cannot move pieces or open UI, even when the app is locked.
+                key=m["key"];payload=photo_sync.unseal(key,raw,b":game:"+RPC.encode())
+                if (payload.get("action")!="end_notice" or payload.get("endedBy")!=0
+                        or payload.get("endReason") not in ("resign","end")
+                        or (m["phase"] not in ("active","finished","ended") and not m.get("joining"))):
+                    return response(key,raw,{"ok":False,"error":"Invalid game end notice."})
+                if m["phase"]!="ended":
+                    m.update(phase="ended",endedBy=0,endReason=payload["endReason"])
+                    state=payload.get("state")
+                    if isinstance(state,dict) and state.get("game")==m["game"]:
+                        m["state"]=state
+                return response(key,raw,{"ok":True,"match":self.snapshot()})
             if not m or not m["host"] or m["id"]!=mid or m["peer"]["host"]!=client:
                 previous=self.previous
                 if previous and previous[0]>self.clock() and previous[1]["id"]==mid and previous[1]["peer"]["host"]==client:
                     key=previous[1]["key"]
                     payload=photo_sync.unseal(key,raw,b":game:"+RPC.encode())
-                    if payload.get("action") in ("status","leave","accept"):
+                    if payload.get("action") in ("status","leave","end","accept"):
                         return response(key,raw,{"ok":True,"match":previous[2]})
                 raise ValueError("Match unavailable.")
             key=m["key"];payload=photo_sync.unseal(key,raw,b":game:"+RPC.encode())
             try:
-                if not allowed and payload.get("action") not in ("status","leave","decline"):
+                if not allowed and payload.get("action") not in ("status","leave","end","decline"):
                     raise ValueError("Games unavailable in the other room.")
                 snapshot=self.host_action(m,payload,1)
                 return response(key,raw,{"ok":True,"match":snapshot})
@@ -159,16 +182,35 @@ class Games:
                 if m["host"] and m["phase"] in ("active","waiting"):
                     raise ValueError("Leave the match first.")
                 self.remember_finished();self.match=None;return {}
-            if m["host"]:return self.host_action(m,payload,0)
-            if m["phase"]=="incoming" and action not in ("accept","decline"):
-                raise ValueError("Accept the invitation first.")
-            if action=="accept":m["joining"]=True
-            data={k:payload[k] for k in ("action","move","revision") if k in payload}
+            host_result=None
+            if m["host"]:
+                host_result=self.host_action(m,payload,0)
+                if (action not in ("leave","end") or host_result.get("phase")!="ended"
+                        or host_result.get("endedBy")!=0):
+                    return host_result
+            else:
+                if m["phase"]=="ended":return self.snapshot()
+                if m["phase"]=="incoming" and action not in ("accept","decline"):
+                    raise ValueError("Accept the invitation first.")
+                if action=="accept":m["joining"]=True
+                data={k:payload[k] for k in ("action","move","revision") if k in payload}
+        if host_result is not None:
+            # One best-effort push, outside the match lock. In-flight status
+            # requests remain responsive; if the guest is unreachable it can
+            # still learn the terminal result via its normal status request.
+            try:
+                exchange(m["peer"],RPC,"X-IHA-Game-Match",m["id"],m["key"],
+                         dict(action="end_notice",endedBy=0,endReason=host_result["endReason"],
+                              state=host_result.get("state")))
+            except Exception:
+                pass
+            return host_result
         try:
             reply=exchange(m["peer"],RPC,"X-IHA-Game-Match",m["id"],m["key"],data)["match"]
         except Exception:
             with self.lock:
                 m.pop("joining",None)
+                if self.match is m and m["phase"]=="ended":return self.snapshot()
             # A decline never sticks locally even if the other panel is gone.
             if action=="decline":
                 with self.lock:
@@ -179,7 +221,12 @@ class Games:
             m.pop("joining",None)
             if self.match is not m:return self.snapshot()
             if reply.get("id")!=m["id"] or reply.get("game")!=m["game"]:raise ValueError("Invalid match reply.")
+            # A delayed status/move reply cannot revive a match already ended
+            # by the host's authenticated push while this request was in flight.
+            if m["phase"]=="ended":return self.snapshot()
             m["phase"]=reply["phase"]
             if reply.get("state"):m["state"]=reply["state"]
+            if m["phase"]=="ended":
+                m["endedBy"]=reply["endedBy"];m["endReason"]=reply["endReason"]
             if action=="decline":self.match=None
             return self.snapshot()

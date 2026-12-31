@@ -1,0 +1,35 @@
+Smart Thermostat 17.65 | December 31, 2026
+Base: Smart Thermostat 17.64 (including Chores integration).
+
+GAME END / RESIGN
+- Explicit resignation ends the match, awards the opponent the proper result,
+  and returns both panels from their open game boards to Thermostat.
+- Normal wins/draws still show the result until End game or New game is chosen.
+  End game returns both panels home; New game ends the old match for the
+  opponent and keeps the initiating panel in the Games chooser.
+- Host-authoritative terminal state is distinct from a natural finished result.
+  The host sends one best-effort encrypted, match-scoped notice to the guest
+  on explicit end. Guest actions use the existing authenticated host RPC.
+  The existing visible-guest status refresh (also while displaying the result)
+  recovers a missed notice. Stale replies cannot resurrect terminated matches.
+- A Resign/End tap during an in-flight move/status request is honored once
+  that request finishes, only for that same match. No retry queue or new
+  background polling on closed games. Terminal match data stays in RAM only.
+- If a camera trigger is active, it retains priority and returns to Thermostat
+  afterwards. Ending a background game never interrupts another app or
+  discards an unsent drawing. Ordinary Back still resumes a game later.
+- If a peer is disconnected it cannot receive an immediate notification;
+  normal reconnect/status recovery applies when the peer becomes reachable.
+  Both playing thermostats should be updated to 17.65.
+
+GAME MENU
+- Replace the four text bars with individually illustrated Tic-Tac-Toe,
+  Connect Four, Checkers and Chess tiles in the same style/size as Apps.
+- Native lightweight QPainter icons depict their actual board colors,
+  chips/pieces, and existing original wooden chess art. No new assets,
+  dependencies, services or SD card writes. Room picker and rules unchanged.
+
+Validation: encrypted HTTP host/guest resignation and natural-game end,
+lost-notice fallback, authentication, duplicate notice and stale reply,
+native icons and selection, end navigation, camera priority and Draw Pad
+preservation. Physical two-thermostat deployment remains to be tested.
