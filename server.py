@@ -18235,6 +18235,14 @@ def _draw_get(handler, path, query):
             return _json(handler, 200, {"ok": True, "locks": _draw_locks()})
         except RuntimeError:
             return _json(handler, 503, {"ok": False, "error": "App lock settings unavailable."})
+    if path == "/api/apps/gallery":
+        try:
+            locked = _draw_locks()["storage"] or _screen_lock_status_payload()["locked"]
+        except RuntimeError:
+            return _json(handler, 503, {"ok":False,"error":"App lock settings unavailable."})
+        if locked:
+            return _json(handler, 403, {"ok":False,"error":"Storage is locked."})
+        return _json(handler, 200, _DRAW_INBOX.gallery())
     if path == "/api/apps/image":
         drawing_id = (query.get("id") or [""])[0]
         status = _DRAW_INBOX.status()

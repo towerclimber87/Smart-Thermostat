@@ -22184,13 +22184,19 @@ class MainWindow(Background):
         return None
 
     def _button_at_touch_point(self, global_point: QPoint) -> QAbstractButton | None:
+        modal = QApplication.activeModalWidget()
+        apps = getattr(self, "apps_controller", None)
+        # Visible siblings beneath an opaque app are not legitimate targets.
+        # In particular, never invoke a hidden launcher tile through Draw Pad.
+        app_root = apps.surface if modal is None and apps and apps.surface.isVisible() else None
         direct = self._button_ancestor(QApplication.widgetAt(global_point))
-        if direct is not None and direct.isVisible() and direct.isEnabled():
+        if (direct is not None and direct.isVisible() and direct.isEnabled() and
+                (app_root is None or app_root.isAncestorOf(direct))):
             return direct
 
         # Keep the controls visually unchanged while allowing a very small
         # invisible edge tolerance for imprecise capacitive touch coordinates.
-        root = QApplication.activeModalWidget() or QApplication.activeWindow() or self
+        root = modal or app_root or QApplication.activeWindow() or self
         try:
             buttons = list(root.findChildren(QAbstractButton))
             if isinstance(root, QAbstractButton):
@@ -22574,6 +22580,11 @@ class MainWindow(Background):
                               and isinstance(obj, QWidget)
                               and (obj is self or self.isAncestorOf(obj))
                               and apps.overlay_requested())
+            if apps is not None and not live_input and apps.route_canvas_input(obj, event):
+                self._brightness_drag_active = False
+                self._last_user_activity_at = now
+                self._last_motion_activity_at = now
+                return True
             if apps is not None and (live_input or apps.drawing_input(obj)):
                 self._brightness_drag_active = False
                 if event_type in _EDGE_INPUT_EVENTS:

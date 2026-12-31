@@ -51,6 +51,32 @@ class DrawBackendTests(unittest.TestCase):
         self.assertEqual(len(inbox.status()["ids"]), 10)
         self.assertEqual(draw_pad.Inbox().status()["ids"], [])
 
+    def test_gallery_snapshot_ten_cached_thumbnails_and_permissions(self):
+        inbox = draw_pad.Inbox()
+        for i in range(12):
+            self.assertTrue(inbox.accept(f"{i:032x}",png(640,400)))
+        gallery = inbox.gallery()
+        self.assertEqual(gallery["ids"],[f"{i:032x}" for i in range(11,1,-1)])
+        self.assertEqual([item["id"] for item in gallery["items"]],gallery["ids"])
+        for item in gallery["items"]:
+            with Image.open(io.BytesIO(base64.b64decode(item["thumbnail"]))) as image:
+                self.assertLessEqual(image.width,256)
+                self.assertLessEqual(image.height,160)
+        with patch("PIL.Image.open",side_effect=AssertionError("uncached thumbnail read")):
+            self.assertEqual(inbox.gallery(),gallery)
+        with patch.object(server,"_DRAW_INBOX",inbox), patch.object(server,"_draw_locks",return_value={"drawPad":False,"storage":False}), patch.object(server,"_screen_lock_status_payload",return_value={"locked":False}):
+            local = handler(client="127.0.0.1")
+            server._draw_get(local,"/api/apps/gallery",{})
+            local.send_response.assert_called_once_with(200)
+            self.assertEqual(json.loads(local.wfile.getvalue()),gallery)
+            remote=handler()
+            server._draw_get(remote,"/api/apps/gallery",{})
+            remote.send_response.assert_called_once_with(403)
+        with patch.object(server,"_DRAW_INBOX",inbox), patch.object(server,"_draw_locks",return_value={"drawPad":False,"storage":True}):
+            local=handler(client="127.0.0.1")
+            server._draw_get(local,"/api/apps/gallery",{})
+            local.send_response.assert_called_once_with(403)
+
     def test_image_validation_and_sender_history(self):
         for invalid in ("not base64", png(1281), png(20, 801), "A" * (draw_pad.MAX_BODY + 1)):
             with self.assertRaises(ValueError):
@@ -235,6 +261,70 @@ class DrawUiTests(unittest.TestCase):
         finally:
             canvas.close();canvas.deleteLater()
             self.app.processEvents()
+
+    def test_completed_ink_survives_parent_touch_and_late_launcher(self):
+        with ExitStack() as stack:
+            for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state","poll_visible_page_now",
+                         "refresh_alarm_state","update_sync_button_state","_ui_stall_watchdog","run_async"):
+                stack.enter_context(patch.object(main.MainWindow,name,lambda *a,**k:None))
+            stack.enter_context(patch.object(main.MainWindow,"read_screen_brightness_percent",return_value=100))
+            stack.enter_context(patch.object(main.Page,"run_async",lambda *a,**k:None))
+            stack.enter_context(patch.object(CameraController,"tick",lambda *a:None))
+            stack.enter_context(patch.object(CameraScreen,"poll",lambda *a:None))
+            stack.enter_context(patch.object(apps_ui.AppsController,"submit",lambda *a,**k:None))
+            window=main.MainWindow()
+            try:
+                for timer in window.findChildren(QTimer):timer.stop()
+                window.resize(1000,620);window.show();self.app.processEvents()
+                window.set_page("Apps");ui=window.apps_controller
+                ui.open_draw();self.app.processEvents()
+                canvas=ui.canvas
+                def raw(kind,x,y,ident=1):
+                    point=Mock()
+                    point.id.return_value=ident
+                    point.screenPos.return_value=QPointF(canvas.mapToGlobal(QPoint(x,y)))
+                    point.state.return_value={QEvent.TouchBegin:Qt.TouchPointPressed,
+                                              QEvent.TouchUpdate:Qt.TouchPointMoved,
+                                              QEvent.TouchEnd:Qt.TouchPointReleased}[kind]
+                    event=Mock()
+                    event.type.return_value=kind
+                    event.touchPoints.return_value=[point]
+                    self.assertTrue(window.eventFilter(window,event))
+                    event.accept.assert_called()
+                def line(x1,y1,x2,y2):
+                    raw(QEvent.TouchBegin,x1,y1)
+                    raw(QEvent.TouchUpdate,(x1+x2)//2,(y1+y2)//2)
+                    raw(QEvent.TouchEnd,x2,y2)
+                    self.app.processEvents()
+                # Three strokes form H, then a new stroke directly above the
+                # obscured Draw Pad launcher. Neither may reset existing ink.
+                line(180,180,180,380);line(300,180,300,380);line(180,280,300,280)
+                before=canvas.image.copy()
+                tile=ui.page.tiles["drawPad"][0]
+                where=canvas.mapFromGlobal(tile.mapToGlobal(tile.rect().center()))
+                self.assertIsNone(window._button_at_touch_point(tile.mapToGlobal(tile.rect().center())))
+                ui.open_app("drawPad")
+                ui.open_draw()
+                self.assertIs(ui.canvas,canvas)
+                self.assertEqual(canvas.image,before)
+                line(where.x(),170,where.x(),390)
+                self.assertIs(ui.canvas,canvas)
+                self.assertNotEqual(canvas.image.pixelColor(where.x(),250).name(),"#ffffff")
+                for x,y in ((180,200),(300,240),(230,280)):
+                    self.assertEqual(canvas.image.pixelColor(x,y),before.pixelColor(x,y))
+                    self.assertNotEqual(canvas.image.pixelColor(x,y).name(),"#ffffff")
+                # A queued full repaint must show both letters, not just the newest stroke.
+                canvas.update();self.app.processEvents()
+                displayed=canvas.grab().toImage()
+                self.assertNotEqual(displayed.pixelColor(180,200).name(),"#ffffff")
+                self.assertNotEqual(displayed.pixelColor(where.x(),250).name(),"#ffffff")
+                canvas.undo()
+                self.assertEqual(canvas.image,before)
+            finally:
+                self.app.removeEventFilter(window)
+                window.close();window.deleteLater()
+                QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+                self.app.processEvents()
 
     def test_dismiss_live_drawing_without_tapping_underlying_page(self):
         with ExitStack() as stack:
@@ -510,7 +600,10 @@ class DrawUiTests(unittest.TestCase):
                 # Exercise send success, including clearing the current editor.
                 fake = Mock()
                 fake.post.return_value = {"ok":True,"id":"b"*32}
-                fake.get.return_value = {"ok":True,"image":png(),"locks":{"drawPad":False,"storage":False}}
+                gallery_inbox=draw_pad.Inbox()
+                for i in range(10):
+                    gallery_inbox.accept(f"{i:032x}",png(640,400))
+                fake.get.side_effect=lambda path,**kw: gallery_inbox.gallery() if path=="/api/apps/gallery" else {"ok":True,"image":png(),"locks":{"drawPad":False,"storage":False}}
                 ui.api = fake
                 def immediate(name, work, done, failed=None):
                     if name == "poll":
@@ -560,8 +653,33 @@ class DrawUiTests(unittest.TestCase):
                     self.assertEqual(ui.mode,"history")
                     self.app.processEvents()
                     thumbnails = [b for b in ui.surface.findChildren(QPushButton) if not b.icon().isNull() and b.isVisible()]
-                    self.assertEqual(len(thumbnails),2)
-                    QTest.mouseClick(thumbnails[0],Qt.LeftButton)
+                    self.assertEqual(len(thumbnails),10)
+                    self.assertEqual(ui.gallery_grid.itemAtPosition(0,0).widget().accessibleName(),"Newest drawing")
+                    self.assertIsNotNone(ui.gallery_grid.itemAtPosition(1,4))
+                    self.assertEqual(ui.gallery_message.text(),"10 drawings · newest first")
+                    self.assertEqual(sum(call.args[0]=="/api/apps/gallery" for call in fake.get.call_args_list),1)
+                    # A failed refresh must not silently blank an already loaded
+                    # gallery, except when the server revokes access.
+                    def fail_refresh(name,work,done,failed=None):
+                        if name=="history":
+                            failed("temporary timeout")
+                        return True
+                    ui.storage_revision=None
+                    ui._gallery_retry_at=0
+                    with patch.object(ui,"submit",side_effect=fail_refresh):
+                        ui.render_history()
+                    self.assertEqual(ui.gallery_grid.count(),10)
+                    self.assertIn("Retrying",ui.gallery_message.text())
+                    ui._gallery_retry_at=0
+                    with patch.object(ui,"submit",side_effect=lambda name,work,done,failed=None:failed("HTTP Error 403: Forbidden")):
+                        ui.render_history()
+                    self.assertEqual(ui.gallery_grid.count(),0)
+                    self.assertEqual(ui.gallery_message.text(),"Storage is locked.")
+                    ui._gallery_retry_at=0
+                    ui.render_history()
+                    self.assertEqual(ui.gallery_grid.count(),10)
+                    QTest.mouseClick(ui.gallery_grid.itemAtPosition(0,0).widget(),Qt.LeftButton)
+                    self.assertEqual(fake.get.call_args.args[0],"/api/apps/image?id="+f"{9:032x}")
                     self.app.processEvents()
                     self.assertEqual(ui.mode,"saved")
                     saved = next(v for v in ui.surface.findChildren(apps_ui.ImageView) if v.isVisible())

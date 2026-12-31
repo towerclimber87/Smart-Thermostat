@@ -7,9 +7,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from PyQt5.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QObject, pyqtSignal
-from PyQt5.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QFont
+from PyQt5.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QFont
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QDialog, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-                             QScrollArea, QVBoxLayout, QWidget)
+                             QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 NAMES = {"drawPad": "Draw Pad", "storage": "Storage"}
 COLORS = ("#111827", "#e53935", "#1976ed", "#f8c51b", "#16a86a", "#8a43d5", "#ffffff")
@@ -170,6 +170,10 @@ class Canvas(QWidget):
         self.color = QColor(COLORS[0])
         self.width_px = 4
         self.last = None
+        self._previous_sample = None
+        self._mouse_down = False
+        self._raw_touch_point = None
+        self._raw_touch_until = 0.0
         self.undo_stack = []
         self._active_undo = None
         self._touch_id = None
@@ -215,9 +219,16 @@ class Canvas(QWidget):
         self.update()
 
     def end_stroke(self):
+        active = self.last is not None
         self.last = None
+        self._previous_sample = None
         self._active_undo = None
         self._touch_id = None
+        self._mouse_down = False
+        if active and self.dirty:
+            # Refresh the complete native raster at the gesture boundary.
+            # This also repairs any stale backing-store pixels on kiosk drivers.
+            self.update()
 
     def _capture_tiles(self, dirty):
         tiles = self._active_undo
@@ -273,65 +284,110 @@ class Canvas(QWidget):
             if len(self.undo_stack) > 3:
                 self.undo_stack.pop(0)
             self.last = pt
+            self._previous_sample = None
         elif self.last is None or pt == self.last:
             return
         old = self.last
-        # Extend past the circular pen cap and antialias fringe so no ink
-        # pixel is omitted, including thick pencil/eraser strokes.
-        pad = math.ceil(self.width_px / 2) + 2
-        left, top = math.floor(min(old.x(),pt.x()))-pad, math.floor(min(old.y(),pt.y()))-pad
-        right, bottom = math.ceil(max(old.x(),pt.x()))+pad, math.ceil(max(old.y(),pt.y()))+pad
-        dirty = QRect(left, top, right-left+1, bottom-top+1).intersected(self.image.rect())
+        path = QPainterPath(old)
+        if old != pt:
+            dx, dy = pt.x()-old.x(), pt.y()-old.y()
+            previous = self._previous_sample
+            distance = math.hypot(dx,dy)
+            if previous is not None:
+                vx, vy = old.x()-previous.x(), old.y()-previous.y()
+                length = math.hypot(vx,vy)
+                # A causal cubic ends at the newest real sample immediately.
+                # Match the preceding tangent without rounding off sharp reversals.
+                if length > 0 and (vx*dx+vy*dy) >= 0:
+                    scale = min(distance, length * 2) / (3 * length)
+                    path.cubicTo(old+QPointF(vx*scale,vy*scale),
+                                 pt-QPointF(dx/3,dy/3),pt)
+                else:
+                    path.lineTo(pt)
+            else:
+                path.lineTo(pt)
+        # Include the cubic's control bounds, round cap and antialias fringe.
+        pad = math.ceil(self.width_px/2)+2
+        bounds = path.controlPointRect() if old != pt else QRectF(pt,pt)
+        dirty = bounds.adjusted(-pad,-pad,pad,pad).toAlignedRect().intersected(self.image.rect())
         self._capture_tiles(dirty)
         p = QPainter(self.image)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(self.color, self.width_px, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setPen(QPen(self.color,self.width_px,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin))
         if old == pt:
-            # Draw an actual round dot even when the finger never moves.
             p.setPen(Qt.NoPen)
             p.setBrush(self.color)
-            p.drawEllipse(pt, self.width_px/2, self.width_px/2)
+            p.drawEllipse(pt,self.width_px/2,self.width_px/2)
         else:
-            p.drawLine(old, pt)
+            p.drawPath(path)
+            self._previous_sample = old
         p.end()
         self.last = pt
         self.dirty = True
         self.update(self._screen_rect(dirty))
 
-    def event(self, event):
+    def handle_touch(self, event, mapper):
         kind = event.type()
-        if kind in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.TouchCancel):
-            if self.isEnabled():
-                points = event.touchPoints()
-                if kind == QEvent.TouchBegin and points:
-                    self.end_stroke()
-                    self._touch_id = points[0].id()
-                    self.stroke(points[0].pos(), True)
-                elif self._touch_id is not None and kind in (QEvent.TouchUpdate, QEvent.TouchEnd):
-                    point = next((p for p in points if p.id() == self._touch_id), None)
-                    if point is not None:
-                        self.stroke(point.pos())
-                        if point.state() == Qt.TouchPointReleased:
-                            self.end_stroke()
-            if kind in (QEvent.TouchEnd, QEvent.TouchCancel):
+        if self.isEnabled():
+            points = event.touchPoints()
+            if kind == QEvent.TouchBegin and points:
                 self.end_stroke()
-            event.accept()
-            return True
+                self._touch_id = points[0].id()
+                self._raw_touch_point = mapper(points[0])
+                self._raw_touch_until = time.monotonic()+0.25
+                self.stroke(self._raw_touch_point,True)
+            elif self._touch_id is not None and kind in (QEvent.TouchUpdate,QEvent.TouchEnd):
+                point = next((p for p in points if p.id()==self._touch_id),None)
+                if point is not None:
+                    self._raw_touch_point = mapper(point)
+                    self._raw_touch_until = time.monotonic()+0.25
+                    self.stroke(self._raw_touch_point)
+                    if point.state()==Qt.TouchPointReleased:
+                        self.end_stroke()
+        if kind in (QEvent.TouchEnd,QEvent.TouchCancel):
+            if self._raw_touch_point is not None:
+                self._raw_touch_until = time.monotonic()+0.25
+            self.end_stroke()
+        event.accept()
+        return True
+
+    def event(self,event):
+        if event.type() in (QEvent.TouchBegin,QEvent.TouchUpdate,QEvent.TouchEnd,QEvent.TouchCancel):
+            return self.handle_touch(event,lambda point:point.pos())
         return super().event(event)
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and self._touch_id is None:
+    def handle_mouse(self,event,point):
+        kind = event.type()
+        # Qt/platforms can synthesize mouse events from the raw touch we
+        # already accepted. Do not add a duplicate stroke or end the real one.
+        if self._touch_id is not None or (self._raw_touch_point is not None and
+                time.monotonic()<self._raw_touch_until and
+                (point-self._raw_touch_point).manhattanLength()<=24):
+            event.accept()
+            return True
+        if kind in (QEvent.MouseButtonPress,QEvent.MouseButtonDblClick) and event.button()==Qt.LeftButton:
             self.end_stroke()
-            self.stroke(event.localPos(), True)
-
-    def mouseMoveEvent(self, event):
-        if event.buttons() & Qt.LeftButton and self._touch_id is None:
-            self.stroke(event.localPos())
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and self._touch_id is None:
-            self.stroke(event.localPos())
+            self._mouse_down = True
+            self.stroke(point,True)
+        elif kind == QEvent.MouseMove and self._mouse_down and event.buttons() & Qt.LeftButton:
+            self.stroke(point)
+        elif kind == QEvent.MouseButtonRelease and event.button()==Qt.LeftButton and self._mouse_down:
+            self.stroke(point)
             self.end_stroke()
+        event.accept()
+        return True
+
+    def mousePressEvent(self,event):
+        self.handle_mouse(event,event.localPos())
+
+    def mouseDoubleClickEvent(self,event):
+        self.handle_mouse(event,event.localPos())
+
+    def mouseMoveEvent(self,event):
+        self.handle_mouse(event,event.localPos())
+
+    def mouseReleaseEvent(self,event):
+        self.handle_mouse(event,event.localPos())
 
     def hideEvent(self, event):
         self.end_stroke()
@@ -430,6 +486,7 @@ class AppsController(QObject):
         self.temporary = ImageView(window)
         self.temporary.setAttribute(Qt.WA_AcceptTouchEvents, True)
         self.surface = AppSurface(window)
+        self.surface.setAttribute(Qt.WA_AcceptTouchEvents, True)
         self.surface.setStyleSheet("background:#121d2d;")
         self.surface.hide()
         self.layout = QVBoxLayout(self.surface)
@@ -442,6 +499,9 @@ class AppsController(QObject):
         self._send_return_timer.setSingleShot(True)
         self._send_return_timer.timeout.connect(self.finish_send_return)
         self.storage_revision = None
+        self.gallery_grid = None
+        self.gallery_message = None
+        self._gallery_retry_at = 0.0
         self.expiry = QTimer(self)
         self.expiry.setSingleShot(True)
         self.expiry.timeout.connect(self.reconcile)
@@ -498,8 +558,10 @@ class AppsController(QObject):
         self.refresh_locks()
 
     def open_app(self, key):
+        if self.mode or self.temporary.isVisible():
+            return
         def opened():
-            if self.window.current_name != "Apps" or self.window.navigation_locked:
+            if self.mode or self.temporary.isVisible() or self.window.current_name != "Apps" or self.window.navigation_locked:
                 return
             if self.locks.get(key):
                 self.notify("App locked. Hold the icon for two seconds to unlock.")
@@ -510,8 +572,10 @@ class AppsController(QObject):
         self.refresh_locks(opened)
 
     def manage_lock(self, key):
+        if self.mode or self.temporary.isVisible():
+            return
         def manage():
-            if self.window.current_name != "Apps" or self.window.navigation_locked or self.dialog:
+            if self.mode or self.temporary.isVisible() or self.window.current_name != "Apps" or self.window.navigation_locked or self.dialog:
                 return
             desired = not self.locks.get(key, False)
             action = "Lock" if desired else "Unlock"
@@ -538,6 +602,8 @@ class AppsController(QObject):
         self._send_return_pending = None
         self._send_return_timer.stop()
         self.generation += 1
+        self.gallery_grid = None
+        self.gallery_message = None
         self.canvas = None
         self.send_button = None
         while self.layout.count():
@@ -555,6 +621,8 @@ class AppsController(QObject):
         self.window.position_sleep_controls()
 
     def open_draw(self):
+        if self.mode == "draw" and self.canvas is not None:
+            return  # a late launcher activation must never clear current ink
         self.clear_surface()
         self.mode = "draw"
         content = QWidget()
@@ -722,55 +790,95 @@ class AppsController(QObject):
 
     def open_history(self):
         self.mode = "history"
+        root = self.section("Draw Pad Storage", self.open_storage)
         self.storage_revision = None
-        self.render_history()
-        self.window.position_sleep_controls()
-
-    def render_history(self):
-        revision = (self.instance, tuple(self.ids))
-        if revision == self.storage_revision or "history" in self.busy:
-            return
-        self.storage_revision = revision
-        root = self.section("Draw Pad · Received drawings", self.open_storage)
-        if not self.ids:
-            label = QLabel("No drawings received yet.")
-            label.setStyleSheet("color:#bdcde0;font-size:20px;")
-            root.addWidget(label)
-            root.addStretch()
-            return
+        self._gallery_retry_at = 0.0
+        self.gallery_message = QLabel("Loading drawings…")
+        self.gallery_message.setStyleSheet("color:#bdcde0;font-size:18px;")
+        root.addWidget(self.gallery_message)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setStyleSheet("QScrollArea {border:0;}")
         content = QWidget()
-        grid = QGridLayout(content)
-        grid.setSpacing(10)
+        self.gallery_grid = QGridLayout(content)
+        self.gallery_grid.setContentsMargins(0,0,0,0)
+        self.gallery_grid.setSpacing(10)
+        self.gallery_grid.setAlignment(Qt.AlignTop)
         scroll.setWidget(content)
-        root.addWidget(scroll, 1)
-        ids = list(self.ids)
+        root.addWidget(scroll,1)
+        self.render_history()
+        self.window.position_sleep_controls()
+
+    def clear_gallery_tiles(self):
+        if self.gallery_grid is None:
+            return
+        while self.gallery_grid.count():
+            item = self.gallery_grid.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+
+    def render_history(self):
+        if self.mode != "history" or self.gallery_grid is None or "history" in self.busy:
+            return
+        revision = (self.instance,tuple(self.ids))
+        if revision == self.storage_revision or time.monotonic()<self._gallery_retry_at:
+            return
+        self._gallery_retry_at = time.monotonic()+3
         generation = self.generation
         def load():
+            # One authenticated local call replaces ten separate image requests.
+            # Decode thumbnail-sized images only, away from the UI thread.
+            data = self.api.get("/api/apps/gallery",timeout=6)
+            if not data.get("ok"):
+                raise ValueError(data.get("error") or "Gallery unavailable")
+            ids = (data.get("ids") or [])[:10]
+            by_id = {item.get("id"):item.get("thumbnail") for item in data.get("items",[])}
             thumbnails = []
-            for i in ids:
-                image = decode_image(self.api.get("/api/apps/image?id="+i).get("image"))
-                if not image.isNull():
-                    image = image.scaled(200, 110, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                    thumbnails.append((i, image))
-            return thumbnails
-        def done(items):
-            if self.mode != "history" or generation != self.generation:
+            for drawing_id in ids:
+                try:
+                    image = decode_image(by_id.get(drawing_id))
+                    if not image.isNull():
+                        image = image.scaled(170,110,Qt.KeepAspectRatio,Qt.SmoothTransformation)
+                except (ValueError,TypeError):
+                    image = QImage()
+                thumbnails.append((drawing_id,image))
+            return (data.get("instance",""),tuple(ids)),thumbnails
+        def done(result):
+            if self.mode!="history" or generation!=self.generation:
                 return
-            for n, (drawing_id, data) in enumerate(items):
-                if data.isNull():
-                    continue
-                b = button("Newest" if n == 0 else "", "#29394d", 120)
-                b.setIcon(QIcon(QPixmap.fromImage(data)))
-                b.setIconSize(QSize(200, 110))
-                b.clicked.connect(lambda _, i=drawing_id: self.open_saved(i))
-                grid.addWidget(b, n//3, n%3)
-        def failed(_):
-            if self.mode == "history" and generation == self.generation:
+            self.storage_revision,items = result
+            self.clear_gallery_tiles()
+            self.gallery_message.setText(
+                f"{len(items)} drawing{'s' if len(items)!=1 else ''} · newest first"
+                if items else "No drawings received or sent since the service started.")
+            columns = max(2,min(5,(self.window.width()-64)//170))
+            thumb_width = min(170,max(96,(self.window.width()-80-10*(columns-1))//columns-20))
+            for col in range(columns):
+                self.gallery_grid.setColumnStretch(col,1)
+            for n,(drawing_id,image) in enumerate(items):
+                b = button("" if not image.isNull() else "Open drawing","#29394d",142)
+                b.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed)
+                b.setAccessibleName("Newest drawing" if n==0 else f"Drawing {n+1}")
+                b.setToolTip("Newest drawing" if n==0 else "Open drawing")
+                if not image.isNull():
+                    b.setIcon(QIcon(QPixmap.fromImage(image)))
+                    b.setIconSize(QSize(thumb_width,110))
+                if n==0:
+                    b.setStyleSheet(b.styleSheet()+" QPushButton {border:2px solid #51acff;}")
+                b.clicked.connect(lambda _,i=drawing_id:self.open_saved(i))
+                self.gallery_grid.addWidget(b,n//columns,n%columns)
+        def failed(error):
+            if self.mode=="history" and generation==self.generation:
                 self.storage_revision = None
-        self.submit("history", load, done, failed)
+                self._gallery_retry_at = time.monotonic()+5
+                detail = str(error).lower()
+                if "locked" in detail or "403" in detail or "forbidden" in detail:
+                    self.clear_gallery_tiles()
+                    self.gallery_message.setText("Storage is locked.")
+                else:
+                    self.gallery_message.setText("Could not load drawings. Retrying…")
+        self.submit("history",load,done,failed)
 
     def open_saved(self, drawing_id):
         generation = self.generation
@@ -797,7 +905,10 @@ class AppsController(QObject):
             self.layout.addWidget(w)
             self.window.position_sleep_controls()
         def load():
-            return {"image": decode_image(self.api.get("/api/apps/image?id="+drawing_id).get("image"))}
+            image = decode_image(self.api.get("/api/apps/image?id="+drawing_id,timeout=5).get("image"))
+            if image.isNull():
+                raise ValueError("Drawing no longer available.")
+            return {"image":image}
         self.submit("saved", load, done,
                     lambda _: self.notify("Drawing no longer available."))
 
@@ -859,6 +970,8 @@ class AppsController(QObject):
         self.reconcile()
         if self._send_return_pending and self._send_return_pending[1] in self.ids:
             self.finish_send_return()
+        if self.mode == "history":
+            self.render_history()
 
     def overlay_requested(self):
         w = self.window
@@ -941,6 +1054,30 @@ class AppsController(QObject):
                 self._presentation_press = None
                 self.dismiss_presentation()
         return True
+
+    def route_canvas_input(self, obj, event):
+        """Route parent-targeted/captured ink events before global button hit tests."""
+        canvas = self.canvas
+        if not canvas or obj is canvas or not self.editor_active():
+            return False  # correctly addressed events use Canvas's native path
+        if not isinstance(obj,QWidget) or (obj is not self.window and not self.window.isAncestorOf(obj)):
+            return False
+        kind = event.type()
+        if kind in (QEvent.TouchBegin,QEvent.TouchUpdate,QEvent.TouchEnd,QEvent.TouchCancel):
+            def mapper(point):
+                global_pos = point.screenPos()
+                origin = canvas.mapToGlobal(QPoint(0,0))
+                return global_pos-QPointF(origin)
+            points = event.touchPoints()
+            if canvas._touch_id is not None or (kind==QEvent.TouchBegin and points and
+                    canvas.rect().contains(mapper(points[0]).toPoint())):
+                return canvas.handle_touch(event,mapper)
+        elif kind in (QEvent.MouseButtonPress,QEvent.MouseButtonDblClick,QEvent.MouseMove,QEvent.MouseButtonRelease):
+            point = QPointF(canvas.mapFromGlobal(event.globalPos()))
+            if canvas._mouse_down or canvas._touch_id is not None or (
+                    canvas.rect().contains(point.toPoint()) and kind != QEvent.MouseMove):
+                return canvas.handle_mouse(event,point)
+        return False
 
     def drawing_input(self, obj):
         return isinstance(obj, Canvas) or obj is self.temporary

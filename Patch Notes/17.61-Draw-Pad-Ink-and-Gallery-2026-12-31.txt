@@ -1,0 +1,64 @@
+Smart Thermostat 17.61 | December 31, 2026
+Base: 17.60
+
+FIX: Keep completed ink on the screen
+- Reproduced the 17.60 reset: a parent-targeted touchscreen tap over the
+  covered Draw Pad launcher selected the obscured tile and reopened the
+  editor with a blank canvas.
+- Route parent-targeted and captured touch/mouse gestures to the current
+  canvas, limit app-surface touch hit tests to visible controls in that
+  surface, and ignore late/repeated launcher and lock activations while an
+  app is open. Opening an already active Draw Pad is idempotent.
+- Track raw touch and mouse gestures without duplicate synthetic strokes.
+- Repaint the native raster once at a completed gesture boundary to repair
+  stale backing-store pixels without returning to full-frame per-move painting.
+  Existing tile-based undo, edge clipping, and resize preservation remain.
+
+IMPROVEMENT: Smoother drawing
+- Use bounded causal cubic interpolation between recorded finger samples,
+  with round antialiased caps and a controlled tangent to avoid excessive
+  rounding at sharp turns. Ink reaches the actual latest touch sample without
+  waiting for a future sample. Dirty regions include curve and pen bounds.
+- Keep native-size raster blits and background image encoding. Offscreen
+  1,500-point software benchmark: 17.60 0.076 s; 17.61 0.086 s, with smoothing
+  and one final full repaint. This is not physical-panel latency measurement.
+
+FIX: Draw Pad Storage gallery
+- New local, Storage-lock-protected /api/apps/gallery returns one consistent
+  newest-first snapshot of up to 10 RAM thumbnails. Generate and cache each
+  preview only when needed; eviction of a drawing also evicts its preview.
+- Show all ten tiles in two rows of five at 1000x620, with smaller screens
+  using fewer columns and scrolling. Latest drawing is highlighted first.
+- Load immediately upon opening Storage's Draw Pad icon, even if a status
+  poll has not yet populated the UI. Refresh when the inbox changes, with
+  bounded retry on errors and a readable loading, empty or error state.
+  A failed refresh retains the existing gallery unless access is revoked.
+- Tap any tile to view its original image; red X returns to the gallery.
+  Both sent and received images are included. Viewing/dismissing live
+  presentations does not remove history.
+
+LONGEVITY AND PRIORITY
+- Both original PNGs (512 KiB maximum each) and up to ten thumbnails
+  (256x160 maximum each) are stored only in RAM, not on the SD card.
+  Estimated maximum stored encoded image/preview data is under 9 MiB per
+  panel, excluding temporary decode and Qt rendering buffers.
+- History survives app close and the 60-second display window, but the
+  backend service restart/power loss still clears it by design.
+- No new drawing-related SD writes. Original PIN/Storage locks, thermostat
+  return after sending, tap-to-dismiss and camera/safety priority retained.
+
+VALIDATION
+- Full automated suite: 283 tests, 272 passed, 11 skipped (offscreen Qt).
+- Reproduced covered-launcher canvas replacement in 17.60 and verified
+  the identical parent-targeted touch preserves the canvas in 17.61.
+- Tested H/I stroke survival, undo, touch/mouse routing, gallery snapshot
+  ordering and cache, 10 real thumbnails, locked access, retry states, and
+  sender/receiver/camera navigation in offscreen Qt.
+- Visually checked drawing and 10-tile gallery at 1000x620.
+- Actual Pi touchscreen performance and multi-panel deployment remain to
+  be verified.
+
+INSTALL
+- Apply all changed files (including server.py and draw_pad.py) over 17.60
+  Development, then deploy/restart normally. This update's backend restart
+  clears any existing volatile drawings; send new drawings to populate it.

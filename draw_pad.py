@@ -18,6 +18,7 @@ APP_NAMES = ("drawPad", "storage")
 MAX_IMAGE = 512 * 1024
 MAX_BODY = 720 * 1024
 DURATION = 60
+THUMBNAIL_SIZE = (256, 160)
 SESSION_PATH = "/api/apps/draw-session"
 RECEIVE_PATH = "/api/apps/draw-receive"
 
@@ -94,6 +95,34 @@ class Inbox:
                     "ids": [item["id"] for item in self.items],
                     "remaining": max(0, DURATION - (self.clock() - latest["at"])) if latest else 0,
                     "delivery": self.delivery}
+
+    def gallery(self):
+        """One consistent, newest-first RAM snapshot of up to ten thumbnails."""
+        from PIL import Image
+        with self.lock:
+            items = list(self.items)
+            instance = self.instance
+        previews = []
+        for item in items:
+            with self.lock:
+                thumbnail = item.get("thumbnail")
+            if thumbnail is None:
+                try:
+                    with Image.open(io.BytesIO(base64.b64decode(item["image"]))) as image:
+                        image = image.convert("RGB")
+                        image.thumbnail(THUMBNAIL_SIZE, Image.Resampling.LANCZOS)
+                        output = io.BytesIO()
+                        image.save(output, "PNG", compress_level=3)
+                    thumbnail = base64.b64encode(output.getvalue()).decode("ascii")
+                    with self.lock:
+                        # Cache in the item itself; deque eviction also evicts
+                        # its preview. No filesystem paths and no disk writes.
+                        item["thumbnail"] = thumbnail
+                except (ValueError,OSError):
+                    thumbnail = ""
+            previews.append({"id":item["id"], "thumbnail":thumbnail})
+        return {"ok":True,"instance":instance,"ids":[item["id"] for item in items],
+                "items":previews}
 
     def image(self, drawing_id):
         with self.lock:
