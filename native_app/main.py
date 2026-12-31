@@ -22568,13 +22568,21 @@ class MainWindow(Background):
                     return True
 
             apps = getattr(self, "apps_controller", None)
-            if apps is not None and apps.drawing_input(obj):
+            if apps is not None and apps.suppress_dismissal_mouse_copy(event, now):
+                return True
+            live_input = bool(apps is not None and apps.temporary.isVisible()
+                              and isinstance(obj, QWidget)
+                              and (obj is self or self.isAncestorOf(obj))
+                              and apps.overlay_requested())
+            if apps is not None and (live_input or apps.drawing_input(obj)):
                 self._brightness_drag_active = False
                 if event_type in _EDGE_INPUT_EVENTS:
                     self._last_user_activity_at = now
                     self._last_motion_activity_at = now
-                # The canvas handles raw touch and mouse directly. The incoming
-                # drawing layer absorbs taps; they cannot reach the prior page.
+                # Consume both ends of a live drawing tap before revealing the
+                # previous page. Canvas strokes still use the direct fast path.
+                if live_input or obj is apps.temporary:
+                    return apps.handle_presentation_input(event, now)
                 return False
 
             if (event_type in _DISPLAY_ACTIVITY_EVENTS or

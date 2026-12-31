@@ -1,0 +1,34 @@
+Smart Thermostat 17.59 | December 31, 2026
+Base: 17.58
+
+DRAW PAD: Tap to dismiss
+- Tap anywhere on the temporary full-screen live drawing (whether received
+  from another thermostat or displayed locally after sending) to dismiss it
+  immediately on completion of the tap and resume the previous screen.
+- Without a tap, the original 60-second presentation is unchanged.
+- Dismissal is local to the panel. It does not delete the saved drawing,
+  change other panels' presentation timers, or contact the network.
+- The same drawing cannot reappear on subsequent or duplicate inbox poll
+  responses. A new drawing still displays normally.
+- Consume the full tap sequence and suppress a duplicate mouse click from
+  a touchscreen driver so the dismissal does not activate the controls or
+  canvas underneath. Stored-image viewing still uses its red X button.
+- When a live presentation temporarily woke an automatically sleeping display,
+  a deliberate dismissal tap keeps the display awake until normal idle sleep.
+  An untouched presentation continues to restore prior auto-sleep behavior.
+- Camera priority, alarm/thermal safety, app locks, network delivery,
+  17.58 drawing performance changes and ten-image RAM history are preserved.
+  No new persistent writes are performed.
+
+VALIDATION
+- Full automated suite: 280 tests, 269 passed, 11 skipped (offscreen Qt).
+- Tested mouse and raw touch dismissal, missing release coordinates, cancelled
+  touch, duplicate polls, subsequent drawings, wake state, no tap-through,
+  editor restoration, camera preemption, normal expiration, and saved-image
+  close behavior using offscreen Qt.
+- Physical touchscreen and multi-panel operation still require on-device
+  acceptance testing.
+
+INSTALL
+- Overlay this changed-files-only patch onto 17.58 Development and deploy
+  using the existing update process.

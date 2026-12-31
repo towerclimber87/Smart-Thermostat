@@ -236,6 +236,121 @@ class DrawUiTests(unittest.TestCase):
             canvas.close();canvas.deleteLater()
             self.app.processEvents()
 
+    def test_dismiss_live_drawing_without_tapping_underlying_page(self):
+        with ExitStack() as stack:
+            for name in ("boot", "report_screen_lock_state", "apply_alexa_lockout_state",
+                         "poll_visible_page_now", "refresh_alarm_state", "update_sync_button_state",
+                         "_ui_stall_watchdog", "run_async"):
+                stack.enter_context(patch.object(main.MainWindow, name, lambda *a, **k: None))
+            stack.enter_context(patch.object(main.MainWindow, "read_screen_brightness_percent", return_value=100))
+            stack.enter_context(patch.object(main.Page, "run_async", lambda *a, **k: None))
+            stack.enter_context(patch.object(CameraController, "tick", lambda *a: None))
+            stack.enter_context(patch.object(CameraScreen, "poll", lambda *a: None))
+            stack.enter_context(patch.object(apps_ui.AppsController, "submit", lambda *a, **k: None))
+            window = main.MainWindow()
+            try:
+                for timer in window.findChildren(QTimer):
+                    timer.stop()
+                window.resize(1000, 620)
+                window.show()
+                self.app.processEvents()
+                window.s.config["camera"] = {**config(), "triggerCameras": [entry(50)]}
+                window.refresh_camera_feature()
+                window.set_page("Apps")
+                ui = window.apps_controller
+                ui.open_draw()
+                self.app.processEvents()
+                canvas = ui.canvas
+                QTest.mouseClick(canvas, Qt.LeftButton, pos=QPoint(180, 180))
+                before = canvas.image.copy()
+                first, second, third = "a"*32, "b"*32, "c"*32
+                def status(ids, instance="test", remaining=60, image=True):
+                    data = {"instance": instance, "ids": ids, "remaining": remaining}
+                    if image:
+                        data["image"] = png()
+                    ui.apply_status(data)
+                status([first])
+                self.assertTrue(ui.temporary.isVisible())
+                self.assertFalse(ui.surface.isVisible())
+                # Dismiss on release, not the press: the latter must never
+                # uncover a button or drawing canvas under a still-held finger.
+                at = QPoint(350, 200)
+                QTest.mousePress(ui.temporary, Qt.LeftButton, pos=at)
+                self.assertTrue(ui.temporary.isVisible())
+                QTest.mouseRelease(ui.temporary, Qt.LeftButton, pos=at)
+                self.assertFalse(ui.temporary.isVisible())
+                self.assertTrue(ui.surface.isVisible())
+                self.assertEqual(ui.deadline, 0)
+                self.assertFalse(ui.expiry.isActive())
+                self.assertEqual(ui.ids, [first])
+                self.assertIs(ui.canvas, canvas)
+                self.assertEqual(canvas.image, before)
+                # The same inbox record (including a duplicate image-bearing
+                # response) cannot reappear; a genuinely new drawing can.
+                status([first], image=False, remaining=59)
+                status([first], remaining=58)
+                self.assertFalse(ui.temporary.isVisible())
+                status([second, first])
+                self.assertTrue(ui.temporary.isVisible())
+                # Use the touch event filter path directly for raw touch and
+                # emulate a duplicate touchscreen-generated mouse click.
+                point = Mock()
+                point.screenPos.return_value = QPointF(ui.temporary.mapToGlobal(at))
+                def touch(kind, target=None, points=None):
+                    ev = Mock()
+                    ev.type.return_value = kind
+                    ev.touchPoints.return_value = [point] if points is None else points
+                    self.assertTrue(window.eventFilter(target if target is not None else ui.temporary, ev))
+                    ev.accept.assert_called()
+                touch(QEvent.TouchBegin)
+                touch(QEvent.TouchCancel)
+                self.assertTrue(ui.temporary.isVisible())
+                touch(QEvent.TouchBegin)
+                self.assertTrue(ui.temporary.isVisible())
+                # A tap is intentional wake activity, even if the incoming
+                # announcement temporarily woke an automatically slept panel.
+                ui.auto_wake = True
+                with patch.object(window, "enter_display_sleep") as sleep:
+                    touch(QEvent.TouchEnd, target=window, points=[])
+                    sleep.assert_not_called()
+                self.assertFalse(ui.auto_wake)
+                self.assertEqual(ui.dismissed_id, second)
+                self.assertFalse(ui.temporary.isVisible())
+                self.assertEqual(ui.ids, [second, first])
+                self.assertEqual(canvas.image, before)
+                QTest.mouseClick(canvas, Qt.LeftButton,
+                                 pos=canvas.mapFromGlobal(ui.temporary.mapToGlobal(at)))
+                self.assertEqual(canvas.image, before)
+                # A new intentional click elsewhere is not blocked.
+                QTest.mouseClick(canvas, Qt.LeftButton, pos=QPoint(500, 300))
+                self.assertNotEqual(canvas.image, before)
+                status([third, second, first])
+                self.assertTrue(ui.temporary.isVisible())
+                window.camera_controller.show_trigger()
+                self.app.processEvents()
+                self.assertFalse(ui.temporary.isVisible())
+                self.assertEqual(window.current_name, "Camera")
+                window.camera_controller.finish()
+                self.app.processEvents()
+                self.assertTrue(ui.temporary.isVisible())
+                QTest.mouseClick(ui.temporary, Qt.LeftButton, pos=QPoint(560, 300))
+                self.assertFalse(ui.temporary.isVisible())
+                self.assertTrue(ui.surface.isVisible())
+                self.assertEqual(ui.ids, [third, second, first])
+                # New backend instance is independent of previous dismissals.
+                status([third], instance="new")
+                self.assertTrue(ui.temporary.isVisible())
+                ui.deadline = time.monotonic() - 1
+                ui.reconcile()
+                self.assertFalse(ui.temporary.isVisible())
+                self.assertTrue(ui.surface.isVisible())
+            finally:
+                self.app.removeEventFilter(window)
+                window.close()
+                window.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+                self.app.processEvents()
+
     def test_camera_preempts_drawing_then_restores_editor_and_expiry(self):
         with ExitStack() as stack:
             for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state","poll_visible_page_now",
@@ -333,6 +448,9 @@ class DrawUiTests(unittest.TestCase):
                     self.assertEqual(len(thumbnails),2)
                     QTest.mouseClick(thumbnails[0],Qt.LeftButton)
                     self.app.processEvents()
+                    self.assertEqual(ui.mode,"saved")
+                    saved = next(v for v in ui.surface.findChildren(apps_ui.ImageView) if v.isVisible())
+                    QTest.mouseClick(saved, Qt.LeftButton, pos=QPoint(60,60))
                     self.assertEqual(ui.mode,"saved")
                     close = next(b for b in ui.surface.findChildren(QPushButton) if b.text()=="✕" and b.isVisible())
                     QTest.mouseClick(close,Qt.LeftButton)

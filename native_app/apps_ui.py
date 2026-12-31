@@ -410,7 +410,12 @@ class AppsController(QObject):
         self.ids = []
         self.instance = ""
         self.loaded_id = ""
+        self.dismissed_id = ""
         self.deadline = 0.0
+        self._presentation_press = None
+        self._presentation_touch_point = None
+        self._dismiss_touch_point = None
+        self._dismiss_mouse_until = 0.0
         self.delivery_seen = None
         self.temporary = ImageView(window)
         self.temporary.setAttribute(Qt.WA_AcceptTouchEvents, True)
@@ -764,11 +769,18 @@ class AppsController(QObject):
         instance = data.get("instance", "")
         if instance != self.instance:
             self.loaded_id = ""
+            self.dismissed_id = ""
             self.delivery_seen = None
             self.deadline = 0.0
         self.instance = instance
         self.ids = data.get("ids") or []
-        if data.get("image") and self.ids and self.temporary.set_image(data["image"]):
+        if self.ids and self.ids[0] == self.dismissed_id:
+            # The inbox still advertises the original 60-second receive window.
+            # A local dismissal must survive ordinary and in-flight poll replies.
+            self.loaded_id = self.dismissed_id
+            self.deadline = 0.0
+            self.expiry.stop()
+        elif data.get("image") and self.ids and self.temporary.set_image(data["image"]):
             self.loaded_id = self.ids[0]
             remaining = min(60, max(0, data.get("remaining", 0)))
             self.deadline = time.monotonic() + remaining
@@ -794,6 +806,83 @@ class AppsController(QObject):
         w = self.window
         return (self.deadline > time.monotonic() and not w.camera_trigger_active()
                 and not w.photo_frame_interrupted() and not w.assistant_overlay.is_active())
+
+    def dismiss_presentation(self):
+        """Dismiss this panel's live presentation, not its stored drawing."""
+        if not self.temporary.isVisible() or not self.loaded_id or not self.overlay_requested():
+            return
+        self.dismissed_id = self.loaded_id
+        self.deadline = 0.0
+        self.expiry.stop()
+        # A deliberate touch is user activity. If the announcement woke an
+        # automatically sleeping screen, let its usual idle timer sleep it again.
+        self.auto_wake = False
+        now = time.monotonic()
+        self.window._last_user_activity_at = now
+        self.window._last_motion_activity_at = now
+        self.reconcile()
+        self.window.position_sleep_controls()
+
+    def suppress_dismissal_mouse_copy(self, event, now):
+        """Some touch drivers also generate a mouse click at the tap location."""
+        kind = event.type()
+        if kind == QEvent.TouchBegin:
+            self._dismiss_touch_point = None
+            self._dismiss_mouse_until = 0.0
+            return False
+        if kind not in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick):
+            return False
+        if self._dismiss_touch_point is None or now >= self._dismiss_mouse_until:
+            return False
+        if (event.globalPos() - self._dismiss_touch_point).manhattanLength() > 24:
+            return False
+        event.accept()
+        return True
+
+    def handle_presentation_input(self, event, now):
+        """Consume the complete tap before uncovering the previous screen."""
+        kind = event.type()
+        if kind not in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.TouchCancel,
+                        QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseMove,
+                        QEvent.MouseButtonDblClick):
+            return False
+        event.accept()
+        if not self.temporary.isVisible() or not self.overlay_requested():
+            self._presentation_press = None
+            self._presentation_touch_point = None
+            return True
+        identity = (self.instance, self.loaded_id)
+        if kind == QEvent.TouchBegin:
+            self._presentation_press = ("touch", identity)
+            self._presentation_touch_point = self.window._touch_global_point(event)
+        elif kind == QEvent.TouchUpdate and self._presentation_press == ("touch", identity):
+            point = self.window._touch_global_point(event)
+            if point is not None:
+                self._presentation_touch_point = point
+        elif kind in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
+            if event.button() == Qt.LeftButton and (not self._presentation_press or
+                    self._presentation_press[0] != "touch"):
+                self._presentation_press = ("mouse", identity)
+        elif kind == QEvent.TouchCancel:
+            self._presentation_press = None
+            self._presentation_touch_point = None
+        elif kind == QEvent.TouchEnd:
+            pressed = self._presentation_press
+            point = self.window._touch_global_point(event)
+            if point is None:
+                point = self._presentation_touch_point
+            self._presentation_press = None
+            self._presentation_touch_point = None
+            if pressed == ("touch", identity):
+                if point is not None:
+                    self._dismiss_touch_point = point
+                    self._dismiss_mouse_until = now + 0.28
+                self.dismiss_presentation()
+        elif kind == QEvent.MouseButtonRelease:
+            if self._presentation_press == ("mouse", identity) and event.button() == Qt.LeftButton:
+                self._presentation_press = None
+                self.dismiss_presentation()
+        return True
 
     def drawing_input(self, obj):
         return isinstance(obj, Canvas) or obj is self.temporary
@@ -844,6 +933,8 @@ class AppsController(QObject):
         else:
             was = self.temporary.isVisible()
             if not self.temporary.isHidden():
+                self._presentation_press = None
+                self._presentation_touch_point = None
                 self.temporary.hide()
             if was and not w.camera_trigger_active() and not w.photo_frame_interrupted() and not w.assistant_overlay.is_active():
                 if self.house_idle_paused and w.current_name == "House":
