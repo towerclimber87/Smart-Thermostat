@@ -108,6 +108,8 @@ def install_crash_logging():
         trace_runtime(f"Crash logging unavailable: {exc}")
 
 
+from apps_ui import AppsPage, AppsController, Canvas
+
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QPainter, QPen, QBrush, QLinearGradient, QPainterPath, QPolygonF, QRadialGradient, QPixmap
@@ -2332,7 +2334,7 @@ class Header(QWidget):
         self.lock_button = ScreenLockButton()
         self.current_pill = TopPill("--", "Current")
         self.set_pill = TopPill("--", "Set", active=True)
-        self.nav = NavBar(["Blinds", "Audio", "Thermostat", "Lights", "Room", "House", "Camera"])
+        self.nav = NavBar(["House", "Blinds", "Audio", "Thermostat", "Lights", "Room", "Apps", "Camera"])
         self.nav.buttons["Camera"].hide()
         self.time_pill = QLabel("--:--")
         self.time_pill.setAlignment(Qt.AlignCenter)
@@ -2393,11 +2395,30 @@ class Header(QWidget):
         self._fit_camera_nav()
 
     def _fit_camera_nav(self):
-        enabled = not self.nav.buttons["Camera"].isHidden()
-        width = 102 if not enabled else max(66, min(102, (self.width()-470)//7))
+        visible = sum(not b.isHidden() for b in self.nav.buttons.values())
+        # Fit all eight tabs, including on smaller 1000px panels and on the
+        # original theme (which has a wider inter-button gap).
+        layout = self.layout()
+        layout.setContentsMargins(12, 15, 12, 15)
+        layout.setSpacing(6)
+        nav_layout = self.nav.layout()
+        margins = layout.contentsMargins()
+        fixed = margins.left() + margins.right() + 2 * layout.spacing()
+        for widget in (self.lock_button, self.current_pill, self.set_pill,
+                       self.time_pill, self.info, self.gear):
+            if not widget.isHidden():
+                fixed += max(widget.minimumWidth(), widget.sizeHint().width(), widget.minimumSizeHint().width()) + layout.spacing()
+        if original_theme():
+            nav_layout.setSpacing(4 if visible >= 7 else 8)
+        nm = nav_layout.contentsMargins()
+        fixed += nm.left() + nm.right() + max(0, visible-1) * nav_layout.spacing()
+        width = max(52, min(102, (max(self.width(), 1000)-fixed)//max(1, visible)))
         for button in self.nav.buttons.values():
             if button.minimumWidth() != width:
                 button.setMinimumWidth(width)
+            button.setMaximumWidth(width)
+            if original_theme():
+                button.setFont(font(9 if width < 86 else 12))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -2435,6 +2456,7 @@ class Header(QWidget):
         self.nav.setActive(name)
         is_thermostat = name == "Thermostat"
         self.info.setVisible(is_thermostat)
+        self.gear.setVisible(name != "Apps")
         self.gear.value = "settings" if is_thermostat else "page-config"
         self.gear.text = "⚙" if is_thermostat else ""
         label = "Thermostat Settings" if is_thermostat else f"Configure {name}"
@@ -2444,10 +2466,11 @@ class Header(QWidget):
         # The thermostat page already has the large center dial, so the small
         # Current/Set pills are redundant there. Keep them visible on Blinds,
         # Audio, Lights, and Room where they provide useful context.
-        show_temp_pills = name not in {"Thermostat", "House", "Camera"}
+        show_temp_pills = name not in {"Thermostat", "House", "Camera", "Apps"}
         self.lock_button.setVisible(name == "Thermostat")
         self.current_pill.setVisible(show_temp_pills)
         self.set_pill.setVisible(show_temp_pills)
+        self._fit_camera_nav()
 
 
 class AppState:
@@ -21022,6 +21045,7 @@ class MainWindow(Background):
             "Lights": LightsScreen(self.s),
             "Room": RoomScreen(self.s),
             "House": HouseScreen(self.s),
+            "Apps": AppsPage(HoldRoundButton),
             "Camera": CameraScreen(self.s),
         }
         self.header.nav.buttons["House"].hide()
@@ -21055,6 +21079,7 @@ class MainWindow(Background):
         self.stack.setCurrentWidget(self.pages[self.current_name])
         self.camera_controller = CameraController(self, self.pages["Camera"])
         self.pages["Camera"].requestConfigure.connect(self.show_settings)
+        self.apps_controller = AppsController(self, self.pages["Apps"], CodeKeypadDialog)
 
         self._brightness_drag_active = False
         self._brightness_drag_start_y = 0.0
@@ -21445,6 +21470,8 @@ class MainWindow(Background):
 
     def check_persistent_gallery(self):
         """True means persistent mode owns the local idle policy."""
+        if self.apps_display_active():
+            return True
         if not self.persistent_gallery_available():
             return False
         now = time.monotonic()
@@ -21558,7 +21585,8 @@ class MainWindow(Background):
                 if self.photo_frame_active():
                     if self.photo_frame_interrupted():
                         self.close_photo_frame()
-                    elif assistant_active or self.camera_trigger_active():
+                    elif assistant_active or self.camera_trigger_active() or (
+                            getattr(self, "apps_controller", None) and self.apps_controller.overlay_requested()):
                         self.pause_photo_frame_for_interruption()
                     else:
                         self.resume_photo_frame_after_interruption()
@@ -21654,6 +21682,9 @@ class MainWindow(Background):
             controller = getattr(self, "camera_controller", None)
             if controller is not None:
                 controller.reconcile()
+            apps = getattr(self, "apps_controller", None)
+            if apps is not None:
+                apps.reconcile()
         except Exception:
             pass
 
@@ -22478,7 +22509,7 @@ class MainWindow(Background):
                 if (event_type in self.display_activity_event_types() or
                     (self.persistent_gallery_available() and event_type in {
                         QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.MouseButtonRelease})):
-                    if getattr(self, "current_name", "") == "House":
+                    if getattr(self, "current_name", "") == "House" and not self.apps_display_active():
                         self.pages["House"].idle.start()
                     self._last_user_activity_at = now
                     self._last_motion_activity_at = now
@@ -22499,6 +22530,16 @@ class MainWindow(Background):
                         self._direct_touch_mouse_suppress_until = time.monotonic() + 0.28
                     event.accept()
                     return True
+
+            apps = getattr(self, "apps_controller", None)
+            if apps is not None and apps.drawing_input(obj):
+                self._brightness_drag_active = False
+                if event_type in self.edge_brightness_event_types():
+                    self._last_user_activity_at = now
+                    self._last_motion_activity_at = now
+                # The canvas handles raw touch and mouse directly. The incoming
+                # drawing layer absorbs taps; they cannot reach the prior page.
+                return False
 
             # Complete button taps from the original touch sequence.  This is
             # intentionally before edge-brightness handling so an actual button
@@ -23018,7 +23059,7 @@ class MainWindow(Background):
                 self.wake_display_screen(source="motion")
             return
 
-        if self.photo_frame_active():
+        if self.photo_frame_active() or self.apps_display_active() or self.camera_trigger_active():
             return
         if not bool(settings.get("motionAutoSleepEnabled")):
             return
@@ -23034,6 +23075,8 @@ class MainWindow(Background):
 
     def check_display_sleep_idle(self):
         try:
+            if self.apps_display_active() or self.camera_trigger_active():
+                return
             if self.photo_frame_active():
                 return
             if getattr(self, "_display_sleeping", False):
@@ -23107,7 +23150,8 @@ class MainWindow(Background):
             if (
                 is_playing
                 and not was_playing
-                and self.current_name not in {"Audio", "House", "Camera"}
+                and self.current_name not in {"Audio", "House", "Camera", "Apps"}
+                and not self.apps_display_active()
                 and not self.photo_frame_active()
                 and audio_auto_navigate_enabled(self.s.config)
                 and not getattr(self, "navigation_locked", False)
@@ -23159,6 +23203,8 @@ class MainWindow(Background):
         self.refresh_house_visibility()
 
     def check_auto_navigation(self):
+        if self.apps_display_active():
+            return
         if self.photo_frame_active():
             # Keep audio status current behind a persistent gallery so a tap
             # routes straight to Audio even if playback began while hidden.
@@ -23225,6 +23271,18 @@ class MainWindow(Background):
         except Exception:
             pass
 
+    def apps_display_active(self):
+        apps = getattr(self, "apps_controller", None)
+        return bool(apps and apps.owns_display())
+
+    def apps_lock_dialog_active(self):
+        apps = getattr(self, "apps_controller", None)
+        return bool(apps and apps.dialog is not None and QApplication.activeModalWidget() is apps.dialog)
+
+    def interrupt_apps_lock_dialog(self):
+        if self.apps_lock_dialog_active():
+            self.apps_controller.dialog.reject()
+
     def camera_trigger_active(self):
         controller = getattr(self, "camera_controller", None)
         # prior is set before navigating, so the trigger owns presentation
@@ -23251,7 +23309,7 @@ class MainWindow(Background):
         if (getattr(self, "_display_sleeping", False) or getattr(self, "navigation_locked", False)
                 or getattr(self, "_thermal_protection_active", False) or getattr(self, "_web_restore_in_progress", False)
                 or (self.photo_frame_active() and not (for_trigger or self.camera_trigger_active()))
-                or self.modal_interaction_active()
+                or (self.modal_interaction_active() and not (for_trigger and self.apps_lock_dialog_active()))
                 or (not (for_trigger or self.camera_presentation_active())
                     and hasattr(self, "assistant_overlay") and self.assistant_overlay.is_active())):
             return False
@@ -23267,6 +23325,9 @@ class MainWindow(Background):
     def update_camera_chrome(self):
         full = self.single_camera_full_screen()
         self.header.setVisible(not full)
+        apps = getattr(self, "apps_controller", None)
+        if apps is not None:
+            apps.reconcile()
         if full:
             self.sleep_button.hide()
         else:
@@ -23324,6 +23385,9 @@ class MainWindow(Background):
             QTimer.singleShot(60, lambda: self.sync_visible_page("Thermostat"))
             return
         previous_name = self.current_name
+        apps = getattr(self, "apps_controller", None)
+        if apps is not None and previous_name == "Apps" and name != "Apps" and not camera_internal:
+            apps.close()
         if name == "Camera" and previous_name != "Camera" and not camera_internal:
             self._camera_manual_return_page = previous_name
         if previous_name == "Camera" and name != "Camera":
@@ -23353,6 +23417,8 @@ class MainWindow(Background):
         self._ignore_info_until = now + 1.25
         self.stack.setCurrentWidget(self.pages[name])
         self.header.set_page(name)
+        if apps is not None and name == "Apps":
+            apps.page_entered()
         self.update_camera_chrome()
         if controller is not None:
             controller.reconcile()
@@ -24379,6 +24445,10 @@ class MainWindow(Background):
             return
         self._settings_dialog_open = True
         requested_page = self.current_name
+        if requested_page == "Apps":
+            self._settings_dialog_open = False
+            self.toast.show_message("Hold an app icon for two seconds to manage its lock.")
+            return
         try:
             if not self.prompt_settings_code(self, "Settings Locked"):
                 self._settings_reopen_block_until = time.monotonic() + 1.5

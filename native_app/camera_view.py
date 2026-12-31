@@ -530,7 +530,10 @@ class CameraController(QObject):
             return
         fired = self.edges.update(self.settings["triggers"], values)
         if fired:
-            if self.window.background_interaction_busy():
+            interrupt = getattr(self.window, "interrupt_apps_lock_dialog", None)
+            if callable(interrupt):
+                interrupt()
+            if self.window.background_interaction_busy() and getattr(self.window, "current_name", "") != "Apps":
                 # Do not move a control under a pressed finger. Deliver a
                 # fresh event shortly after release, rather than losing it.
                 self.pending_until = time.monotonic() + 3

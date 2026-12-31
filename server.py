@@ -38,6 +38,10 @@ import excel_config
 import photo_frame
 import photo_share
 import photo_sync
+import draw_pad
+
+_DRAW_INBOX = draw_pad.Inbox()
+_DRAW_RECEIVE_LOCK = threading.BoundedSemaphore(2)
 import camera_config
 import settings_pin_sync
 import camera_backend
@@ -623,6 +627,8 @@ def _migrate_panel_config(config: object) -> dict | None:
         return None
 
     migrated = _deepcopy_json(config)
+    if "appLocks" in migrated:
+        migrated["appLocks"] = draw_pad.locks(migrated)
     if "camera" in migrated:
         migrated["camera"] = camera_config.get(migrated)
 
@@ -2643,7 +2649,7 @@ def _write_panel_config_record(config: dict, *, allow_external_air_source_change
                                allow_alarm_selection: bool = False, allow_alarm_code: bool = False,
                                full_restore: bool = False, allow_feature_settings: bool = False, allow_camera_settings: bool = False,
                                house_sync_room_policies_prepared: bool = False,
-                               allow_settings_pin_change: bool = False) -> dict:
+                               allow_settings_pin_change: bool = False, allow_app_lock_change: bool = False) -> dict:
     with _PANEL_CONFIG_LOCK:
         primary = _panel_config_record_from_path(PANEL_CONFIG_FILE)
         backup = _panel_config_record_from_path(PANEL_CONFIG_BACKUP_FILE)
@@ -2660,6 +2666,12 @@ def _write_panel_config_record(config: dict, *, allow_external_air_source_change
         incoming_security = candidate.get("security") if isinstance(candidate.get("security"), dict) else {}
         incoming_code = str(incoming_security.get("settingsCode") or "").strip()
         existing_config = existing.get("config") if isinstance(existing.get("config"), dict) else {}
+
+        if not (full_restore or allow_app_lock_change):
+            if "appLocks" in existing_config:
+                candidate["appLocks"] = draw_pad.locks(existing_config)
+            else:
+                candidate.pop("appLocks", None)
 
         if not full_restore:
             _preserve_panel_settings(candidate, existing_config, alarm_selection=allow_alarm_selection, alarm_code=allow_alarm_code, feature_settings=allow_feature_settings, camera_settings=allow_camera_settings)
@@ -18178,6 +18190,139 @@ def _house_panel(payload):
         return {"ok": True, "id": _HOUSE_ID, "state": state, "locked": reason}
 
 
+def _draw_read_body(handler, limit, content_type="application/json"):
+    length = int(handler.headers.get("Content-Length", "0"))
+    if handler.headers.get_content_type() != content_type or not 0 < length <= limit:
+        raise ValueError("Invalid drawing request.")
+    handler.connection.settimeout(5)
+    data = handler.rfile.read(length)
+    if len(data) != length:
+        raise ValueError("Incomplete drawing request.")
+    return data
+
+
+def _draw_locks():
+    config = _read_panel_config_record().get("config")
+    if not isinstance(config, dict) and (PANEL_CONFIG_FILE.exists() or PANEL_CONFIG_BACKUP_FILE.exists()):
+        raise RuntimeError("Saved app lock settings unavailable.")
+    return draw_pad.locks(config)
+
+
+def _draw_change_lock(payload):
+    if (not isinstance(payload, dict) or payload.get("app") not in draw_pad.APP_NAMES
+            or type(payload.get("locked")) is not bool):
+        raise ValueError("Invalid app lock request.")
+    with _PANEL_CONFIG_LOCK:
+        result = _verify_settings_pin(payload)
+        if not result["valid"]:
+            return {"ok": True, "valid": False}
+        config = result["config"]
+        locked = draw_pad.locks(config)
+        if locked[payload["app"]] != payload["locked"]:
+            locked[payload["app"]] = payload["locked"]
+            config["appLocks"] = locked
+            _write_panel_config_record(config, allow_app_lock_change=True)
+        return {"ok": True, "valid": True, "locks": locked}
+
+
+def _draw_get(handler, path, query):
+    if not _request_client_is_loopback(handler):
+        return _json(handler, 403, {"ok": False})
+    if path == "/api/apps/status":
+        return _json(handler, 200, _DRAW_INBOX.status())
+    if path == "/api/apps/locks":
+        try:
+            return _json(handler, 200, {"ok": True, "locks": _draw_locks()})
+        except RuntimeError:
+            return _json(handler, 503, {"ok": False, "error": "App lock settings unavailable."})
+    if path == "/api/apps/image":
+        drawing_id = (query.get("id") or [""])[0]
+        status = _DRAW_INBOX.status()
+        live = query.get("live") == ["1"]
+        if live:
+            if not status["ids"] or status["ids"][0] != drawing_id or status["remaining"] <= 0:
+                return _json(handler, 404, {"ok": False, "error": "Drawing expired."})
+        else:
+            try:
+                locked = _draw_locks()["storage"] or _screen_lock_status_payload()["locked"]
+            except RuntimeError:
+                return _json(handler, 503, {"ok": False, "error": "App lock settings unavailable."})
+            if locked:
+                return _json(handler, 403, {"ok": False, "error": "Storage is locked."})
+        image = _DRAW_INBOX.image(drawing_id)
+        return _json(handler, 200 if image else 404, {"ok": bool(image), "image": image})
+    return _json(handler, 404, {"ok": False})
+
+
+def _draw_post(handler, path):
+    if path not in (draw_pad.SESSION_PATH, draw_pad.RECEIVE_PATH):
+        if not _request_client_is_loopback(handler):
+            return _json(handler, 403, {"ok": False})
+        try:
+            body = json.loads(_draw_read_body(handler, draw_pad.MAX_BODY if path == "/api/apps/send" else 1024))
+            if path == "/api/apps/lock":
+                if _screen_lock_status_payload()["locked"]:
+                    return _json(handler, 403, {"ok": False, "error": "Screen is locked."})
+                return _json(handler, 200, _draw_change_lock(body))
+            if path == "/api/apps/send":
+                if _draw_locks()["drawPad"] or _screen_lock_status_payload()["locked"]:
+                    return _json(handler, 403, {"ok": False, "error": "Draw Pad is locked."})
+                if _thermal_protection_status().get("active"):
+                    return _json(handler, 403, {"ok": False, "error": "Thermal protection active."})
+                pin = _photo_sync_pin()
+                drawing_id = _DRAW_INBOX.begin_send(body.get("image"))
+                try:
+                    threading.Thread(target=draw_pad.broadcast,
+                        args=(_DRAW_INBOX, drawing_id, body["image"], pin, _house_discover),
+                        name="draw-broadcast", daemon=True).start()
+                except Exception:
+                    _DRAW_INBOX.finish_send(drawing_id, 0, 0)
+                    raise
+                return _json(handler, 200, {"ok": True, "id": drawing_id})
+            return _json(handler, 404, {"ok": False})
+        except (ValueError, TypeError, AttributeError, OSError) as exc:
+            return _json(handler, 400, {"ok": False, "error": str(exc)})
+        except Exception:
+            return _json(handler, 503, {"ok": False, "error": "Apps service unavailable."})
+    client = handler.client_address[0]
+    if not photo_sync.lan_ip(client):
+        return _json(handler, 403, {"ok": False})
+    if path == draw_pad.SESSION_PATH:
+        try:
+            body = json.loads(_draw_read_body(handler, 1024))
+            result = photo_sync.issue_session(body, client, _HOUSE_ID, _photo_sync_pin(), draw=True)
+            return _json(handler, 200, result)
+        except photo_sync.PeerSessionBusy:
+            return _json(handler, 429, {"ok": False})
+        except Exception:
+            return _json(handler, 403, {"ok": False})
+    if not _DRAW_RECEIVE_LOCK.acquire(blocking=False):
+        return _json(handler, 429, {"ok": False})
+    try:
+        key = photo_sync.session_key(handler.headers.get("X-IHA-Draw-Session", ""), client,
+                                     _photo_sync_pin(), draw=True)
+        raw = _draw_read_body(handler, photo_sync.MAX_MESSAGE, "application/octet-stream")
+        payload = photo_sync.unseal(key, raw, b":draw-request")
+        _DRAW_INBOX.accept(payload.get("id"), payload.get("image"))
+        response = photo_sync.seal(key, {"ok": True}, b":draw-response:" + hashlib.sha256(raw).digest())
+    except Exception:
+        return _json(handler, 403, {"ok": False})
+    else:
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/octet-stream")
+        handler.send_header("Content-Length", str(len(response)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.close_connection = True
+        try:
+            handler.wfile.write(response)
+        except OSError:
+            pass
+    finally:
+        _DRAW_RECEIVE_LOCK.release()
+
+
 class SmartThermostatHandler(BaseHTTPRequestHandler):
     server_version = "SmartThermostatServer/0.1"
 
@@ -18189,6 +18334,8 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if path.startswith("/api/apps/"):
+            return _draw_get(self, path, query)
         audio_path = _assistant_audio_path_from_request(path)
         if audio_path is not None:
             return _send_assistant_audio(self, audio_path, head_only=False)
@@ -18347,6 +18494,8 @@ class SmartThermostatHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path.startswith("/api/apps/"):
+            return _draw_post(self, path)
         if path.startswith("/api/web-mirror/"):
             return _web_mirror_post(self, path)
         if path == photo_sync.SESSION_PATH:

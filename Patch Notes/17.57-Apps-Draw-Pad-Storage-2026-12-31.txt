@@ -1,0 +1,43 @@
+Smart Thermostat 17.57 | December 31, 2026
+Base: 17.56
+
+NEW: Apps launcher
+- House moved before Blinds; Apps added between Room and Camera.
+- Compact header sizing accommodates eight visible tabs at 1000px and above.
+- Two colorful rounded app icons: Draw Pad and Storage.
+- Hold an icon for two seconds to lock or unlock it using the existing main Settings PIN.
+  Each app lock is independent and persists with the panel configuration; unrelated saves
+  do not overwrite the lock. PIN confirmation is required in both directions.
+- Locking Draw Pad prevents local drawing/sending. Locking Storage prevents browsing
+  history. Live incoming drawing announcements remain available.
+
+NEW: Draw Pad
+- Full-screen white drawing surface; thin and thick pencils, seven colors (white eraser),
+  three-stroke undo, blue Send and red Close.
+- Close discards the unsent drawing; nothing is written to disk.
+- Send displays the drawing locally and broadcasts to reachable updated thermostats
+  on the trusted LAN using House discovery plus existing Avahi discovery.
+- Separate PIN-authenticated ephemeral encrypted sessions, single-use receive tokens,
+  bounded peer attempts and payload size; no dependence on photo-sharing settings.
+- All participating panels must be updated and use the same main Settings PIN.
+- Each receiver displays the newest drawing for the remainder of its 60-second
+  receipt window. New arrivals replace the live overlay. Afterward, the underlying
+  page/editor/gallery resumes; a camera trigger immediately takes priority and
+  the drawing resumes only if time remains. Existing alarm, thermal, screen
+  lock, deliberate manual/HA sleep and settings-modal protections are retained.
+- Automatically slept panels wake temporarily for a live drawing, then return to sleep.
+- Send clears the local canvas on acceptance; it remains available after the presentation.
+  Partial delivery/offline peers are reported; no offline retransmission queue.
+
+NEW: Storage
+- Draw Pad folder contains up to ten drawings, newest first, including locally sent
+  drawings. Tap a thumbnail to show the image, then use the red X to return.
+- History is per-panel and volatile in backend RAM; a backend reboot clears it.
+- Bounded PNGs (512 KiB compressed, maximum 1280x800), fixed ten-image inbox.
+  No image, thumbnail, stroke, or routine poll writes to SD. Only intentional
+  app-lock settings changes use the existing atomic persistent config write path.
+
+Validation:
+- Added focused API, crypto transport, RAM retention, lock, touch and priority tests.
+- Physical Raspberry Pi touchscreen, multicast/broadcast networking and multi-panel
+  deployment still need on-device acceptance testing.

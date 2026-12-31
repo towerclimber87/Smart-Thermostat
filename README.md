@@ -705,3 +705,20 @@ JARVIS, what are the bedroom, living room, and office temperatures?
 ```
 
 The IHA integration converts mapped temperature values to Home Assistant's configured temperature unit, reports unavailable sources honestly, and never substitutes a different entity when a requested mapping is missing.
+
+### Apps: Draw Pad and Storage (17.57+)
+
+Open **Apps** from the touchscreen header. Draw Pad provides a white canvas,
+thin/thick pencils, color selection, undo, Send and Close. Send announces the
+drawing on this panel and on reachable, updated thermostats using the same
+main Settings PIN on the trusted local network. Photo Frame and photo sync
+do not need to be enabled. A camera trigger interrupts an announcement
+immediately; its original 60-second receipt window continues to elapse.
+An unsent drawing is discarded by Close.
+
+Storage → Draw Pad lists the last ten drawings held by that panel (including
+its own sent drawings), newest first. Tap one to view it and tap the red X
+to return. Drawings are intentionally RAM-only and are lost if the backend
+restarts. Hold either app icon for two seconds and enter the main Settings PIN
+to lock or unlock that app locally. Locks survive restarts; receiving live
+drawing announcements is independent of those app locks.

@@ -82,6 +82,9 @@ _SESSION_MAX = 64
 _SESSIONS = {}
 _ATTEMPTS = {}
 _SESSION_LOCK = threading.Lock()
+_DRAW_SESSIONS = {}
+_DRAW_ATTEMPTS = {}
+_DRAW_SESSION_LOCK = threading.Lock()
 
 
 class PeerSessionBusy(ValueError):
@@ -125,59 +128,64 @@ def _pin_check(key, pin):
     return hmac.new(key, b"photo-session-pin:" + pin.encode("ascii"), hashlib.sha256).digest()
 
 
-def issue_session(payload, client, instance, pin):
+def issue_session(payload, client, instance, pin, *, draw=False):
+    sessions, attempts_by_ip, lock = (_DRAW_SESSIONS, _DRAW_ATTEMPTS, _DRAW_SESSION_LOCK) if draw else (_SESSIONS, _ATTEMPTS, _SESSION_LOCK)
     if not lan_ip(client) or not valid_pin(pin) or not isinstance(payload, dict):
         raise ValueError("Photo session unavailable")
     if payload.get("houseId") not in (None, "", instance):
         raise ValueError("Panel instance changed")
     client_pub = _hex(payload.get("publicKey"),32)
     now = time.monotonic()
-    with _SESSION_LOCK:
-        for token, record in list(_SESSIONS.items()):
+    with lock:
+        for token, record in list(sessions.items()):
             if record[0] <= now:
-                del _SESSIONS[token]
-        for address, attempts in list(_ATTEMPTS.items()):
+                del sessions[token]
+        for address, attempts in list(attempts_by_ip.items()):
             recent = [at for at in attempts if now-at < 60]
             if recent:
-                _ATTEMPTS[address] = recent
+                attempts_by_ip[address] = recent
             else:
-                del _ATTEMPTS[address]
-        attempts = _ATTEMPTS.get(client, [])
-        if len(attempts) >= 6 or (client not in _ATTEMPTS and len(_ATTEMPTS) >= _SESSION_MAX):
+                del attempts_by_ip[address]
+        attempts = attempts_by_ip.get(client, [])
+        if len(attempts) >= 6 or (client not in attempts_by_ip and len(attempts_by_ip) >= _SESSION_MAX):
             raise PeerSessionBusy("Photo session rate limited")
         # One session per private peer address; no accumulation over repeated
         # background polls. A failed authentication invalidates the session.
-        for token, record in list(_SESSIONS.items()):
+        for token, record in list(sessions.items()):
             if record[1] == client:
-                del _SESSIONS[token]
-        if len(_SESSIONS) >= _SESSION_MAX:
+                del sessions[token]
+        if len(sessions) >= _SESSION_MAX:
             raise PeerSessionBusy("Photo session busy")
-        _ATTEMPTS[client] = attempts + [now]
+        attempts_by_ip[client] = attempts + [now]
         private = _new_private()
         server_pub = _public(private)
         token = secrets.token_hex(16)
         key = _session_key(private, client_pub, pin, token, instance, client_pub, server_pub)
-        _SESSIONS[token] = (now + _SESSION_TTL, client, key, _pin_check(key, pin))
+        sessions[token] = (now + (30.0 if draw else _SESSION_TTL), client, key, _pin_check(key, pin))
     return {"ok":True, "session":token, "houseId":instance, "publicKey":server_pub.hex()}
 
 
-def session_key(token, client, pin):
+def session_key(token, client, pin, *, draw=False):
+    sessions, lock = (_DRAW_SESSIONS, _DRAW_SESSION_LOCK) if draw else (_SESSIONS, _SESSION_LOCK)
     _hex(token, 16)
-    with _SESSION_LOCK:
-        record = _SESSIONS.get(token)
+    with lock:
+        record = sessions.get(token)
         if not record or record[0] <= time.monotonic() or record[1] != client:
             raise ValueError("Photo session expired or invalid")
         if not hmac.compare_digest(record[3], _pin_check(record[2], pin)):
-            del _SESSIONS[token]
+            del sessions[token]
             raise ValueError("Photo session credentials changed")
+        if draw:
+            del sessions[token]  # single-use: encrypted requests cannot be replayed
         return record[2]
 
 
-def invalidate_session(token, client):
-    with _SESSION_LOCK:
-        record = _SESSIONS.get(token)
+def invalidate_session(token, client, *, draw=False):
+    sessions, lock = (_DRAW_SESSIONS, _DRAW_SESSION_LOCK) if draw else (_SESSIONS, _SESSION_LOCK)
+    with lock:
+        record = sessions.get(token)
         if record and record[1] == client:
-            del _SESSIONS[token]
+            del sessions[token]
 
 
 def _peer_address(peer):
@@ -187,7 +195,7 @@ def _peer_address(peer):
     return f"http://{host}:{port}"
 
 
-def open_session(peer, pin):
+def open_session(peer, pin, *, path=SESSION_PATH):
     if not valid_pin(pin):
         raise ValueError("Missing valid Settings PIN")
     base = _peer_address(peer)
@@ -196,7 +204,7 @@ def open_session(peer, pin):
     payload = {"publicKey":client_pub.hex()}
     if peer.get("id"):
         payload["houseId"] = peer["id"]
-    req = request.Request(base+SESSION_PATH, data=json.dumps(payload).encode(),
+    req = request.Request(base+path, data=json.dumps(payload).encode(),
                           headers={"Content-Type":"application/json"}, method="POST")
     opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
     for attempt in range(3):

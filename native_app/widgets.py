@@ -778,6 +778,10 @@ class GlassNavButton(RoundButton):
             line(18, 10, 23, 7)
             line(23, 7, 23, 18)
             line(23, 18, 18, 15)
+        elif name == "Apps":
+            for x in (4, 10, 16):
+                for y in (4, 10, 16):
+                    p.drawRoundedRect(QRectF(x, y, 4, 4), 1, 1)
         elif name == "House":
             for x, y in ((2, 4), (13, 4), (2, 15), (13, 15)):
                 p.drawRoundedRect(QRectF(x, y, 8, 7), 2, 2)
