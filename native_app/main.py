@@ -23145,10 +23145,10 @@ class MainWindow(Background):
             self.enter_automatic_display_sleep()
 
     def close_idle_game(self, settings, *, motion=False):
-        # A game is resumable RAM state, unlike unsent Draw Pad ink. Respect
-        # configured power-saving timeouts if someone walks away mid-match.
+        # Games and the passive Chores board can close on normal idle timeout.
+        # Do not discard unsent Draw Pad ink.
         apps = getattr(self, "apps_controller", None)
-        if (not apps or apps.mode != "games" or not apps.surface.isVisible()
+        if (not apps or apps.mode not in ("games", "chores") or not apps.surface.isVisible()
                 or apps.temporary.isVisible() or self.camera_trigger_active()
                 or self.background_interaction_busy()):
             return

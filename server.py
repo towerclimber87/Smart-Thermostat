@@ -192,6 +192,7 @@ _EXCEL_PREVIEW_KEY = secrets.token_bytes(32)
 _FAMILY_CENTER_CACHE_LOCK = threading.RLock()
 _FAMILY_CENTER_CACHE: tuple[float, tuple[str, str], dict] | None = None
 _FAMILY_CENTER_FETCH_LOCK = threading.Lock()
+_FAMILY_CENTER_CHORES_FETCH_LOCK = threading.Lock()
 _FAMILY_CENTER_CACHE_TTL_SECONDS = max(5.0, float(os.environ.get("SMART_THERMOSTAT_FAMILY_CENTER_CACHE_SECONDS", "10") or "10"))
 _FAMILY_CENTER_REQUEST_TIMEOUT_SECONDS = max(1.0, float(os.environ.get("SMART_THERMOSTAT_FAMILY_CENTER_TIMEOUT_SECONDS", "4") or "4"))
 _ASSISTANT_LOCK = threading.RLock()
@@ -2924,6 +2925,68 @@ def _family_center_http_json(base_url: str, api_key: str, path: str) -> dict:
     if payload.get("ok") is False:
         raise ValueError(str(payload.get("error") or "Family Center request failed"))
     return payload
+
+
+def _family_center_chores_payload() -> dict:
+    """On-demand, RAM-only projection. Independent of the thermostat status poll."""
+    def locked():
+        return _draw_locks()["chores"] or _screen_lock_status_payload()["locked"]
+
+    try:
+        if locked():
+            return {"ok": False, "locked": True, "kids": [], "error": "Chores is locked."}
+    except RuntimeError:
+        return {"ok": False, "locked": True, "kids": [], "error": "App lock settings unavailable."}
+    cfg = _family_center_config()
+    url, key = cfg.get("url"), cfg.get("apiKey")
+    if not url or not key:
+        return {"ok": True, "configured": False, "enabled": False, "kids": []}
+    if not _FAMILY_CENTER_CHORES_FETCH_LOCK.acquire(blocking=False):
+        return {"ok": False, "kids": [], "error": "Chores refresh already in progress."}
+    try:
+        try:
+            upstream = _family_center_http_json(
+                _normalize_family_center_url(url, allow_blank=False),
+                _normalize_family_center_api_key(key, allow_blank=False),
+                "/api/v1/chores/today",
+            )
+        except Exception as exc:
+            code = getattr(exc.__cause__ or exc, "code", None)
+            message = ("Update the Kids server to enable Chores." if code == 404 else
+                       "Family Center unavailable. Check the connection and API key.")
+            return {"ok": False, "kids": [], "error": message}
+        if _family_center_config() != cfg:
+            return {"ok": False, "kids": [], "error": "Family Center configuration changed."}
+        try:
+            if locked():
+                return {"ok": False, "locked": True, "kids": [], "error": "Chores is locked."}
+        except RuntimeError:
+            return {"ok": False, "locked": True, "kids": [], "error": "App lock settings unavailable."}
+        if (upstream.get("ok") is not True or type(upstream.get("enabled")) is not bool or
+                not isinstance(upstream.get("date"), str) or not isinstance(upstream.get("kids"), list)):
+            return {"ok": False, "kids": [], "error": "Invalid chores response from Family Center."}
+        kids = []
+        for kid in upstream["kids"]:
+            if not isinstance(kid, dict) or not isinstance(kid.get("assignments"), list):
+                return {"ok": False, "kids": [], "error": "Invalid chores response from Family Center."}
+            assignments = []
+            for item in kid["assignments"]:
+                if not isinstance(item, dict) or item.get("state") not in ("completed", "pending", "awaiting_approval", "waived"):
+                    return {"ok": False, "kids": [], "error": "Invalid chore status from Family Center."}
+                assignments.append({
+                    "id": item.get("id"), "name": str(item.get("name") or "Chore")[:250],
+                    "start_time": str(item.get("start_time") or "")[:16],
+                    "scheduled_date": str(item.get("scheduled_date") or "")[:16],
+                    "state": item["state"], "pending_kind": str(item.get("pending_kind") or "")[:16],
+                    "carried_over": item.get("carried_over") is True,
+                    "overdue": item.get("overdue") is True,
+                })
+            kids.append({"id": kid.get("id"), "display_name": str(kid.get("display_name") or "Kid")[:100],
+                         "nickname": str(kid.get("nickname") or "")[:100], "assignments": assignments})
+        return {"ok": True, "configured": True, "enabled": upstream["enabled"],
+                "date": upstream["date"], "kids": kids}
+    finally:
+        _FAMILY_CENTER_CHORES_FETCH_LOCK.release()
 
 
 def _family_center_available_privileges(kid: dict, privileges: list[dict]) -> list[dict]:
@@ -18237,6 +18300,9 @@ def _draw_get(handler, path, query):
             return _json(handler, 200, {"ok": True, "locks": _draw_locks()})
         except RuntimeError:
             return _json(handler, 503, {"ok": False, "error": "App lock settings unavailable."})
+    if path == "/api/apps/chores":
+        # The common /api/apps GET guard above requires a loopback client.
+        return _json(handler, 200, _family_center_chores_payload())
     if path == "/api/apps/gallery":
         try:
             locked = _draw_locks()["storage"] or _screen_lock_status_payload()["locked"]

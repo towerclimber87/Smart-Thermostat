@@ -1,0 +1,35 @@
+Smart Thermostat 17.64 | December 31, 2026
+Base: Smart Thermostat 17.63 (includes Family Games).
+
+NEW: Apps > Chores
+- Fourth vibrant native icon (Draw Pad, Storage, Games, Chores). Hold the Chores
+  icon for two seconds to PIN-lock/unlock using the existing Settings code.
+- Daily read-only chore board, one responsive column per active child. Preferred
+  friendly nickname, then display name. 12-hour start-time groups in ascending
+  order; unscheduled chores under Anytime; touch-scroll long or wide boards.
+- Green confirmed completion; red unfinished; orange waiting for parent or
+  babysitter approval (including pending N/A); gray approved N/A.
+- Actual Kids server assignments, including prior-day/older unsuperseded carryover,
+  original due date, overdue status, and older chores settled today.
+- Bottom-right red X returns to Apps. Camera triggers, existing drawing display,
+  thermal protection, and screen navigation locks retain priority. Chores respects
+  configured idle/motion auto-sleep using the existing passive-app close path.
+- Existing Family Center URL and API key are reused; endpoint is local-only and
+  enforces app/screen locks before and after the upstream fetch. Older Kids
+  versions show an upgrade message, and connection failure shows explicit offline
+  state if last-known data is displayed. Unchanged snapshots are not rebuilt.
+- Nonblocking polling approximately every 15 seconds only while visible; stop
+  when closed/asleep/covered. No persistent chore cache, files, or local database;
+  new app-lock setting uses the existing PIN-protected config write-on-change.
+- Four launcher icon tiles sized to fit the 800px-wide panel, including matching
+  Draw Pad Storage tile sizing. No changes to Draw Pad drawing/gallery logic,
+  Games rules, camera control, or existing Family Center status endpoint.
+
+REQUIREMENT: apply and restart Family Center Kids server 2.0.32 first. The
+old Kids API does not expose this board. No configuration migration required
+on the thermostat beyond its existing version and lock normalization.
+
+Validation: backend proxy, authentication/lock checks, 800x480 offscreen native
+layout, real launcher and camera-priority behavior, four state colors, dynamic
+columns and polling, existing Draw Pad, Games, and Family Center tests.
+Physical Raspberry Pi touchscreen and live multi-device deployment not tested.

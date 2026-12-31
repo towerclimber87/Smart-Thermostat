@@ -105,6 +105,9 @@ class ApiClient:
         return self.get("/api/family-center/status" + ("?refresh=1" if refresh else ""),
                         timeout=self.family_center_timeout)
 
+    def family_center_chores(self) -> dict[str, Any]:
+        return self.get("/api/apps/chores", timeout=self.family_center_timeout)
+
     def thermostat_update(self, changes: dict[str, Any]) -> dict[str, Any]:
         return self.post("/api/thermostat/control", {"thermostat": changes}, timeout=self.control_timeout)
 

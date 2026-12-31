@@ -12,8 +12,9 @@ from PyQt5.QtWidgets import (QApplication, QButtonGroup, QDialog, QGridLayout, Q
                              QScrollArea, QSizePolicy, QSpacerItem, QVBoxLayout, QWidget)
 
 from games_ui import GameCenter
+from chores_ui import ChoresBoard
 
-NAMES = {"drawPad": "Draw Pad", "storage": "Storage", "games": "Games"}
+NAMES = {"drawPad": "Draw Pad", "storage": "Storage", "games": "Games", "chores": "Chores"}
 COLORS = ("#111827", "#e53935", "#1976ed", "#f8c51b", "#16a86a", "#8a43d5", "#ffffff")
 
 
@@ -33,7 +34,7 @@ def app_icon(key, locked=False):
     p = QPainter(pix)
     p.setRenderHint(QPainter.Antialiasing)
     grad = QLinearGradient(0, 0, 116, 116)
-    a, b = ("#5ac8ff", "#1461e8") if key == "drawPad" else ("#70c59d", "#247458") if key == "games" else ("#c09aff", "#7540da")
+    a, b = ("#5ac8ff", "#1461e8") if key == "drawPad" else ("#70c59d", "#247458") if key == "games" else ("#ffc363", "#e86c20") if key == "chores" else ("#c09aff", "#7540da")
     grad.setColorAt(0, QColor(a)); grad.setColorAt(1, QColor(b))
     p.setPen(Qt.NoPen); p.setBrush(grad)
     p.drawRoundedRect(QRectF(2, 2, 112, 112), 26, 26)
@@ -53,6 +54,14 @@ def app_icon(key, locked=False):
         p.drawLine(35, 60, 55, 60); p.drawLine(45, 50, 45, 70)
         p.setBrush(QColor("#ffdb85")); p.setPen(Qt.NoPen)
         p.drawEllipse(QRectF(69, 49, 10, 10)); p.drawEllipse(QRectF(80, 62, 10, 10))
+    elif key == "chores":
+        p.drawRoundedRect(QRectF(27, 23, 63, 72), 10, 10)
+        for y in (43, 62, 81):
+            p.setPen(QPen(QColor("#eaffc8"), 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawLine(38, y, 43, y + 5)
+            p.drawLine(43, y + 5, 51, y - 4)
+            p.setPen(QPen(QColor("white"), 5, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(61, y, 78, y)
     else:
         p.drawRoundedRect(QRectF(24, 43, 68, 46), 8, 8)
         p.drawRoundedRect(QRectF(20, 27, 76, 17), 5, 5)
@@ -70,8 +79,8 @@ def app_icon(key, locked=False):
 
 def style_app_tile(tile, name):
     """Use the same icon tile appearance on launcher and Storage screens."""
-    tile.setFixedSize(184, 175)
-    tile.setIconSize(QSize(104, 104))
+    tile.setFixedSize(158, 155)
+    tile.setIconSize(QSize(100, 100))
     tile.setStyleSheet("QPushButton {background:rgba(120,150,185,25);color:white;"
                        "border:1px solid rgba(180,200,230,65);border-radius:22px;"
                        "font-size:20px;font-weight:700;padding:10px;}"
@@ -100,7 +109,7 @@ class AppsPage(QWidget):
         self.tiles = {}
         self._rendered_locks = {}
         row = QHBoxLayout()
-        row.setSpacing(32)
+        row.setSpacing(16)
         row.addStretch()
         for key, name in NAMES.items():
             tile = hold_button(name, hold_ms=2000)
@@ -111,7 +120,9 @@ class AppsPage(QWidget):
             col = QVBoxLayout()
             col.addWidget(tile, 0, Qt.AlignHCenter)
             label = app_tile_label(name)
-            col.addWidget(label)
+            label.setFixedWidth(158)
+            label.setWordWrap(True)
+            col.addWidget(label, 0, Qt.AlignHCenter | Qt.AlignTop)
             row.addLayout(col)
             self.tiles[key] = (tile, label)
         row.addStretch()
@@ -509,6 +520,8 @@ class AppsController(QObject):
         self.storage_revision = None
         self.gallery_grid = None
         self.gallery_message = None
+        self.chores_board = None
+        self._chores_next_poll = 0.0
         self._gallery_retry_at = 0.0
         self.expiry = QTimer(self)
         self.expiry.setSingleShot(True)
@@ -578,6 +591,8 @@ class AppsController(QObject):
                 self.open_draw()
             elif key == "games":
                 self.games.open()
+            elif key == "chores":
+                self.open_chores()
             else:
                 self.open_storage()
         self.refresh_locks(opened)
@@ -615,6 +630,8 @@ class AppsController(QObject):
         self.generation += 1
         self.gallery_grid = None
         self.gallery_message = None
+        self.chores_board = None
+        self._chores_next_poll = 0.0
         self.canvas = None
         self.send_button = None
         self.clear_button = None
@@ -797,6 +814,48 @@ class AppsController(QObject):
         self.layout.addWidget(w)
         return root
 
+    def open_chores(self):
+        self.mode = "chores"
+        self.clear_surface()
+        self.layout.setContentsMargins(12, 12, 12, 12)
+        self.chores_board = ChoresBoard(self.close)
+        self.layout.addWidget(self.chores_board)
+        self.window.position_sleep_controls()
+        self.reconcile()
+        self.refresh_chores()
+
+    def refresh_chores(self):
+        # No worker, upstream traffic or repaint when the board is closed,
+        # asleep, thermally protected, or covered by a priority overlay.
+        if (self.mode != "chores" or self.chores_board is None or
+                not self.surface.isVisible() or "chores" in self.busy or
+                getattr(self.window, "_display_sleeping", False) or
+                getattr(self.window, "_thermal_protection_active", False) or
+                self.window.camera_trigger_active() or
+                time.monotonic() < self._chores_next_poll):
+            return
+        generation = self.generation
+        self._chores_next_poll = time.monotonic() + 15.0
+
+        def current():
+            return self.generation == generation and self.mode == "chores" and self.chores_board is not None
+
+        def done(payload):
+            if not current():
+                return
+            if isinstance(payload, dict) and payload.get("locked"):
+                self.close()
+                self.refresh_locks()
+                self.notify("Chores is locked.")
+                return
+            self.chores_board.apply(payload)
+
+        def failed(_error):
+            if current():
+                self.chores_board.failed("Family Center unavailable. Reconnecting…")
+
+        self.submit("chores", self.api.family_center_chores, done, failed)
+
     def open_storage(self):
         self.mode = "storage"
         root = self.section("Storage", self.close)
@@ -963,6 +1022,8 @@ class AppsController(QObject):
         if self.mode == "history":
             self.render_history()
         self.reconcile()
+        if self.mode == "chores":
+            self.refresh_chores()
 
     def apply_status(self, data):
         if "gameMatch" in data:
@@ -1146,6 +1207,8 @@ class AppsController(QObject):
             self.surface.setVisible(show_surface)
         if show_surface and (not was_surface or force_layer):
             self.surface.raise_()
+            if not was_surface and self.mode == "chores":
+                self._chores_next_poll = 0.0
         if show_temp:
             if w.current_name == "House":
                 house = w.pages.get("House")
