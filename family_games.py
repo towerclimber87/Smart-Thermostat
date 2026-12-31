@@ -42,7 +42,7 @@ def name(s):
 
 class Games:
     def __init__(self,clock=time.monotonic):
-        self.clock=clock;self.lock=threading.RLock();self.operation=threading.Lock();self.match=None;self.previous=None
+        self.clock=clock;self.lock=threading.RLock();self.operation=threading.Lock();self.status_operation=threading.Lock();self.match=None;self.previous=None
 
     def expire(self):
         m=self.match
@@ -224,6 +224,14 @@ class Games:
             # A delayed status/move reply cannot revive a match already ended
             # by the host's authenticated push while this request was in flight.
             if m["phase"]=="ended":return self.snapshot()
+            # Status reads can overlap an interactive move without serializing
+            # the user behind a slow peer probe. Never allow an older reply
+            # to undo a newer authoritative board or natural finish.
+            current_revision=(m.get("state") or {}).get("revision",-1)
+            reply_revision=(reply.get("state") or {}).get("revision",-1)
+            if reply["phase"]!="ended" and (reply_revision<current_revision or
+                    (m["phase"]=="finished" and reply["phase"]=="active")):
+                return self.snapshot()
             m["phase"]=reply["phase"]
             if reply.get("state"):m["state"]=reply["state"]
             if m["phase"]=="ended":

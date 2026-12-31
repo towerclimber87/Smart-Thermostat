@@ -70,6 +70,14 @@ class ChoresBoard(QWidget):
         self.date_label = label("", 18, "#9eb8d4", True)
         self.date_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         header.addWidget(self.date_label)
+        close_button = QPushButton("✕")
+        close_button.setAccessibleName("Close Chores")
+        close_button.setFixedSize(70, 52)
+        close_button.setStyleSheet("QPushButton {background:#cf3440;color:white;border:0;"
+                                   "border-radius:12px;font-size:28px;font-weight:700;}"
+                                   "QPushButton:pressed {background:#92212a;}")
+        close_button.clicked.connect(close)
+        header.addWidget(close_button, 0, Qt.AlignTop | Qt.AlignRight)
         root.addLayout(header)
         self.message = label("Loading today's chores…", 15, "#a9bfd8")
         root.addWidget(self.message)
@@ -92,17 +100,6 @@ class ChoresBoard(QWidget):
         self.columns.setAlignment(Qt.AlignTop)
         self.scroll.setWidget(self.content)
         root.addWidget(self.scroll, 1)
-        bottom = QHBoxLayout()
-        bottom.addStretch(1)
-        close_button = QPushButton("✕")
-        close_button.setAccessibleName("Close Chores")
-        close_button.setFixedSize(70, 52)
-        close_button.setStyleSheet("QPushButton {background:#cf3440;color:white;border:0;"
-                                   "border-radius:12px;font-size:28px;font-weight:700;}"
-                                   "QPushButton:pressed {background:#92212a;}")
-        close_button.clicked.connect(close)
-        bottom.addWidget(close_button)
-        root.addLayout(bottom)
 
     def failed(self, message):
         # Preserve the last successful board only with an explicit offline label.

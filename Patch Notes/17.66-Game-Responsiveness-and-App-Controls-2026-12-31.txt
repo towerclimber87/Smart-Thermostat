@@ -1,0 +1,50 @@
+Smart Thermostat 17.66 | December 31, 2026
+Base: 17.65 (game end handling and illustrated game selection).
+
+UI
+- Chores red X moved into the top-right header, beside the date. It remains
+  visible above the scrolling chore columns; close action unchanged.
+- Room invitation picker replaces the full-width room-name bars with compact,
+  illustrated touchscreen tiles and each room's friendly name. The entire tile
+  is clickable; existing authenticated discovery and invitation path unchanged.
+- Active-game Resign is now a red 84x84 square in the upper area of the game
+  information/control column. Explicit end/resign, camera priority and remote
+  return-to-Thermostat from 17.65 remain intact.
+
+GAME RESPONSE
+- Background guest status checks previously shared both the UI in-flight flag
+  and backend operation lock with player moves. A slow check could label the
+  board Sending and block a valid tap. Separate bounded single-flight status
+  reads from interactive commands at both the UI and local API.
+- One lazily started interactive command worker prevents general app activity
+  or an in-flight status check from occupying the move's worker lane.
+- Host remains authoritative: every movement is validated against the exact
+  revision and legal moves. Reject/ignore stale status snapshots in both RAM
+  layers; no duplicate move replay. Existing match encryption, PIN/screen
+  lock checks, game rules, and thermal protection remain in force.
+- Tic-Tac-Toe and Connect Four display a provisional piece immediately while
+  validating the move; Chess and Checkers mark the intended destination.
+  Confirmed state replaces the preview; errors clear it without pretending the
+  move was accepted. Quiet status checks do not display a Sending message.
+- Only while the game board is visible, the existing local RAM status poll
+  changes from 1 second to 350 ms. Guest LAN polls are adaptive: about 0.65 s
+  after a successful check when waiting for the opponent (subject to local
+  poll cadence and response duration), 3 s on the player's turn, 2 s for a
+  finished result, 4 s after a connection failure. No status traffic for
+  closed/hidden/camera-priority/sleeping boards. No new disk cache, database,
+  SD writes, service or third-party package. One user mutation and one guest
+  status check maximum per panel at a time. 
+- Actual remote confirmation remains subject to LAN and Raspberry Pi load;
+  provisional feedback does not guarantee that an unreachable peer accepted
+  a move. Update both playing thermostats.
+
+VALIDATION
+- Full native regression suite: 303 tests, 13 skipped, no failures (isolated
+  Chores touchscreen checks run in their own subprocess).
+- Simulated delayed status response held open while the move completes via
+  the local API; duplicate status bounded and older revision cannot undo move.
+- Native UI checks include preview before acknowledgement, correct confirmed
+  board, room tile selection, square resign position, top-right Chores X,
+  timer reset when closed and existing game/camera/drawing regressions.
+- Visually inspected rendered room-selection and Tic-Tac-Toe screens.
+- Physical Raspberry Pi/network latency not benchmarked in this environment.

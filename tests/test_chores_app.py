@@ -177,6 +177,9 @@ class UiTests(unittest.TestCase):
                     fake.family_center_chores.return_value={**PAYLOAD,"configured":True}
                     c.open_app("chores");self.app.processEvents()
                     button=next(b for b in c.surface.findChildren(QPushButton) if b.accessibleName()=="Close Chores")
+                    top=button.mapTo(c.surface,button.rect().topLeft())
+                    self.assertLess(top.y(),70)
+                    self.assertGreater(top.x(),c.surface.width()-120)
                     QTest.mouseClick(button,Qt.LeftButton)
                     self.assertEqual(c.mode,"")
                     self.assertIsNone(c.chores_board)

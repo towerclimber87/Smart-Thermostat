@@ -18377,10 +18377,18 @@ def _games_post(handler, path):
         return
     if not _request_client_is_loopback(handler):
         return _json(handler, 403, {"ok": False})
-    if not center.operation.acquire(blocking=False):
-        return _json(handler, 409, {"ok": False, "error": "Game request already in progress."})
     try:
         body = json.loads(_draw_read_body(handler, 4096))
+    except (ValueError, OSError, TypeError):
+        return _json(handler, 400, {"ok": False, "error": "Invalid game request."})
+    is_status = (path == family_games.BASE + "/action" and isinstance(body, dict)
+                 and body.get("action") == "status")
+    # Separate the single-flight remote read from mutation/invitation commands
+    # so a slow status poll never holds the interactive move lock.
+    operation = center.status_operation if is_status else center.operation
+    if not operation.acquire(blocking=False):
+        return _json(handler, 409, {"ok": False, "error": "Game request already in progress."})
+    try:
         if not isinstance(body, dict) or not _games_allowed():
             raise ValueError("Games are locked or unavailable.")
         if path == family_games.BASE + "/invite":
@@ -18401,7 +18409,7 @@ def _games_post(handler, path):
     except Exception:
         return _json(handler, 503, {"ok": False, "error": "Game connection unavailable."})
     finally:
-        center.operation.release()
+        operation.release()
 
 
 def _draw_post(handler, path):

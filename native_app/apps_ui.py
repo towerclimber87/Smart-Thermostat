@@ -480,8 +480,12 @@ class AppsController(QObject):
         self.window, self.page, self.keypad = window, page, keypad
         self.api = window.api
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="apps-ui")
+        # Lazy, one-worker interactive lane: a LAN status probe or image fetch
+        # cannot occupy both general workers and delay a game move.
+        self.game_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="game-action")
         self.completed.connect(self.complete)
         self.destroyed.connect(lambda *_: self.pool.shutdown(wait=False, cancel_futures=True))
+        self.destroyed.connect(lambda *_: self.game_pool.shutdown(wait=False, cancel_futures=True))
         self.busy = set()
         self.locks = None
         self.lock_callback = None
@@ -550,7 +554,7 @@ class AppsController(QObject):
                     self.completed.emit((name, done, failed, None, str(exc)))
                 except RuntimeError:
                     pass
-        self.pool.submit(run)
+        (self.game_pool if name == "game-command" else self.pool).submit(run)
         return True
 
     def complete(self, result):
@@ -1002,6 +1006,16 @@ class AppsController(QObject):
                     lambda _: self.notify("Drawing no longer available."))
 
     def tick(self):
+        # RAM-only local snapshots are faster while a game is in view. Keep the
+        # original one-second cadence for all other apps and sleeping panels.
+        active_game = (self.mode == "games" and self.surface.isVisible()
+                       and self.games.match.get("phase") in ("active", "finished")
+                       and not self.window.camera_trigger_active()
+                       and not getattr(self.window, "_display_sleeping", False)
+                       and not getattr(self.window, "_thermal_protection_active", False))
+        interval = 350 if active_game else 1000
+        if self.status_timer.interval() != interval:
+            self.status_timer.setInterval(interval)
         if getattr(self.window, "_thermal_protection_active", False):
             self.reconcile()
             return
@@ -1205,6 +1219,10 @@ class AppsController(QObject):
             self.canvas.end_stroke()
         if self.surface.isHidden() == show_surface:
             self.surface.setVisible(show_surface)
+        fast_game = show_surface and self.mode == "games" and self.games.match.get("phase") in ("active", "finished")
+        interval = 350 if fast_game else 1000
+        if self.status_timer.interval() != interval:
+            self.status_timer.setInterval(interval)
         if show_surface and (not was_surface or force_layer):
             self.surface.raise_()
             if not was_surface and self.mode == "chores":

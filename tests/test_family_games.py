@@ -1,5 +1,6 @@
 """Rules, volatile matches, authenticated transport and actual native UI."""
 import copy
+import json
 import os
 import sys
 import threading
@@ -187,6 +188,43 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(guest.snapshot()["phase"],"ended")
         self.assertFalse(guest.occupied())
 
+    def test_slow_status_does_not_block_move_or_revert_board(self):
+        # Status snapshots the old revision, then stalls on the LAN. An actual
+        # local API move must complete before the old status is released.
+        host,guest=fg.Games(),fg.Games()
+        mid="a"*32;key=b"x"*32;peer={"host":"192.168.1.10","port":8080,"name":"Room"}
+        engine=rules.initial("tic");rules.apply(engine,[-1,0,""],0)
+        host.match=dict(id=mid,key=key,host=True,peer=peer,game="tic",phase="active",
+                        engine=engine,state=rules.public(engine))
+        guest.match=dict(id=mid,key=key,host=False,peer=peer,game="tic",phase="active",
+                         state=copy.deepcopy(rules.public(engine)))
+        started=threading.Event();release=threading.Event()
+        def exchange(_peer,_path,_header,_mid,_key,data):
+            with host.lock:snapshot=host.host_action(host.match,data,1)
+            if data["action"]=="status":
+                started.set()
+                if not release.wait(3):raise RuntimeError("test timed out")
+            return {"match":snapshot}
+        path=fg.BASE+"/action"
+        status=handler(client="127.0.0.1",payload={"id":mid,"action":"status"})
+        with patch.object(server,"_GAME_CENTER",guest),patch.object(server,"_games_allowed",return_value=True),patch.object(fg,"exchange",side_effect=exchange):
+            thread=threading.Thread(target=server._games_post,args=(status,path),daemon=True);thread.start()
+            try:
+                self.assertTrue(started.wait(1))
+                duplicate=handler(client="127.0.0.1",payload={"id":mid,"action":"status"})
+                server._games_post(duplicate,path);duplicate.send_response.assert_called_once_with(409)
+                move=handler(client="127.0.0.1",payload={"id":mid,"action":"move","move":[-1,4,""],"revision":1})
+                server._games_post(move,path)
+                move.send_response.assert_called_once_with(200)
+                self.assertEqual(guest.snapshot()["state"]["board"][4],"O")
+                self.assertEqual(guest.snapshot()["state"]["revision"],2)
+                self.assertFalse(release.is_set())
+            finally:
+                release.set();thread.join(3)
+            status.send_response.assert_called_once_with(200)
+            self.assertEqual(json.loads(status.wfile.getvalue())["match"]["state"]["revision"],2)
+            self.assertEqual(guest.snapshot()["state"]["board"][4],"O")
+
     def test_remote_local_api_denied_and_pin_lock(self):
         with patch.object(server,"_games_allowed",return_value=False):
             for ip in ("192.168.1.8","127.0.0.1"):
@@ -199,7 +237,7 @@ os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"native_app"))
 from PyQt5.QtCore import QTimer, QCoreApplication, QEvent, Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication,QPushButton,QLabel
+from PyQt5.QtWidgets import QApplication,QPushButton,QLabel,QToolButton
 import main
 import apps_ui
 from camera_view import CameraController,CameraScreen
@@ -247,9 +285,57 @@ class GamesUITests(unittest.TestCase):
                 self.assertTrue(all(not b.icon().isNull() and b.size()==c.page.tiles["games"][0].size() for b in tiles))
                 self.assertTrue(all(b.mapTo(c.surface,b.rect().bottomRight()).x()<w.width() for b in tiles))
                 if os.environ.get("GAME_LOBBY_SCREENSHOT"):w.grab().save(os.environ["GAME_LOBBY_SCREENSHOT"])
-                QTest.mouseClick(next(b for b in tiles if b.accessibleName()=="Connect Four"),Qt.LeftButton)
-                self.assertEqual(g.choice,"four")
+                def room_scan(name,work,done,failed=None):
+                    if name=="game-discover":
+                        done({"peers":[{"id":"room1","name":"Kitchen"},{"id":"room2","name":"Bedroom"}]})
+                        return True
+                    return False
+                with patch.object(c,"submit",side_effect=room_scan):
+                    QTest.mouseClick(next(b for b in tiles if b.accessibleName()=="Connect Four"),Qt.LeftButton)
+                self.assertEqual(g.choice,"four");self.app.processEvents()
+                rooms=[b for b in c.surface.findChildren(QToolButton) if b.isVisible() and b.accessibleName().startswith("Invite ")]
+                self.assertEqual(len(rooms),2)
+                self.assertTrue(all(not b.icon().isNull() and b.width()<200 for b in rooms))
+                self.assertEqual(rooms[0].mapTo(c.surface,rooms[0].rect().topLeft()).y(),
+                                 rooms[1].mapTo(c.surface,rooms[1].rect().topLeft()).y())
+                if os.environ.get("ROOM_PICKER_SCREENSHOT"):w.grab().save(os.environ["ROOM_PICKER_SCREENSHOT"])
+                with patch.object(g,"command") as invite_room:
+                    QTest.mouseClick(rooms[0],Qt.LeftButton)
+                    invite_room.assert_called_once_with("/api/apps/games/invite",{"peerId":"room1","game":"four"})
                 g.back_to_lobby()
+                # Actual touchscreen tap during a stalled background status.
+                engine=rules.initial("tic");rules.apply(engine,[-1,0,""],0)
+                slow=dict(id="2"*32,phase="active",room="Bedroom",game="tic",player=1,state=rules.public(engine))
+                g.match=copy.deepcopy(slow);g.show_view(force=True);c.reconcile();self.app.processEvents()
+                resign=next(b for b in c.surface.findChildren(QPushButton) if b.isVisible() and b.accessibleName()=="Resign")
+                self.assertEqual(resign.width(),resign.height())
+                self.assertLess(resign.mapTo(c.surface,resign.rect().bottomRight()).y(),c.surface.height()*.8)
+                self.assertEqual(c.status_timer.interval(),350)
+                if os.environ.get("RESIGN_SCREENSHOT"):w.grab().save(os.environ["RESIGN_SCREENSHOT"])
+                jobs={}
+                def deferred(name,work,done,failed=None):
+                    jobs[name]=(done,failed);return True
+                with patch.object(c,"submit",side_effect=deferred):
+                    g.send("status",quiet=True)
+                    self.assertTrue(g.refreshing);self.assertFalse(g.inflight)
+                    self.assertNotIn("Sending",g.error_text.text())
+                    QTest.mouseClick(g.board.cells[4],Qt.LeftButton)
+                    self.assertTrue(g.inflight);self.assertIn("game-command",jobs)
+                    self.assertEqual(g.board.cells[4].piece,"O")
+                    self.assertEqual(g.board.cells[4].mark,"pending")
+                    self.assertEqual(g.match["state"]["board"][4],".")  # preview only
+                    jobs["game-status"][0]({"match":copy.deepcopy(slow)})
+                    self.assertTrue(g.inflight)
+                    self.assertEqual(g.board.cells[4].mark,"pending")
+                    rules.apply(engine,[-1,4,""],1)
+                    jobs["game-command"][0]({"match":{**slow,"state":rules.public(engine)}})
+                    self.assertFalse(g.inflight);self.assertIsNone(g.pending_move)
+                    self.assertEqual(g.match["state"]["board"][4],"O")
+                    self.assertNotEqual(g.board.cells[4].mark,"pending")
+                    g.update(slow)
+                    self.assertEqual(g.match["state"]["revision"],2)
+                c.close();c.reconcile();self.assertEqual(c.status_timer.interval(),1000)
+                g.match={};g.open()
                 # Explicit end clears either player's visible board and goes
                 # home, while a natural finish remains to show its result.
                 g.match=dict(id="c"*32,phase="active",room="Bedroom",game="tic",player=1,state=rules.public(rules.initial("tic")))
