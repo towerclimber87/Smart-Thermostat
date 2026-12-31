@@ -1,0 +1,30 @@
+Smart Thermostat 17.62 | December 31, 2026
+Base: 17.61
+
+DRAW PAD: Action rail
+- Move the Send and Close buttons upward by 88 logical pixels on the
+  standard 1000x620 screen. The Close button has 96 logical pixels of
+  clearance below it (approximately an inch at 96 DPI). The preferred
+  spacer can shrink if less height is available.
+- Add a gray Clear button directly above the blue Send button and red
+  Close button.
+- Clear immediately resets the current unsent canvas to white, discards
+  its three-stroke undo history, and preserves the selected pencil and
+  color. The Draw Pad stays open, with a new blank slate.
+- Clear does not send or save anything and does not affect Storage history.
+  Sending an empty canvas remains a no-op. Clear is disabled during a
+  pending Send and restores on failure, protecting the unsent drawing.
+- No new persistent writes or background services. Existing camera priority,
+  60-second presentation, tap dismissal, sender return, gallery and ink
+  rendering improvements remain unchanged.
+
+VALIDATION
+- Full automated suite: 283 tests, 272 passed, 11 skipped (offscreen Qt).
+- Offscreen Qt tests cover the button order, bottom clearance, clear action,
+  retained pencil/color, untouched gallery IDs, no empty send, and disabled
+  Clear during a pending send. Visually inspected at 1000x620.
+- Physical screen clearance in inches depends on actual panel pixel density.
+
+INSTALL
+- Apply this changed-files-only patch over 17.61 Development and deploy
+  using the existing update process.

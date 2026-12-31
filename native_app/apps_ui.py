@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from PyQt5.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QObject, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QFont
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QDialog, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-                             QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
+                             QScrollArea, QSizePolicy, QSpacerItem, QVBoxLayout, QWidget)
 
 NAMES = {"drawPad": "Draw Pad", "storage": "Storage"}
 COLORS = ("#111827", "#e53935", "#1976ed", "#f8c51b", "#16a86a", "#8a43d5", "#ffffff")
@@ -493,6 +493,7 @@ class AppsController(QObject):
         self.layout.setContentsMargins(12, 12, 12, 12)
         self.canvas = None
         self.send_button = None
+        self.clear_button = None
         self.generation = 0
         self._send_return_pending = None
         self._send_return_timer = QTimer(self)
@@ -606,6 +607,7 @@ class AppsController(QObject):
         self.gallery_message = None
         self.canvas = None
         self.send_button = None
+        self.clear_button = None
         while self.layout.count():
             item = self.layout.takeAt(0)
             if item.widget():
@@ -677,16 +679,29 @@ class AppsController(QObject):
         undo.clicked.connect(self.canvas.undo)
         rail.addWidget(undo)
         rail.addStretch()
+        self.clear_button = button("Clear", "#65758d", 46)
+        self.clear_button.setToolTip("Clear the entire drawing")
+        self.clear_button.clicked.connect(self.clear_canvas)
+        rail.addWidget(self.clear_button)
         self.send_button = button("Send", "#1478eb")
         self.send_button.clicked.connect(self.send)
         rail.addWidget(self.send_button)
         close = button("Close", "#d62d46")
         close.clicked.connect(self.close)
         rail.addWidget(close)
+        # Move the action cluster approximately one logical inch off the
+        # bottom edge. The preferred spacer can shrink on a compact panel.
+        rail.addSpacerItem(QSpacerItem(0, 88, QSizePolicy.Minimum, QSizePolicy.Preferred))
         row.addWidget(tools)
         self.layout.setContentsMargins(0, 0, 0, 0)
         self.layout.addWidget(content)
         self.window.position_sleep_controls()
+
+    def clear_canvas(self):
+        if self.canvas is not None and self.canvas.isEnabled():
+            # Blank slate: discard all unsent ink and its undo history, but
+            # preserve the selected pen and color. Nothing leaves RAM.
+            self.canvas.reset()
 
     def set_pen(self, width):
         if self.canvas:
@@ -704,6 +719,7 @@ class AppsController(QObject):
         self.canvas.end_stroke()
         self.canvas.setEnabled(False)
         self.send_button.setEnabled(False)
+        self.clear_button.setEnabled(False)
         def work():
             # PNG compression and base64 encoding can be substantial on a Pi.
             # The GUI thread owns widgets only, and this worker owns the snapshot.
@@ -728,10 +744,12 @@ class AppsController(QObject):
             if generation == self.generation and self.send_button:
                 self.canvas.setEnabled(True)
                 self.send_button.setEnabled(True)
+                self.clear_button.setEnabled(True)
             self.notify(error)
         if not self.submit("send", work, done, failed):
             self.canvas.setEnabled(True)
             self.send_button.setEnabled(True)
+            self.clear_button.setEnabled(True)
 
     def finish_send_return(self):
         """Select the sender's underlying page, never interrupt a camera trigger."""
