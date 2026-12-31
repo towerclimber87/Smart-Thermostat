@@ -1,0 +1,42 @@
+Smart Thermostat 17.60 | December 31, 2026
+Base: 17.59
+
+DRAW PAD: Return sender to Thermostat
+- After a successful Send, the originating panel selects Thermostat as its
+  underlying page and closes the completed Draw Pad editor. The existing
+  local full-screen drawing presentation remains visible for its original
+  60-second receive window, or until dismissed by tapping it.
+- Wait for the accepted drawing to appear in inbox status before switching
+  the underlying page. A bounded 2.5-second fallback prevents a slow or
+  unavailable local status endpoint from trapping the user in the editor.
+- If a triggered camera is active, change only its saved return page to
+  Thermostat; do not cancel the camera. The live drawing may resume after
+  camera dismissal only if its original receive window has time remaining.
+- Receiving panels retain their original page/editor/gallery and existing
+  tap-to-dismiss behavior. A send failure retains the unsent drawing and
+  re-enables the canvas. Local delivery warnings remain available after
+  navigating to Thermostat.
+
+STORAGE: Draw Pad Storage icon
+- Replace the wide purple Draw Pad button within Storage with the same blue
+  rounded app artwork, tile dimensions and styling used on the Apps launcher.
+- Label the tile "Draw Pad Storage"; tapping it opens the existing drawing
+  history. The red X for a saved picture and the independent Storage lock
+  continue to work normally.
+
+LONGEVITY
+- No additional persistent writes, network polling, image files, or thumbnail
+  files. RAM-only drawing history, 17.58 rendering optimizations and all
+  existing safety and privacy controls are retained.
+
+VALIDATION
+- Full automated suite: 281 tests, 270 passed, 11 skipped (offscreen Qt).
+- Focused offscreen Qt tests cover send failure, normal sender expiration,
+  early dismissal, active camera return, status fallback, unchanged receiver
+  navigation, exact Storage icon artwork/size, Storage navigation and history.
+- Visually inspected the Storage screen at 1000x620.
+- Physical touchscreen and multi-panel deployment remain to be verified.
+
+INSTALL
+- Overlay this changed-files-only patch onto 17.59 Development, commit and
+  deploy using the existing update process.

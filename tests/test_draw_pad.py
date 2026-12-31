@@ -351,6 +351,102 @@ class DrawUiTests(unittest.TestCase):
                 QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
                 self.app.processEvents()
 
+    def test_sender_return_while_camera_active_tap_and_poll_fallback(self):
+        with ExitStack() as stack:
+            for name in ("boot", "report_screen_lock_state", "apply_alexa_lockout_state",
+                         "poll_visible_page_now", "refresh_alarm_state", "update_sync_button_state",
+                         "_ui_stall_watchdog", "run_async"):
+                stack.enter_context(patch.object(main.MainWindow, name, lambda *a, **k: None))
+            stack.enter_context(patch.object(main.MainWindow, "read_screen_brightness_percent", return_value=100))
+            stack.enter_context(patch.object(main.Page, "run_async", lambda *a, **k: None))
+            stack.enter_context(patch.object(CameraController, "tick", lambda *a: None))
+            stack.enter_context(patch.object(CameraScreen, "poll", lambda *a: None))
+            stack.enter_context(patch.object(apps_ui.AppsController, "submit", lambda *a, **k: None))
+            window = main.MainWindow()
+            try:
+                for timer in window.findChildren(QTimer):
+                    timer.stop()
+                window.resize(1000,620);window.show();self.app.processEvents()
+                window.s.config["camera"]={**config(),"triggerCameras":[entry(50)]}
+                window.refresh_camera_feature()
+                ui=window.apps_controller
+                fake=Mock()
+                fake.get.return_value={"locks":{"drawPad":False,"storage":False}}
+                ui.api=fake
+                def immediate(name,work,done,failed=None):
+                    if name=="poll":
+                        return False
+                    done(work())
+                    return True
+                def send(drawing_id):
+                    window.set_page("Apps")
+                    ui.open_draw()
+                    self.app.processEvents()
+                    QTest.mouseClick(ui.canvas,Qt.LeftButton,pos=QPoint(250,250))
+                    fake.post.return_value={"ok":True,"id":drawing_id}
+                    ui.send()
+                    self.assertTrue(ui._send_return_timer.isActive())
+                def status(drawing_id):
+                    ui.apply_status({"instance":"test","ids":[drawing_id],"remaining":60,"image":png()})
+                with patch.object(ui,"submit",side_effect=immediate):
+                    first, second, third, fourth = "a"*32,"b"*32,"c"*32,"d"*32
+                    send(first)
+                    window.camera_controller.show_trigger()
+                    self.app.processEvents()
+                    self.assertEqual(window.current_name,"Camera")
+                    status(first)
+                    self.assertEqual(window.camera_controller.prior,"Thermostat")
+                    self.assertEqual(window.current_name,"Camera")
+                    self.assertFalse(ui.temporary.isVisible())
+                    self.assertIsNone(ui.canvas)
+                    window.camera_controller.finish()
+                    self.app.processEvents()
+                    self.assertEqual(window.current_name,"Thermostat")
+                    self.assertTrue(ui.temporary.isVisible())
+                    QTest.mouseClick(ui.temporary,Qt.LeftButton,pos=QPoint(400,300))
+                    self.assertFalse(ui.temporary.isVisible())
+                    self.assertEqual(window.current_name,"Thermostat")
+
+                    send(second)
+                    status(second)
+                    self.assertEqual(window.current_name,"Thermostat")
+                    self.assertTrue(ui.temporary.isVisible())
+                    window.camera_controller.show_trigger()
+                    self.assertEqual(window.current_name,"Camera")
+                    ui.deadline=time.monotonic()-1
+                    ui.reconcile()
+                    self.assertEqual(window.current_name,"Camera")
+                    window.camera_controller.finish()
+                    self.app.processEvents()
+                    self.assertEqual(window.current_name,"Thermostat")
+                    self.assertFalse(ui.temporary.isVisible())
+
+                    send(third)
+                    # A missing status response must not leave the editor disabled
+                    # indefinitely; the bounded fallback selects Thermostat.
+                    ui.finish_send_return()
+                    self.assertFalse(ui._send_return_timer.isActive())
+                    self.assertIsNone(ui.canvas)
+                    self.assertEqual(window.current_name,"Thermostat")
+                    status(third)
+                    self.assertTrue(ui.temporary.isVisible())
+                    QTest.mouseClick(ui.temporary,Qt.LeftButton,pos=QPoint(400,300))
+                    self.assertEqual(window.current_name,"Thermostat")
+                    self.assertFalse(ui.temporary.isVisible())
+
+                    # Normal incoming drawings never change the receiving page.
+                    window.set_page("Lights")
+                    status(fourth)
+                    self.assertTrue(ui.temporary.isVisible())
+                    QTest.mouseClick(ui.temporary,Qt.LeftButton,pos=QPoint(400,300))
+                    self.assertFalse(ui.temporary.isVisible())
+                    self.assertEqual(window.current_name,"Lights")
+            finally:
+                self.app.removeEventFilter(window)
+                window.close();window.deleteLater()
+                QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+                self.app.processEvents()
+
     def test_camera_preempts_drawing_then_restores_editor_and_expiry(self):
         with ExitStack() as stack:
             for name in ("boot","report_screen_lock_state","apply_alexa_lockout_state","poll_visible_page_now",
@@ -414,7 +510,7 @@ class DrawUiTests(unittest.TestCase):
                 # Exercise send success, including clearing the current editor.
                 fake = Mock()
                 fake.post.return_value = {"ok":True,"id":"b"*32}
-                fake.get.return_value = {"ok":True,"image":png()}
+                fake.get.return_value = {"ok":True,"image":png(),"locks":{"drawPad":False,"storage":False}}
                 ui.api = fake
                 def immediate(name, work, done, failed=None):
                     if name == "poll":
@@ -434,16 +530,35 @@ class DrawUiTests(unittest.TestCase):
                     self.assertTrue(ui.canvas.dirty)
                 with patch.object(ui,"submit",side_effect=immediate):
                     ui.send()
-                    self.assertFalse(ui.canvas.dirty)
+                    self.assertFalse(ui.canvas.isEnabled())
                     self.assertEqual(fake.post.call_args.args[0],"/api/apps/send")
-                    ui.close()
-                    ui.instance = "test"
-                    ui.ids = ["b"*32, "a"*32]
+                    ui.apply_status({"instance":"test","ids":["b"*32,"a"*32],"remaining":60,"image":png()})
+                    self.assertTrue(ui.temporary.isVisible())
+                    self.assertGreater(ui.deadline-time.monotonic(),58)
+                    self.assertEqual(window.current_name,"Thermostat")
+                    self.assertIsNone(ui.canvas)
+                    self.assertFalse(ui.surface.isVisible())
+                    ui.deadline=time.monotonic()-1
+                    ui.reconcile()
+                    self.assertFalse(ui.temporary.isVisible())
+                    self.assertEqual(window.current_name,"Thermostat")
+                    window.set_page("Apps")
                     ui.open_storage()
                     self.assertEqual(ui.mode,"storage")
-                    ui.open_history()
                     self.app.processEvents()
-                    from PyQt5.QtWidgets import QPushButton
+                    from PyQt5.QtWidgets import QPushButton, QLabel
+                    tile = next(b for b in ui.surface.findChildren(QPushButton)
+                                if b.isVisible() and b.accessibleName()=="Draw Pad Storage")
+                    launcher = ui.page.tiles["drawPad"][0]
+                    self.assertEqual(tile.size(), launcher.size())
+                    self.assertEqual(tile.iconSize(), launcher.iconSize())
+                    self.assertEqual(tile.icon().pixmap(tile.iconSize()).toImage(),
+                                     launcher.icon().pixmap(launcher.iconSize()).toImage())
+                    self.assertTrue(any(l.isVisible() and l.text()=="Draw Pad Storage"
+                                        for l in ui.surface.findChildren(QLabel)))
+                    QTest.mouseClick(tile,Qt.LeftButton)
+                    self.assertEqual(ui.mode,"history")
+                    self.app.processEvents()
                     thumbnails = [b for b in ui.surface.findChildren(QPushButton) if not b.icon().isNull() and b.isVisible()]
                     self.assertEqual(len(thumbnails),2)
                     QTest.mouseClick(thumbnails[0],Qt.LeftButton)

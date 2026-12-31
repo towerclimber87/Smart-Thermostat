@@ -61,6 +61,26 @@ def app_icon(key, locked=False):
     return pix
 
 
+def style_app_tile(tile, name):
+    """Use the same icon tile appearance on launcher and Storage screens."""
+    tile.setFixedSize(184, 175)
+    tile.setIconSize(QSize(104, 104))
+    tile.setStyleSheet("QPushButton {background:rgba(120,150,185,25);color:white;"
+                       "border:1px solid rgba(180,200,230,65);border-radius:22px;"
+                       "font-size:20px;font-weight:700;padding:10px;}"
+                       "QPushButton:pressed {background:rgba(140,170,205,90);}")
+    tile.setText("")
+    tile.setAccessibleName(name)
+    tile.setCursor(Qt.PointingHandCursor)
+
+
+def app_tile_label(name):
+    label = QLabel(name)
+    label.setStyleSheet("color:white;font-size:21px;font-weight:700;")
+    label.setAlignment(Qt.AlignCenter)
+    return label
+
+
 class AppsPage(QWidget):
     requestToast = pyqtSignal(str)
     requestAssign = pyqtSignal(str, object, str)
@@ -77,24 +97,13 @@ class AppsPage(QWidget):
         row.addStretch()
         for key, name in NAMES.items():
             tile = hold_button(name, hold_ms=2000)
-            tile.setFixedSize(184, 175)
-            tile.setIconSize(QSize(104, 104))
-            tile.setStyleSheet("QPushButton {background:rgba(120,150,185,25);color:white;"
-                               "border:1px solid rgba(180,200,230,65);border-radius:22px;"
-                               "font-size:20px;font-weight:700;padding:10px;}"
-                               "QPushButton:pressed {background:rgba(140,170,205,90);}")
-            # A custom icon and centered label are painted in the subclass-free
-            # button via its icon; use an icon-only tile with a separate label.
-            tile.setText("")
-            tile.setAccessibleName(name)
+            style_app_tile(tile, name)
             tile.setToolTip(name + " — hold for two seconds to manage lock")
             tile.clicked.connect(lambda _=False, k=key: self.opened.emit(k))
             tile.held.connect(lambda k=key: self.held.emit(k))
             col = QVBoxLayout()
             col.addWidget(tile, 0, Qt.AlignHCenter)
-            label = QLabel(name)
-            label.setStyleSheet("color:white;font-size:21px;font-weight:700;")
-            label.setAlignment(Qt.AlignCenter)
+            label = app_tile_label(name)
             col.addWidget(label)
             row.addLayout(col)
             self.tiles[key] = (tile, label)
@@ -417,6 +426,7 @@ class AppsController(QObject):
         self._dismiss_touch_point = None
         self._dismiss_mouse_until = 0.0
         self.delivery_seen = None
+        self.last_sent_id = ""
         self.temporary = ImageView(window)
         self.temporary.setAttribute(Qt.WA_AcceptTouchEvents, True)
         self.surface = AppSurface(window)
@@ -427,6 +437,10 @@ class AppsController(QObject):
         self.canvas = None
         self.send_button = None
         self.generation = 0
+        self._send_return_pending = None
+        self._send_return_timer = QTimer(self)
+        self._send_return_timer.setSingleShot(True)
+        self._send_return_timer.timeout.connect(self.finish_send_return)
         self.storage_revision = None
         self.expiry = QTimer(self)
         self.expiry.setSingleShot(True)
@@ -521,6 +535,8 @@ class AppsController(QObject):
         self.refresh_locks(manage)
 
     def clear_surface(self):
+        self._send_return_pending = None
+        self._send_return_timer.stop()
         self.generation += 1
         self.canvas = None
         self.send_button = None
@@ -613,7 +629,7 @@ class AppsController(QObject):
             self.canvas.color = QColor(color)
 
     def send(self):
-        if not self.canvas or not self.canvas.dirty or "send" in self.busy:
+        if not self.canvas or not self.canvas.dirty or "send" in self.busy or self._send_return_pending:
             return
         generation = self.generation
         snapshot = QImage(self.canvas.image)
@@ -625,10 +641,20 @@ class AppsController(QObject):
             # The GUI thread owns widgets only, and this worker owns the snapshot.
             return self.api.post("/api/apps/send", {"image": encode_image(snapshot)}, timeout=6)
         def done(response):
+            drawing_id = response.get("id") if isinstance(response, dict) else None
+            if not drawing_id or response.get("ok") is not True:
+                failed("Drawing send was not confirmed.")
+                return
+            self.last_sent_id = drawing_id
             if generation == self.generation and self.canvas:
-                self.canvas.reset()
-                self.canvas.setEnabled(True)
-                self.send_button.setEnabled(True)
+                # Leave the disabled editor behind until the local inbox has
+                # caught up, then select Thermostat beneath the presentation.
+                # A slow/unavailable status endpoint must not trap the sender.
+                self._send_return_pending = (generation, drawing_id)
+                if drawing_id in self.ids:
+                    self.finish_send_return()
+                else:
+                    self._send_return_timer.start(2500)
             self.tick()
         def failed(error):
             if generation == self.generation and self.send_button:
@@ -638,6 +664,24 @@ class AppsController(QObject):
         if not self.submit("send", work, done, failed):
             self.canvas.setEnabled(True)
             self.send_button.setEnabled(True)
+
+    def finish_send_return(self):
+        """Select the sender's underlying page, never interrupt a camera trigger."""
+        pending, self._send_return_pending = self._send_return_pending, None
+        self._send_return_timer.stop()
+        if not pending or pending[0] != self.generation or self.mode != "draw" or not self.canvas:
+            return
+        w = self.window
+        if w.camera_trigger_active():
+            # CameraController.finish restores its prior page. Change only the
+            # saved return target; do not navigate away from the active camera.
+            if w.camera_controller.prior == "Apps":
+                w.camera_controller.prior = "Thermostat"
+                self.close()
+        elif w.current_name == "Apps":
+            # The live overlay is independent of the app editor and stays up
+            # for its original receipt window, or until the user dismisses it.
+            w.set_page("Thermostat", force=True)
 
     def section(self, title, back):
         self.clear_surface()
@@ -658,10 +702,22 @@ class AppsController(QObject):
     def open_storage(self):
         self.mode = "storage"
         root = self.section("Storage", self.close)
-        b = button("Draw Pad", "#7540da", 80)
-        b.clicked.connect(self.open_history)
-        root.addWidget(b)
-        root.addStretch()
+        name = "Draw Pad Storage"
+        tile = QPushButton()
+        style_app_tile(tile, name)
+        tile.setIcon(QIcon(app_icon("drawPad")))
+        tile.setToolTip(name)
+        tile.clicked.connect(self.open_history)
+        col = QVBoxLayout()
+        col.addWidget(tile, 0, Qt.AlignHCenter)
+        col.addWidget(app_tile_label(name))
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addLayout(col)
+        row.addStretch()
+        root.addStretch(1)
+        root.addLayout(row)
+        root.addStretch(2)
         self.window.position_sleep_controls()
 
     def open_history(self):
@@ -795,12 +851,14 @@ class AppsController(QObject):
         delivery = data.get("delivery") or {}
         if delivery and not delivery.get("pending") and delivery.get("id") != self.delivery_seen:
             self.delivery_seen = delivery.get("id")
-            if self.window.current_name == "Apps":
+            if self.window.current_name == "Apps" or delivery.get("id") == self.last_sent_id:
                 if not delivery.get("total"):
                     self.pending_notice = "Drawing displayed locally. No other thermostats found."
                 elif delivery.get("delivered") != delivery.get("total"):
                     self.pending_notice = f"Drawing sent to {delivery.get('delivered', 0)} of {delivery.get('total', 0)} peers."
         self.reconcile()
+        if self._send_return_pending and self._send_return_pending[1] in self.ids:
+            self.finish_send_return()
 
     def overlay_requested(self):
         w = self.window
