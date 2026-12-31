@@ -1,0 +1,53 @@
+Smart Thermostat 17.58 | December 31, 2026
+Base: 17.57
+
+PERFORMANCE: Draw Pad
+- Draw directly into a viewport-sized, RAM-resident raster rather than rescaling
+  the entire drawing on every touch or mouse movement. Repaint only the dirty
+  region around each stroke, allowing Qt to combine pending paint events.
+- Track the initiating finger, draw round antialiased strokes, and retain the
+  final point on release. Ignore additional fingers; preserve the drawing on
+  resize. Undo retains up to three strokes using small changed-tile backups.
+- Move PNG encoding and received-image/thumbnail decoding and scaling to the
+  existing background worker. Send remains protected against double submission;
+  a failed submission preserves the canvas.
+- Prevent unnecessary layout, visibility, icon and stacking updates while the
+  drawing screen is already in the desired state.
+
+PERFORMANCE: General touchscreen
+- Return quickly from the global input event filter for non-input events.
+  Route drawing events directly to the canvas while honoring existing
+  sleep, thermal, restore and modal touch guards.
+- Avoid redundant header layouts and unchanged active-button/status redraws.
+- Read routine photo/artwork manifests outside the UI thread, with a bounded
+  single worker; defer routine gallery and House discovery refreshes while
+  the editor is active. Explicit gallery refreshes remain immediate.
+- HVAC safety, camera triggers, alarms, incoming drawing polling, and app
+  locks remain active. Triggered alarms and cameras retain higher priority.
+
+VISUAL: New Apps header icon
+- Replace the old grid with two overlapping rounded app cards and a sparkle;
+  retain the existing glass header appearance and colorful launcher tiles.
+
+LONGEVITY
+- No added SD card writes. Strokes, undo data, image encoding, thumbnails and
+  the bounded ten-image drawing history stay in RAM, as in 17.57.
+- The existing 60-second presentation, local and network sending, camera
+  override, PIN-based application locks and Storage behavior remain intact.
+
+VALIDATION
+- Full automated suite: 279 tests, 268 passed, 11 skipped (offscreen Qt).
+- Added tests for dirty-region repainting, touch tracking/release, undo,
+  bounded raster size, resize preservation, background send behavior and
+  presentation/layout priority.
+- Synthetic larger-canvas comparison (1148x800; 1,500 paint/move updates):
+  17.57: 1.308 s; 17.58: 0.106 s, approximately 12x faster in this test.
+  This measures the software drawing path on the test host, not physical
+  touch-to-display latency, frame rate, or Raspberry Pi hardware performance.
+- Visually checked the 1000x620 Apps and Draw Pad screens with offscreen Qt.
+- Physical Pi touch latency and multi-panel deployment still require
+  acceptance testing on the user's hardware.
+
+INSTALL
+- Overlay this changed-files-only patch onto the 17.57 Development source
+  tree and commit/deploy via the existing update process.

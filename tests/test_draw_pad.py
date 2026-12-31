@@ -20,7 +20,7 @@ import server
 from test_web_mirror import handler
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "native_app"))
-from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, Qt, QTimer
+from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt, QTimer
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 import apps_ui
@@ -161,12 +161,80 @@ class DrawUiTests(unittest.TestCase):
         canvas.resize(800,500);canvas.show()
         QTest.mouseClick(canvas,Qt.LeftButton,pos=QPoint(400,250))
         self.assertTrue(canvas.dirty)
-        self.assertNotEqual(canvas.image.pixelColor(640,400).name(),"#ffffff")
+        self.assertEqual(canvas.image.size(), canvas.size())
+        self.assertNotEqual(canvas.image.pixelColor(400,250).name(),"#ffffff")
         self.assertTrue(draw_pad.validate_image(canvas.encode()))
         canvas.reset()
         self.assertFalse(canvas.dirty)
-        self.assertEqual(canvas.image.pixelColor(640,400).name(),"#ffffff")
+        self.assertEqual(canvas.image.pixelColor(400,250).name(),"#ffffff")
         page.close();canvas.close()
+
+    def test_canvas_dirty_region_tile_undo_and_terminal_touch(self):
+        class Measured(apps_ui.Canvas):
+            def __init__(self):
+                self.paint_regions = []
+                super().__init__()
+            def paintEvent(self, event):
+                self.paint_regions.append(event.rect())
+                super().paintEvent(event)
+        canvas = Measured()
+        canvas.resize(868,620); canvas.show(); self.app.processEvents()
+        try:
+            self.assertEqual(canvas.image.size(),canvas.size())
+            self.assertTrue(canvas.testAttribute(Qt.WA_OpaquePaintEvent))
+            canvas.paint_regions.clear()
+            canvas.stroke(QPointF(100,110),True)
+            self.app.processEvents()
+            canvas.stroke(QPointF(106,114))
+            self.app.processEvents()
+            self.assertTrue(canvas.paint_regions)
+            self.assertTrue(all(r.width()*r.height()<2000 for r in canvas.paint_regions),
+                            canvas.paint_regions)
+            self.assertLessEqual(len(canvas.undo_stack[0][0]),4)
+            self.assertNotEqual(canvas.image.pixelColor(100,110).name(),"#ffffff")
+            canvas.end_stroke()
+            canvas.width_px = 16
+            canvas.stroke(QPointF(110,110),True)
+            canvas.stroke(QPointF(135,110))
+            canvas.end_stroke()
+            self.assertNotEqual(canvas.image.pixelColor(130,110).name(),"#ffffff")
+            canvas.undo()
+            self.assertEqual(canvas.image.pixelColor(130,110).name(),"#ffffff")
+            self.assertNotEqual(canvas.image.pixelColor(100,110).name(),"#ffffff")
+            canvas.undo()
+            self.assertFalse(canvas.dirty)
+            self.assertEqual(canvas.image.pixelColor(100,110).name(),"#ffffff")
+
+            # Synthetic raw touchscreen sequence: final release point is inked,
+            # a second finger does not redirect the current stroke.
+            def point(ident,x,y,state):
+                value=Mock()
+                value.id.return_value=ident;value.pos.return_value=QPointF(x,y)
+                value.state.return_value=state
+                return value
+            def touch(event_type,*points):
+                event=Mock()
+                event.type.return_value=event_type
+                event.touchPoints.return_value=list(points)
+                canvas.event(event)
+                event.accept.assert_called_once()
+            touch(QEvent.TouchBegin,point(7,40,50,Qt.TouchPointPressed))
+            touch(QEvent.TouchUpdate,point(8,500,500,Qt.TouchPointPressed),point(7,70,50,Qt.TouchPointMoved))
+            touch(QEvent.TouchEnd,point(7,90,50,Qt.TouchPointReleased))
+            self.assertNotEqual(canvas.image.pixelColor(90,50).name(),"#ffffff")
+            self.assertEqual(canvas.image.pixelColor(500,500).name(),"#ffffff")
+            self.assertIsNone(canvas.last)
+            # Bound larger displays and preserve an existing drawing through resize.
+            image_before=canvas.image.copy()
+            canvas.resize(1600,1000);self.app.processEvents()
+            self.assertEqual(canvas.image,image_before)
+            canvas.reset()
+            self.assertLessEqual(canvas.image.width(),1280)
+            self.assertLessEqual(canvas.image.height(),800)
+            self.assertTrue(draw_pad.validate_image(canvas.encode()))
+        finally:
+            canvas.close();canvas.deleteLater()
+            self.app.processEvents()
 
     def test_camera_preempts_drawing_then_restores_editor_and_expiry(self):
         with ExitStack() as stack:
@@ -191,6 +259,15 @@ class DrawUiTests(unittest.TestCase):
                 ui.open_draw()
                 self.app.processEvents()
                 self.assertTrue(ui.surface.isVisible())
+                self.assertTrue(ui.editor_active())
+                self.assertTrue(window.camera_controller.allowed())
+                with patch.object(window._photo_scan_pool,"submit") as scan:
+                    window.poll_photo_frame()
+                    scan.assert_not_called()
+                with patch.object(ui.surface,"raise_", wraps=ui.surface.raise_) as raised:
+                    ui.reconcile()
+                    ui.reconcile()
+                    raised.assert_not_called()
                 canvas=ui.canvas
                 QTest.mouseClick(canvas,Qt.LeftButton,pos=QPoint(200,200))
                 self.assertTrue(canvas.dirty)
@@ -229,6 +306,17 @@ class DrawUiTests(unittest.TestCase):
                         return False
                     done(work())
                     return True
+                jobs = []
+                def deferred(name, work, done, failed=None):
+                    jobs.append((name,work,done,failed))
+                    return True
+                with patch.object(ui,"submit",side_effect=deferred), patch.object(apps_ui,"encode_image",wraps=apps_ui.encode_image) as encode:
+                    ui.send()
+                    encode.assert_not_called()
+                    self.assertFalse(ui.canvas.isEnabled())
+                    jobs[-1][3]("simulated network failure")
+                    self.assertTrue(ui.canvas.isEnabled())
+                    self.assertTrue(ui.canvas.dirty)
                 with patch.object(ui,"submit",side_effect=immediate):
                     ui.send()
                     self.assertFalse(ui.canvas.dirty)

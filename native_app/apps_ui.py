@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import base64
+import math
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from PyQt5.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, QObject, pyqtSignal
+from PyQt5.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QObject, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QFont
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QDialog, QGridLayout, QHBoxLayout, QLabel, QPushButton,
                              QScrollArea, QVBoxLayout, QWidget)
@@ -70,6 +71,7 @@ class AppsPage(QWidget):
     def __init__(self, hold_button):
         super().__init__()
         self.tiles = {}
+        self._rendered_locks = {}
         row = QHBoxLayout()
         row.setSpacing(32)
         row.addStretch()
@@ -106,6 +108,9 @@ class AppsPage(QWidget):
     def set_locks(self, locks):
         for key, (tile, label) in self.tiles.items():
             locked = locks.get(key) is True
+            if self._rendered_locks.get(key) is locked:
+                continue
+            self._rendered_locks[key] = locked
             tile.setIcon(QIcon(app_icon(key, locked)))
             label.setText(NAMES[key] + (" · Locked" if locked else ""))
 
@@ -116,106 +121,234 @@ class AppsPage(QWidget):
         pass
 
 
+MAX_CANVAS_WIDTH = 1280
+MAX_CANVAS_HEIGHT = 800
+UNDO_TILE = 64
+
+
+def encode_image(image):
+    """QImage is reentrant; a detached/implicit-share snapshot can encode off the UI thread."""
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODevice.WriteOnly)
+    if not image.save(buffer, "PNG"):
+        raise ValueError("Could not encode drawing.")
+    buffer.close()
+    return base64.b64encode(bytes(data)).decode("ascii")
+
+
+def decode_image(data):
+    if not data:
+        return QImage()
+    if isinstance(data, QImage):
+        return data
+    return QImage.fromData(base64.b64decode(data), "PNG")
+
+
 class Canvas(QWidget):
-    """Constant-size raster, single finger or mouse, bounded undo in RAM."""
+    """Native-size, opaque ink surface. Qt coalesces small dirty-region updates.
+
+    A typical wall panel draws and presents one raster pixel per display pixel
+    (no per-move image resizing). Only touched 64px tiles are copied for undo.
+    PNG output and the three-stroke history remain bounded and entirely in RAM.
+    """
     def __init__(self):
         super().__init__()
         self.setAttribute(Qt.WA_AcceptTouchEvents, True)
-        self.image = QImage(1280, 800, QImage.Format_RGB32)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.image = QImage()
         self.color = QColor(COLORS[0])
         self.width_px = 4
         self.last = None
         self.undo_stack = []
+        self._active_undo = None
+        self._touch_id = None
+        self._target = QRect()
         self.dirty = False
         self.reset()
 
+    def _raster_size(self):
+        size = QSize(max(1, self.width()), max(1, self.height()))
+        if size.width() > MAX_CANVAS_WIDTH or size.height() > MAX_CANVAS_HEIGHT:
+            size.scale(QSize(MAX_CANVAS_WIDTH, MAX_CANVAS_HEIGHT), Qt.KeepAspectRatio)
+        return size
+
+    def _update_target(self):
+        size = self.image.size()
+        if size != self.size():
+            size.scale(self.size(), Qt.KeepAspectRatio)
+        self._target = QRect((self.width()-size.width())//2, (self.height()-size.height())//2,
+                             size.width(), size.height())
+
+    def resizeEvent(self, event):
+        # At kiosk startup geometry settles before anyone draws. A blank image
+        # can be reallocated, but a real drawing/undo history must not be
+        # stretched or lost when the window rotates/resizes.
+        if not self.dirty and not self.undo_stack:
+            size = self._raster_size()
+            if self.image.size() != size:
+                self.image = QImage(size, QImage.Format_RGB32)
+                self.image.fill(Qt.white)
+        self._update_target()
+        self.update()
+        super().resizeEvent(event)
+
     def reset(self):
-        self.last = None
+        self.end_stroke()
         self.undo_stack.clear()
+        size = self._raster_size()
+        if self.image.size() != size:
+            self.image = QImage(size, QImage.Format_RGB32)
         self.image.fill(Qt.white)
+        self._update_target()
         self.dirty = False
         self.update()
 
+    def end_stroke(self):
+        self.last = None
+        self._active_undo = None
+        self._touch_id = None
+
+    def _capture_tiles(self, dirty):
+        tiles = self._active_undo
+        if tiles is None or dirty.isEmpty():
+            return
+        for y in range(dirty.top()//UNDO_TILE, dirty.bottom()//UNDO_TILE+1):
+            for x in range(dirty.left()//UNDO_TILE, dirty.right()//UNDO_TILE+1):
+                key = (x,y)
+                if key not in tiles:
+                    rect = QRect(x*UNDO_TILE, y*UNDO_TILE, UNDO_TILE, UNDO_TILE).intersected(self.image.rect())
+                    tiles[key] = self.image.copy(rect)
+
     def undo(self):
-        if self.undo_stack:
-            self.image, self.dirty = self.undo_stack.pop()
-            self.last = None
-            self.update()
+        if not self.isEnabled():
+            return
+        self.end_stroke()
+        if not self.undo_stack:
+            return
+        tiles, self.dirty = self.undo_stack.pop()
+        p = QPainter(self.image)
+        for (x,y), tile in tiles.items():
+            p.drawImage(QPoint(x*UNDO_TILE, y*UNDO_TILE), tile)
+        p.end()
+        # Undo is deliberate and infrequent; the live ink path remains local.
+        self.update()
 
     def image_rect(self):
-        size = self.image.size()
-        size.scale(self.size(), Qt.KeepAspectRatio)
-        return QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
-                      size.width(), size.height())
+        return QRectF(self._target)
 
     def position(self, point):
-        rect = self.image_rect()
-        return QPointF(max(0, min(1279, (point.x()-rect.x()) * 1280 / max(1, rect.width()))),
-                       max(0, min(799, (point.y()-rect.y()) * 800 / max(1, rect.height()))))
+        rect = self._target
+        return QPointF(max(0, min(self.image.width()-1, (point.x()-rect.x()) * self.image.width() / max(1, rect.width()))),
+                       max(0, min(self.image.height()-1, (point.y()-rect.y()) * self.image.height() / max(1, rect.height()))))
+
+    def _screen_rect(self, dirty):
+        rect = self._target
+        if rect.size() == self.image.size():
+            return dirty.translated(rect.topLeft()).intersected(self.rect())
+        # Large/rotated screens are the rare scaled case. Invalidate just the
+        # corresponding area plus a one-pixel interpolation margin.
+        sx = rect.width() / max(1, self.image.width())
+        sy = rect.height() / max(1, self.image.height())
+        return QRectF(rect.x()+dirty.x()*sx-1, rect.y()+dirty.y()*sy-1,
+                      dirty.width()*sx+2, dirty.height()*sy+2).toAlignedRect().intersected(self.rect())
 
     def stroke(self, point, start=False):
+        if not self.isEnabled():
+            return
         pt = self.position(point)
         if start:
-            self.undo_stack.append((self.image.copy(), self.dirty))
-            self.undo_stack = self.undo_stack[-3:]
+            self._active_undo = {}
+            self.undo_stack.append((self._active_undo, self.dirty))
+            if len(self.undo_stack) > 3:
+                self.undo_stack.pop(0)
             self.last = pt
-        if self.last is None:
+        elif self.last is None or pt == self.last:
             return
+        old = self.last
+        # Extend past the circular pen cap and antialias fringe so no ink
+        # pixel is omitted, including thick pencil/eraser strokes.
+        pad = math.ceil(self.width_px / 2) + 2
+        left, top = math.floor(min(old.x(),pt.x()))-pad, math.floor(min(old.y(),pt.y()))-pad
+        right, bottom = math.ceil(max(old.x(),pt.x()))+pad, math.ceil(max(old.y(),pt.y()))+pad
+        dirty = QRect(left, top, right-left+1, bottom-top+1).intersected(self.image.rect())
+        self._capture_tiles(dirty)
         p = QPainter(self.image)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(QPen(self.color, self.width_px, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        if self.last == pt:
-            p.drawPoint(pt)
+        if old == pt:
+            # Draw an actual round dot even when the finger never moves.
+            p.setPen(Qt.NoPen)
+            p.setBrush(self.color)
+            p.drawEllipse(pt, self.width_px/2, self.width_px/2)
         else:
-            p.drawLine(self.last, pt)
+            p.drawLine(old, pt)
         p.end()
         self.last = pt
         self.dirty = True
-        self.update()
+        self.update(self._screen_rect(dirty))
 
     def event(self, event):
         kind = event.type()
         if kind in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.TouchCancel):
-            points = event.touchPoints()
-            if points and kind in (QEvent.TouchBegin, QEvent.TouchUpdate):
-                self.stroke(points[0].pos(), kind == QEvent.TouchBegin)
+            if self.isEnabled():
+                points = event.touchPoints()
+                if kind == QEvent.TouchBegin and points:
+                    self.end_stroke()
+                    self._touch_id = points[0].id()
+                    self.stroke(points[0].pos(), True)
+                elif self._touch_id is not None and kind in (QEvent.TouchUpdate, QEvent.TouchEnd):
+                    point = next((p for p in points if p.id() == self._touch_id), None)
+                    if point is not None:
+                        self.stroke(point.pos())
+                        if point.state() == Qt.TouchPointReleased:
+                            self.end_stroke()
             if kind in (QEvent.TouchEnd, QEvent.TouchCancel):
-                self.last = None
+                self.end_stroke()
             event.accept()
             return True
         return super().event(event)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and self._touch_id is None:
+            self.end_stroke()
             self.stroke(event.localPos(), True)
 
     def mouseMoveEvent(self, event):
-        if event.buttons() & Qt.LeftButton:
+        if event.buttons() & Qt.LeftButton and self._touch_id is None:
             self.stroke(event.localPos())
 
     def mouseReleaseEvent(self, event):
-        self.last = None
+        if event.button() == Qt.LeftButton and self._touch_id is None:
+            self.stroke(event.localPos())
+            self.end_stroke()
+
+    def hideEvent(self, event):
+        self.end_stroke()
+        super().hideEvent(event)
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.fillRect(self.rect(), Qt.white)
-        p.drawImage(self.image_rect(), self.image)
+        dirty = event.rect()
+        if self._target == self.rect() and self._target.size() == self.image.size():
+            # A direct, clipped one-to-one raster blit; no full image fill,
+            # transform, scaling, parent paint or synchronous repaint.
+            p.drawImage(dirty.topLeft(), self.image, dirty)
+        else:
+            p.fillRect(dirty, Qt.white)
+            p.drawImage(self._target, self.image)
 
     def encode(self):
-        data = QByteArray()
-        buffer = QBuffer(data)
-        buffer.open(QIODevice.WriteOnly)
-        if not self.image.save(buffer, "PNG"):
-            raise ValueError("Could not encode drawing.")
-        buffer.close()
-        return base64.b64encode(bytes(data)).decode("ascii")
+        return encode_image(self.image)
 
 
 class ImageView(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
         self.image = QImage()
-        self.setStyleSheet("background:white;")
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.hide()
 
     def event(self, event):
@@ -227,7 +360,7 @@ class ImageView(QWidget):
         return super().event(event)
 
     def set_image(self, data):
-        image = QImage.fromData(base64.b64decode(data), "PNG")
+        image = decode_image(data)
         if image.isNull():
             return False
         self.image = image
@@ -244,6 +377,16 @@ class ImageView(QWidget):
                           size.width(), size.height())
             p.setRenderHint(QPainter.SmoothPixmapTransform)
             p.drawImage(rect, self.image)
+
+
+class AppSurface(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(event.rect(), QColor("#121d2d"))
 
 
 class AppsController(QObject):
@@ -271,7 +414,7 @@ class AppsController(QObject):
         self.delivery_seen = None
         self.temporary = ImageView(window)
         self.temporary.setAttribute(Qt.WA_AcceptTouchEvents, True)
-        self.surface = QWidget(window)
+        self.surface = AppSurface(window)
         self.surface.setStyleSheet("background:#121d2d;")
         self.surface.hide()
         self.layout = QVBoxLayout(self.surface)
@@ -468,22 +611,28 @@ class AppsController(QObject):
         if not self.canvas or not self.canvas.dirty or "send" in self.busy:
             return
         generation = self.generation
-        try:
-            image = self.canvas.encode()
-        except Exception as exc:
-            self.notify(str(exc))
-            return
+        snapshot = QImage(self.canvas.image)
+        self.canvas.end_stroke()
+        self.canvas.setEnabled(False)
         self.send_button.setEnabled(False)
+        def work():
+            # PNG compression and base64 encoding can be substantial on a Pi.
+            # The GUI thread owns widgets only, and this worker owns the snapshot.
+            return self.api.post("/api/apps/send", {"image": encode_image(snapshot)}, timeout=6)
         def done(response):
             if generation == self.generation and self.canvas:
                 self.canvas.reset()
+                self.canvas.setEnabled(True)
                 self.send_button.setEnabled(True)
             self.tick()
         def failed(error):
             if generation == self.generation and self.send_button:
+                self.canvas.setEnabled(True)
                 self.send_button.setEnabled(True)
             self.notify(error)
-        self.submit("send", lambda: self.api.post("/api/apps/send", {"image": image}, timeout=6), done, failed)
+        if not self.submit("send", work, done, failed):
+            self.canvas.setEnabled(True)
+            self.send_button.setEnabled(True)
 
     def section(self, title, back):
         self.clear_surface()
@@ -539,18 +688,21 @@ class AppsController(QObject):
         ids = list(self.ids)
         generation = self.generation
         def load():
-            return [(i, self.api.get("/api/apps/image?id="+i).get("image")) for i in ids]
+            thumbnails = []
+            for i in ids:
+                image = decode_image(self.api.get("/api/apps/image?id="+i).get("image"))
+                if not image.isNull():
+                    image = image.scaled(200, 110, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    thumbnails.append((i, image))
+            return thumbnails
         def done(items):
             if self.mode != "history" or generation != self.generation:
                 return
             for n, (drawing_id, data) in enumerate(items):
-                if not data:
-                    continue
-                pix = QPixmap()
-                if not pix.loadFromData(base64.b64decode(data), "PNG"):
+                if data.isNull():
                     continue
                 b = button("Newest" if n == 0 else "", "#29394d", 120)
-                b.setIcon(QIcon(pix.scaled(200, 110, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+                b.setIcon(QIcon(QPixmap.fromImage(data)))
                 b.setIconSize(QSize(200, 110))
                 b.clicked.connect(lambda _, i=drawing_id: self.open_saved(i))
                 grid.addWidget(b, n//3, n%3)
@@ -583,7 +735,9 @@ class AppsController(QObject):
             root.addLayout(row)
             self.layout.addWidget(w)
             self.window.position_sleep_controls()
-        self.submit("saved", lambda: self.api.get("/api/apps/image?id="+drawing_id), done,
+        def load():
+            return {"image": decode_image(self.api.get("/api/apps/image?id="+drawing_id).get("image"))}
+        self.submit("saved", load, done,
                     lambda _: self.notify("Drawing no longer available."))
 
     def tick(self):
@@ -597,7 +751,7 @@ class AppsController(QObject):
             ids = data.get("ids") or []
             if ids and data.get("remaining", 0) > 0 and (ids[0] != loaded_id or data.get("instance") != instance):
                 try:
-                    data["image"] = self.api.get("/api/apps/image?id="+ids[0]+"&live=1").get("image")
+                    data["image"] = decode_image(self.api.get("/api/apps/image?id="+ids[0]+"&live=1").get("image"))
                 except Exception:
                     pass
             return data
@@ -647,20 +801,31 @@ class AppsController(QObject):
     def owns_display(self):
         return self.temporary.isVisible() or self.surface.isVisible()
 
-    def reconcile(self):
+    def editor_active(self):
+        return self.mode == "draw" and self.surface.isVisible() and not self.temporary.isVisible()
+
+    def reconcile(self, *, force_layer=False):
         w = self.window
-        self.surface.setGeometry(w.rect())
-        self.temporary.setGeometry(w.rect())
+        bounds = w.rect()
+        if self.surface.geometry() != bounds:
+            self.surface.setGeometry(bounds)
+        if self.temporary.geometry() != bounds:
+            self.temporary.setGeometry(bounds)
         if self.mode and w.navigation_locked:
             self.close()
             return
-        show_surface = bool(self.mode and w.current_name == "Apps" and not w.camera_trigger_active()
-                            and not w.photo_frame_interrupted() and not w.assistant_overlay.is_active())
         show_temp = self.overlay_requested()
+        # Do not paint the editor underneath an incoming image. It stays in
+        # RAM and comes back unchanged when the presentation finishes.
+        show_surface = bool(not show_temp and self.mode and w.current_name == "Apps"
+                            and not w.camera_trigger_active() and not w.photo_frame_interrupted()
+                            and not w.assistant_overlay.is_active())
+        was_surface = self.surface.isVisible()
         if not show_surface and self.canvas is not None:
-            self.canvas.last = None
-        self.surface.setVisible(show_surface)
-        if show_surface:
+            self.canvas.end_stroke()
+        if self.surface.isHidden() == show_surface:
+            self.surface.setVisible(show_surface)
+        if show_surface and (not was_surface or force_layer):
             self.surface.raise_()
         if show_temp:
             if w.current_name == "House":
@@ -668,12 +833,18 @@ class AppsController(QObject):
                 if house is not None and house.idle.isActive():
                     house.idle.stop()
                     self.house_idle_paused = True
-            w.pause_photo_frame_for_interruption()
-            self.temporary.show()
-            self.temporary.raise_()
+            if not self.temporary.isVisible():
+                w.pause_photo_frame_for_interruption()
+                self.temporary.show()
+                self.temporary.raise_()
+            elif force_layer:
+                # Other overlay/chrome reconciliation may have moved a sibling.
+                w.pause_photo_frame_for_interruption()
+                self.temporary.raise_()
         else:
             was = self.temporary.isVisible()
-            self.temporary.hide()
+            if not self.temporary.isHidden():
+                self.temporary.hide()
             if was and not w.camera_trigger_active() and not w.photo_frame_interrupted() and not w.assistant_overlay.is_active():
                 if self.house_idle_paused and w.current_name == "House":
                     w.pages["House"].idle.start()

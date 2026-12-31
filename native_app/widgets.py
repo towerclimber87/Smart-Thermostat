@@ -547,6 +547,8 @@ class TopPill(QWidget):
         self.setMaximumHeight(52)
 
     def setValues(self, big: str, small: str):
+        if self.big == big and self.small == small:
+            return
         self.big = big
         self.small = small
         self.update()
@@ -714,6 +716,16 @@ class GlassNavButton(RoundButton):
     def refresh_theme(self):
         self.refresh()
 
+    def setActive(self, active: bool):
+        active = bool(active)
+        if active == self._active:
+            return
+        self._active = active
+        if original_theme():
+            self.refresh()
+        else:
+            self.update()
+
     def paintEvent(self, event):
         if original_theme():
             return QPushButton.paintEvent(self, event)
@@ -779,9 +791,25 @@ class GlassNavButton(RoundButton):
             line(23, 7, 23, 18)
             line(23, 18, 18, 15)
         elif name == "Apps":
-            for x in (4, 10, 16):
-                for y in (4, 10, 16):
-                    p.drawRoundedRect(QRectF(x, y, 4, 4), 1, 1)
+            # Stacked rounded app cards with a small sparkle; visually distinct
+            # from House's four-tile glyph while keeping the header's line style.
+            back = QPainterPath(QPointF(5, 16))
+            back.lineTo(3, 16)
+            back.quadTo(1.5, 16, 1.5, 14.5)
+            back.lineTo(1.5, 4.5)
+            back.quadTo(1.5, 2.5, 3.5, 2.5)
+            back.lineTo(15, 2.5)
+            back.quadTo(17, 2.5, 17, 4.5)
+            p.drawPath(back)
+            p.drawRoundedRect(QRectF(6, 7, 16, 15), 3.5, 3.5)
+            star = QPainterPath(QPointF(14, 10))
+            star.quadTo(14.8, 14.1, 19, 14.5)
+            star.quadTo(14.8, 15.1, 14, 19)
+            star.quadTo(13.2, 15.1, 9, 14.5)
+            star.quadTo(13.2, 14.1, 14, 10)
+            p.setPen(Qt.NoPen)
+            p.setBrush(color)
+            p.drawPath(star)
         elif name == "House":
             for x, y in ((2, 4), (13, 4), (2, 15), (13, 15)):
                 p.drawRoundedRect(QRectF(x, y, 8, 7), 2, 2)
@@ -835,10 +863,12 @@ class NavBar(QWidget):
     def setActive(self, tab: str, emit: bool = False):
         if tab not in self.buttons:
             return
-        self.active = tab
-        for name, btn in self.buttons.items():
-            btn.setActive(name == tab)
-        self.update()
+        if self.active != tab:
+            previous = self.active
+            self.active = tab
+            self.buttons[previous].setActive(False)
+            self.buttons[tab].setActive(True)
+            self.update()
         if emit:
             self.changed.emit(tab)
 

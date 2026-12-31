@@ -141,6 +141,19 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+# The application filter sees every Qt paint, timer, layout and signal event.
+# Cache these sets and get out early for events that cannot affect input.
+_DISPLAY_INPUT_EVENTS = frozenset((
+    QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick,
+    QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.KeyPress, QEvent.Wheel))
+_DISPLAY_ACTIVITY_EVENTS = frozenset((
+    QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.TouchBegin, QEvent.KeyPress, QEvent.Wheel))
+_EDGE_INPUT_EVENTS = frozenset((
+    QEvent.MouseButtonPress, QEvent.MouseMove, QEvent.MouseButtonRelease,
+    QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.TouchCancel))
+_PANEL_INPUT_EVENTS = _DISPLAY_INPUT_EVENTS | _EDGE_INPUT_EVENTS
+
+
 from api import ApiClient, ApiError
 from jarvis_overlay import AssistantOverlay
 from photo_frame import PhotoStore, DEFAULT_SETTINGS, PHOTO_FRAME_BRIGHTNESS_CAP
@@ -2390,17 +2403,18 @@ class Header(QWidget):
         button = self.nav.buttons["Camera"]
         if button.isHidden() != (not enabled):
             button.setVisible(enabled)
-            self.layout().setContentsMargins(16 if enabled else 42, 15, 16 if enabled else 42, 15)
-            self.layout().setSpacing(8 if enabled else 14)
-        self._fit_camera_nav()
+            self._fit_camera_nav()
 
     def _fit_camera_nav(self):
         visible = sum(not b.isHidden() for b in self.nav.buttons.values())
         # Fit all eight tabs, including on smaller 1000px panels and on the
         # original theme (which has a wider inter-button gap).
         layout = self.layout()
-        layout.setContentsMargins(12, 15, 12, 15)
-        layout.setSpacing(6)
+        margins = layout.contentsMargins()
+        if (margins.left(), margins.top(), margins.right(), margins.bottom()) != (12, 15, 12, 15):
+            layout.setContentsMargins(12, 15, 12, 15)
+        if layout.spacing() != 6:
+            layout.setSpacing(6)
         nav_layout = self.nav.layout()
         margins = layout.contentsMargins()
         fixed = margins.left() + margins.right() + 2 * layout.spacing()
@@ -2409,16 +2423,21 @@ class Header(QWidget):
             if not widget.isHidden():
                 fixed += max(widget.minimumWidth(), widget.sizeHint().width(), widget.minimumSizeHint().width()) + layout.spacing()
         if original_theme():
-            nav_layout.setSpacing(4 if visible >= 7 else 8)
+            spacing = 4 if visible >= 7 else 8
+            if nav_layout.spacing() != spacing:
+                nav_layout.setSpacing(spacing)
         nm = nav_layout.contentsMargins()
         fixed += nm.left() + nm.right() + max(0, visible-1) * nav_layout.spacing()
         width = max(52, min(102, (max(self.width(), 1000)-fixed)//max(1, visible)))
         for button in self.nav.buttons.values():
             if button.minimumWidth() != width:
                 button.setMinimumWidth(width)
-            button.setMaximumWidth(width)
+            if button.maximumWidth() != width:
+                button.setMaximumWidth(width)
             if original_theme():
-                button.setFont(font(9 if width < 86 else 12))
+                target_font = font(9 if width < 86 else 12)
+                if button.font() != target_font:
+                    button.setFont(target_font)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -2446,7 +2465,8 @@ class Header(QWidget):
             text = datetime.now().strftime("%-I:%M %p")
         except Exception:
             text = datetime.now().strftime("%I:%M %p").lstrip("0")
-        self.time_pill.setText(text)
+        if self.time_pill.text() != text:
+            self.time_pill.setText(text)
 
     def update_values(self, current, target):
         self.current_pill.setValues(fmt_temp(current), "Current")
@@ -20961,6 +20981,7 @@ class MainWindow(Background):
     screenBrightnessRuleStatesCompleted = pyqtSignal(object)
     screenMotionCompleted = pyqtSignal(object)
     reloadAllCompleted = pyqtSignal(object)
+    photoSnapshotCompleted = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
@@ -21011,6 +21032,12 @@ class MainWindow(Background):
         self._photo_frame_manual_override = False
         self._persistent_gallery_retry_at = 0.0
         self._photo_snapshot = {"settings": dict(DEFAULT_SETTINGS), "photos": [], "revision": ""}
+        self._photo_scan_running = False
+        self._photo_scan_generation = 0
+        self._photo_scan_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="photo-manifest")
+        pool = self._photo_scan_pool
+        self.destroyed.connect(lambda *_: pool.shutdown(wait=False, cancel_futures=True))
+        self.photoSnapshotCompleted.connect(self._handle_photo_snapshot_completed)
         self.sleep_button.clicked.connect(lambda: self.enter_display_sleep(manual=True))
         self.sync_button = SyncButton(self)
         self.sync_button.clicked.connect(self.toggle_sync_mode)
@@ -21371,15 +21398,51 @@ class MainWindow(Background):
         if self.photo_frame_overlay.resume() and self._screen_brightness_pct > PHOTO_FRAME_BRIGHTNESS_CAP:
             self.set_screen_brightness_percent(PHOTO_FRAME_BRIGHTNESS_CAP)
 
-    def refresh_photo_frame(self):
-        if not hasattr(self, "photo_frame_overlay"):
-            return
+    @staticmethod
+    def _read_photo_snapshots():
         try:
-            data = PHOTO_STORE.snapshot()
-            art = PHOTO_STORE.artwork.snapshot()
+            return PHOTO_STORE.snapshot(), PHOTO_STORE.artwork.snapshot()
         except Exception:
             data = {"settings": dict(DEFAULT_SETTINGS), "photos": [], "revision": ""}
-            art = dict(data)
+            return data, dict(data)
+
+    def refresh_photo_frame(self):
+        """Explicit immediate refresh for a requested gallery opening."""
+        if not hasattr(self, "photo_frame_overlay"):
+            return
+        self._photo_scan_generation += 1
+        self._apply_photo_snapshots(*self._read_photo_snapshots())
+
+    def poll_photo_frame(self):
+        """Routine SD manifest reads never hold up the touchscreen event loop."""
+        if not hasattr(self, "photo_frame_overlay") or self._photo_scan_running:
+            return
+        apps = getattr(self, "apps_controller", None)
+        if apps and apps.editor_active() and not self.photo_frame_active():
+            # No gallery is visible or can start while ink owns the display;
+            # refresh the library on the next ordinary poll after editing.
+            return
+        if self._thermal_protection_active or getattr(self, "_web_restore_in_progress", False):
+            return
+        self._photo_scan_running = True
+        generation = self._photo_scan_generation
+        def work():
+            snapshots = self._read_photo_snapshots()
+            try:
+                self.photoSnapshotCompleted.emit((generation, snapshots))
+            except RuntimeError:
+                pass
+        self._photo_scan_pool.submit(work)
+
+    def _handle_photo_snapshot_completed(self, result):
+        generation, snapshots = result
+        self._photo_scan_running = False
+        if (generation != self._photo_scan_generation or self._thermal_protection_active
+                or getattr(self, "_web_restore_in_progress", False)):
+            return
+        self._apply_photo_snapshots(*snapshots)
+
+    def _apply_photo_snapshots(self, data, art):
         changed = data != self._photo_snapshot or art != self._artwork_snapshot
         self._photo_snapshot = data
         self._artwork_snapshot = art
@@ -21574,6 +21637,8 @@ class MainWindow(Background):
             if hasattr(self, "assistant_overlay"):
                 self.assistant_overlay.setGeometry(self.rect())
 
+            apps = getattr(self, "apps_controller", None)
+            app_cover = bool(apps and apps.owns_display())
             margin = 22
             sleep_x = max(0, self.width() - self.sleep_button.width() - margin) if hasattr(self, "sleep_button") else 0
             sleep_y = max(0, self.height() - self.sleep_button.height() - margin) if hasattr(self, "sleep_button") else 0
@@ -21597,13 +21662,15 @@ class MainWindow(Background):
                 self.artwork_button.setEnabled(not self.navigation_locked)
                 if show_art:
                     sleep_x -= self.artwork_button.width() + 8
-                    self.artwork_button.raise_()
+                    if not app_cover:
+                        self.artwork_button.raise_()
                 self.photo_frame_button.move(sleep_x, sleep_y)
                 self.photo_frame_button.setVisible(show_photo)
                 self.photo_frame_button.setEnabled(not self.navigation_locked)
                 if show_photo:
                     sleep_x -= self.photo_frame_button.width() + 8
-                    self.photo_frame_button.raise_()
+                    if not app_cover:
+                        self.photo_frame_button.raise_()
                 page = self.pages.get("Thermostat")
                 if isinstance(page, ThermostatScreen):
                     right = 48 + (66 if photo_enabled else 0) + (66 if show_art else 0)
@@ -21660,7 +21727,7 @@ class MainWindow(Background):
             if assistant_active and hasattr(self, "assistant_overlay"):
                 self.assistant_overlay.show()
                 self.assistant_overlay.raise_()
-            elif hasattr(self, "sleep_button") and not getattr(self, "_display_sleeping", False):
+            elif hasattr(self, "sleep_button") and not getattr(self, "_display_sleeping", False) and not app_cover:
                 self.sleep_button.raise_()
 
             if (self.photo_frame_active() and not self.photo_frame_overlay.paused()
@@ -21684,7 +21751,7 @@ class MainWindow(Background):
                 controller.reconcile()
             apps = getattr(self, "apps_controller", None)
             if apps is not None:
-                apps.reconcile()
+                apps.reconcile(force_layer=True)
         except Exception:
             pass
 
@@ -22349,37 +22416,14 @@ class MainWindow(Background):
         self._interaction_runtime_sync_pending = False
         self.sync_runtime_only()
 
-    def display_input_event_types(self) -> set:
-        return {
-            QEvent.MouseButtonPress,
-            QEvent.MouseButtonRelease,
-            QEvent.MouseButtonDblClick,
-            QEvent.TouchBegin,
-            QEvent.TouchUpdate,
-            QEvent.TouchEnd,
-            QEvent.KeyPress,
-            QEvent.Wheel,
-        }
+    def display_input_event_types(self):
+        return _DISPLAY_INPUT_EVENTS
 
-    def display_activity_event_types(self) -> set:
-        return {
-            QEvent.MouseButtonPress,
-            QEvent.MouseButtonDblClick,
-            QEvent.TouchBegin,
-            QEvent.KeyPress,
-            QEvent.Wheel,
-        }
+    def display_activity_event_types(self):
+        return _DISPLAY_ACTIVITY_EVENTS
 
-    def edge_brightness_event_types(self) -> set:
-        return {
-            QEvent.MouseButtonPress,
-            QEvent.MouseMove,
-            QEvent.MouseButtonRelease,
-            QEvent.TouchBegin,
-            QEvent.TouchUpdate,
-            QEvent.TouchEnd,
-            QEvent.TouchCancel,
-        }
+    def edge_brightness_event_types(self):
+        return _EDGE_INPUT_EVENTS
 
     def _event_point_in_window(self, event) -> QPoint | None:
         try:
@@ -22476,17 +22520,17 @@ class MainWindow(Background):
     def eventFilter(self, obj, event):
         try:
             event_type = event.type()
+            if event_type not in _PANEL_INPUT_EVENTS:
+                if event_type == QEvent.Show and isinstance(obj, (QAbstractButton, QDialog)):
+                    # Preserve raw touch handling on newly shown controls.
+                    obj.setAttribute(Qt.WA_AcceptTouchEvents, True)
+                return False
             now = time.monotonic()
-            if event_type == QEvent.Show and isinstance(obj, (QAbstractButton, QDialog)):
-                # Ensure newly opened dialogs and their buttons expose the raw
-                # touch sequence to the application filter instead of relying
-                # only on delayed X11 mouse synthesis.
-                obj.setAttribute(Qt.WA_AcceptTouchEvents, True)
-            if getattr(self, "_web_restore_in_progress", False) and event_type in (self.display_input_event_types() | self.edge_brightness_event_types()):
+            if getattr(self, "_web_restore_in_progress", False):
                 return True
-            if getattr(self, "_thermal_protection_active", False) and event_type in self.display_input_event_types():
+            if getattr(self, "_thermal_protection_active", False) and event_type in _DISPLAY_INPUT_EVENTS:
                 return True
-            if event_type in self.display_input_event_types():
+            if event_type in _DISPLAY_INPUT_EVENTS:
                 if getattr(self, "_display_sleeping", False):
                     # Touchscreens commonly arrive as either Qt touch events or
                     # synthesized mouse-button events. Only those physical panel
@@ -22506,14 +22550,6 @@ class MainWindow(Background):
                     return True
                 if now < getattr(self, "_modal_touch_block_until", 0.0):
                     return True
-                if (event_type in self.display_activity_event_types() or
-                    (self.persistent_gallery_available() and event_type in {
-                        QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.MouseButtonRelease})):
-                    if getattr(self, "current_name", "") == "House" and not self.apps_display_active():
-                        self.pages["House"].idle.start()
-                    self._last_user_activity_at = now
-                    self._last_motion_activity_at = now
-
             # A live long-press can open a modal before the finger is lifted.
             # Swallow the remainder of that same physical touch so its release
             # cannot click something inside the newly opened dialog.
@@ -22534,12 +22570,20 @@ class MainWindow(Background):
             apps = getattr(self, "apps_controller", None)
             if apps is not None and apps.drawing_input(obj):
                 self._brightness_drag_active = False
-                if event_type in self.edge_brightness_event_types():
+                if event_type in _EDGE_INPUT_EVENTS:
                     self._last_user_activity_at = now
                     self._last_motion_activity_at = now
                 # The canvas handles raw touch and mouse directly. The incoming
                 # drawing layer absorbs taps; they cannot reach the prior page.
                 return False
+
+            if (event_type in _DISPLAY_ACTIVITY_EVENTS or
+                    (event_type in (QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.MouseButtonRelease)
+                     and self.persistent_gallery_available())):
+                if getattr(self, "current_name", "") == "House" and not self.apps_display_active():
+                    self.pages["House"].idle.start()
+                self._last_user_activity_at = now
+                self._last_motion_activity_at = now
 
             # Complete button taps from the original touch sequence.  This is
             # intentionally before edge-brightness handling so an actual button
@@ -22549,7 +22593,7 @@ class MainWindow(Background):
             if self._suppress_mouse_copy_of_touch(event_type, event, now):
                 return True
 
-            if event_type in self.edge_brightness_event_types():
+            if event_type in _EDGE_INPUT_EVENTS:
                 if getattr(self, "_display_sleeping", False):
                     return False
                 if now < getattr(self, "_display_wake_block_until", 0.0):
@@ -22744,6 +22788,7 @@ class MainWindow(Background):
             if widget is not None and widget.layout() is not None:
                 widget.layout().invalidate()
                 widget.layout().activate()
+        self.header._fit_camera_nav()
         page = self.pages.get("Thermostat")
         if isinstance(page, ThermostatScreen):
             page.position_main_controls()
@@ -23168,7 +23213,9 @@ class MainWindow(Background):
         page.run_async("audio-auto-nav-poll", lambda: self.s.api.post("/api/ha/media/states", payload), done, failed)
 
     def check_house_peers(self):
-        if self.current_name == "House" or getattr(self, "_thermal_protection_active", False):
+        apps = getattr(self, "apps_controller", None)
+        if (self.current_name == "House" or getattr(self, "_thermal_protection_active", False)
+                or (apps and apps.editor_active())):
             return
         self.run_async("house-discovery", lambda: self.s.api.get("/api/house/peers", timeout=3),
                        self.house_scan_result, lambda _: self.house_scan_result({}))
@@ -23792,6 +23839,9 @@ class MainWindow(Background):
             return
         if str(fresh.get("state") or "").lower() in {"pending", "triggered"}:
             self.close_photo_frame()
+            apps = getattr(self, "apps_controller", None)
+            if apps is not None:
+                apps.reconcile()
             if self.current_name == "Camera":
                 self.set_page("Thermostat", force=True)
         if self.background_interaction_busy():
@@ -24228,7 +24278,7 @@ class MainWindow(Background):
 
     def poll(self):
         self.refresh_house_visibility()
-        self.refresh_photo_frame()
+        self.poll_photo_frame()
         self.refresh_camera_feature()
         if getattr(self, "_web_restore_in_progress", False):
             return
