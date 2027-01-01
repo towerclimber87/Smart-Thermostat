@@ -40,7 +40,9 @@ import photo_share
 import photo_sync
 import draw_pad
 import family_games
-_GAME_CENTER = family_games.Games()
+import apps_discovery
+from screen_games import ScreenGames
+_GAME_CENTER = ScreenGames()
 
 _DRAW_INBOX = draw_pad.Inbox()
 _DRAW_RECEIVE_LOCK = threading.BoundedSemaphore(2)
@@ -18205,6 +18207,21 @@ def _house_discover(destination="255.255.255.255"):
     return sorted(peers.values(), key=lambda p: (p["name"].casefold(), p["host"]))
 
 
+def _apps_peers():
+    return apps_discovery.combined(_HOUSE_ID, _house_discover)
+
+
+def _apps_credentials():
+    return (_photo_sync_pin(), family_games.name(_read_thermostat_record()["thermostat"].get("name")), _APPS_PORT)
+
+
+_APPS_PORT = 8080
+_GAME_CENTER.peer_lookup = lambda peer_id: next((p for p in _apps_peers() if p.get("id")==peer_id), None)
+_GAME_CENTER.credentials = _apps_credentials
+_GAME_CENTER.instance = _HOUSE_ID
+_GAME_CENTER.local_available = lambda: _games_allowed()
+
+
 def _house_panel(payload):
     if not isinstance(payload, dict) or payload.get("id") != _HOUSE_ID:
         raise ValueError("Panel changed. Reopen House.")
@@ -18293,6 +18310,8 @@ def _draw_change_lock(payload):
 def _draw_get(handler, path, query):
     if not _request_client_is_loopback(handler):
         return _json(handler, 403, {"ok": False})
+    if path == "/api/apps/peers":
+        return _json(handler, 200, {"ok": True, "peers": _apps_peers()})
     if path == "/api/apps/status":
         return _json(handler, 200, {**_DRAW_INBOX.status(), "gameMatch": _GAME_CENTER.snapshot()})
     if path == "/api/apps/locks":
@@ -18393,12 +18412,14 @@ def _games_post(handler, path):
             raise ValueError("Games are locked or unavailable.")
         if path == family_games.BASE + "/invite":
             # Only peers returned by the existing discovery system are used.
-            peers = _house_discover()
+            peers = _apps_peers()
             peer = next((p for p in peers if p["id"] == body.get("peerId")), None)
             if peer is None: raise ValueError("That room is no longer online.")
             local = _read_thermostat_record()["thermostat"].get("name")
             match = center.invite(peer, body.get("game"), _photo_sync_pin(), family_games.name(local),
                                   handler.server.server_address[1])
+        elif path == family_games.BASE + "/local":
+            match = center.local_start(body.get("game"), _apps_credentials()[1])
         elif path == family_games.BASE + "/action":
             match = center.local_action(body)
         else:
@@ -18433,7 +18454,7 @@ def _draw_post(handler, path):
                 drawing_id = _DRAW_INBOX.begin_send(body.get("image"))
                 try:
                     threading.Thread(target=draw_pad.broadcast,
-                        args=(_DRAW_INBOX, drawing_id, body["image"], pin, _house_discover),
+                        args=(_DRAW_INBOX, drawing_id, body["image"], pin, _apps_peers),
                         name="draw-broadcast", daemon=True).start()
                 except Exception:
                     _DRAW_INBOX.finish_send(drawing_id, 0, 0)
@@ -19212,6 +19233,11 @@ def main() -> None:
 
     httpd = SmartThermostatHTTPServer((args.host, args.port), SmartThermostatHandler)
     if args.host == "0.0.0.0":
+        global _APPS_PORT
+        _APPS_PORT = httpd.server_port
+        threading.Thread(target=apps_discovery.responder, args=(_HOUSE_ID, _APPS_PORT,
+            lambda: _read_thermostat_record()["thermostat"].get("name") or "Thermostat", lambda: True),
+            name="apps-discovery", daemon=True).start()
         threading.Thread(target=_house_responder, args=(httpd.server_port,), name="house-discovery", daemon=True).start()
     print(f"Smart Thermostat server running at http://{args.host}:{args.port}")
     print("Open http://localhost:%s" % args.port)

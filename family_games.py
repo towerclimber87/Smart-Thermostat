@@ -29,7 +29,7 @@ def exchange(peer, path, header, token, key, data):
     req=request.Request(photo_sync._peer_address(peer)+path, data=raw,
         headers={"Content-Type":"application/octet-stream",header:token},method="POST")
     opener=request.build_opener(request.ProxyHandler({}),photo_sync.NoRedirect())
-    with opener.open(req,timeout=3) as response:
+    with opener.open(req,timeout=24 if data.get("action")=="transfer" else 3) as response:
         result=photo_sync.unseal(key,response.read(LIMIT+1),b":game-reply:"+hashlib.sha256(raw).digest())
     if result.get("ok") is not True:raise ValueError(result.get("error") or "Other room unavailable.")
     return result
@@ -233,6 +233,7 @@ class Games:
                     (m["phase"]=="finished" and reply["phase"]=="active")):
                 return self.snapshot()
             m["phase"]=reply["phase"]
+            if reply.get("remote") and reply.get("room"):m["peer"]["name"]=reply["room"]
             if reply.get("state"):m["state"]=reply["state"]
             if m["phase"]=="ended":
                 m["endedBy"]=reply["endedBy"];m["endReason"]=reply["endReason"]

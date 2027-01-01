@@ -190,14 +190,14 @@ class GameCenter:
         self.banner=None;self.banner_text=None;self.b_accept=None;self.b_decline=None
         self.view=None;self.board=None;self.key=None;self.selected=-1;self.promotion=[];self.promo_box=None
         self.state_text=None;self.error_text=None;self.countdown=None;self.inflight=False;self.refreshing=False;self.pending_move=None;self.last_action=0.;self.disconnect=False
-        self.last_refresh=0.;self.expired_id=None;self.ended_id=None;self.pending_end=None;self.choice=None;self.waiting_for_peers=False;self.lobby_generation=0
+        self.last_refresh=0.;self.expired_id=None;self.ended_id=None;self.pending_end=None;self.choice=None;self.waiting_for_peers=False;self.lobby_generation=0;self.transfer_selection=None;self.second_board=None;self.transfer_notice=None
 
     def open(self):
         self.c.mode="games";self.show_view(force=True);self.c.reconcile();self.w.position_sleep_controls()
 
     def closed(self):
         self.view=None;self.board=None;self.key=None;self.choice=None;self.selected=-1;self.promotion=[]
-        self.lobby_generation+=1;self.waiting_for_peers=False
+        self.lobby_generation+=1;self.waiting_for_peers=False;self.transfer_selection=None;self.second_board=None
 
     def expired(self):
         if self.match.get("phase") in ("incoming","waiting") and time.monotonic()>=self.deadline:
@@ -214,7 +214,7 @@ class GameCenter:
             if current_id and current_id!=mid:return  # never dismiss a newer match
             was_viewing=self.c.mode=="games" and current_id==mid
             if self.pending_end and self.pending_end[0]==mid:self.pending_end=None
-            self.match={};self.deadline=0.;self.expiry.stop();self.hide_banner()
+            self.match={};self.transfer_selection=None;self.deadline=0.;self.expiry.stop();self.hide_banner()
             self.disconnect=False
             # Never override unrelated screens or an active camera trigger.
             # Only the panel actually viewing this match is returned home.
@@ -249,6 +249,13 @@ class GameCenter:
             self.last_refresh=0.
         self.match=incoming
         phase=self.match.get("phase")
+        if (self.match.get("transferred") and phase in ("active","finished") and self.match.get("id")!=old.get("id")
+                and self.c.mode not in ("draw","games") and not self.w.camera_presentation_active()
+                and not self.w.photo_frame_interrupted() and not self.w.assistant_overlay.is_active()
+                and not self.c.temporary.isVisible() and not (self.c.locks or {}).get("games")
+                and not getattr(self.w,"navigation_locked",False) and not getattr(self.w,"_thermal_protection_active",False)):
+            if self.w.photo_frame_active():self.w.close_photo_frame()
+            self.c.close();self.w.set_page("Apps",force=True);self.open()
         if phase in ("incoming","waiting") and self.match.get("id")==self.expired_id:
             self.match={};phase=None
         if phase in ("incoming","waiting"):
@@ -259,7 +266,7 @@ class GameCenter:
             self.expiry.start(max(1,math.ceil((until-time.monotonic())*1000)))
         else:self.expiry.stop();self.deadline=0
         if self.c.mode=="games":
-            if self.match.get("id")!=old.get("id") or self.match.get("phase")!=old.get("phase") or (not self.choice and self.key is None):
+            if self.match.get("id")!=old.get("id") or self.match.get("phase")!=old.get("phase") or self.match.get("local")!=old.get("local") or self.match.get("player")!=old.get("player") or (not self.choice and self.key is None):
                 self.show_view(force=True)
             else:self.show_view()
         self.reconcile_banner()
@@ -267,7 +274,7 @@ class GameCenter:
         # Fast while waiting for an opponent, slower during our own turn.
         # No network work when closed, asleep, or hidden by a priority layer.
         interval=4.0 if self.disconnect else 2.0 if phase=="finished" else 3.0 if state.get("turn")==self.match.get("player") else .65
-        if (self.c.mode=="games" and self.match.get("player")==1 and phase in ("active","finished")
+        if (self.c.mode=="games" and self.match.get("remote",self.match.get("player")==1) and phase in ("active","finished")
                 and self.c.surface.isVisible() and not self.w.camera_trigger_active()
                 and not self.w.photo_frame_interrupted() and not self.w.assistant_overlay.is_active()
                 and not self.c.temporary.isVisible() and not self.inflight and not self.refreshing and self.pending_end is None
@@ -285,7 +292,7 @@ class GameCenter:
                 or self.c.temporary.isVisible() or self.c.mode=="draw" or (self.c.locks or {}).get("games")):
             self.hide_banner();return
         if self.banner is None:
-            self.banner=QWidget(w);self.banner.setObjectName("gameInvite");self.banner.setStyleSheet("QWidget#gameInvite{background:#203850;border:2px solid #5c92c2;border-radius:15px;}")
+            self.banner=QWidget(getattr(self.c,"banner_parent",w));self.banner.setObjectName("gameInvite");self.banner.setStyleSheet("QWidget#gameInvite{background:#203850;border:2px solid #5c92c2;border-radius:15px;}")
             root=QVBoxLayout(self.banner);root.setContentsMargins(14,10,14,10);root.setSpacing(8)
             self.banner_text=label("",19,"white",True);root.addWidget(self.banner_text)
             row=QHBoxLayout();self.b_accept=action("Accept","#187a53");self.b_decline=action("Decline","#526174")
@@ -334,7 +341,7 @@ class GameCenter:
             if not quiet:self.c.notify(str(error)[:160])
             else:self.last_refresh=time.monotonic()
             self.render();self.reconcile_banner();self.flush_end()
-        if not self.c.submit("game-command",lambda:self.c.api.post(path,payload,timeout=12 if path.endswith("/invite") else 5),done,failed):
+        if not self.c.submit("game-command",lambda:self.c.api.post(path,payload,timeout=30 if payload.get("action")=="transfer" else 12 if path.endswith("/invite") else 5),done,failed):
             self.inflight=False;self.pending_move=None;self.render()
 
     def flush_end(self):
@@ -363,6 +370,28 @@ class GameCenter:
         self.choice=game;self.show_view(force=True)
         self.scan()
 
+    def choose_transfer(self, selection):
+        self.transfer_selection=selection
+        self.show_view(force=True)
+        self.scan()
+
+    def cancel_transfer(self):
+        self.transfer_selection=None
+        self.show_view(force=True)
+
+    def transfer_to(self,peer_id):
+        selection=self.transfer_selection
+        def complete():
+            self.transfer_selection=None
+            if not self.match:
+                self.c.close()
+                self.c.notify("Game transferred.")
+            else:
+                self.show_view(force=True)
+        self.command("/api/apps/games/action",
+                     dict(id=self.match["id"],action="transfer",peerId=peer_id,selection=selection),
+                     on_success=complete)
+
     def scan(self):
         if self.waiting_for_peers:return
         self.waiting_for_peers=True;generation=self.lobby_generation
@@ -370,9 +399,9 @@ class GameCenter:
         def done(data):
             if generation!=self.lobby_generation:return
             self.waiting_for_peers=False
-            if not self.choice or self.c.mode!="games":return
+            if (not self.choice and self.transfer_selection is None) or self.c.mode!="games":return
             peers=data.get("peers") or []
-            self.peers_label.setText("Choose a room" if peers else "No other thermostats found. Tap Refresh.")
+            self.peers_label.setText("Choose a screen" if peers else "No other available screens found. Tap Refresh.")
             for i in reversed(range(self.peers_layout.count())):
                 item=self.peers_layout.takeAt(i)
                 if item.widget():item.widget().deleteLater()
@@ -387,24 +416,57 @@ class GameCenter:
                                 "QToolButton:pressed{background:#526984;} QToolButton:disabled{background:#303c4d;color:#8090a0;}")
                 b.setText(b.fontMetrics().elidedText(name,Qt.ElideRight,140))
                 b.setToolTip(name);b.setAccessibleName("Invite "+name)
-                b.clicked.connect(lambda _,pid=peer["id"]:self.command("/api/apps/games/invite",{"peerId":pid,"game":self.choice}))
+                b.clicked.connect(lambda _,pid=peer["id"]:self.transfer_to(pid) if self.transfer_selection is not None else self.command("/api/apps/games/invite",{"peerId":pid,"game":self.choice}))
                 self.peers_layout.addWidget(b,index//columns,index%columns,Qt.AlignCenter)
         def failed(_):done({})
-        if not self.c.submit("game-discover",lambda:self.c.api.get("/api/house/peers",timeout=4),done,failed):self.waiting_for_peers=False
+        if not self.c.submit("game-discover",lambda:self.c.api.get("/api/apps/peers",timeout=5),done,failed):self.waiting_for_peers=False
 
     def show_view(self,force=False):
         if self.c.mode!="games":return
         phase=self.match.get("phase","");game=self.match.get("game")
-        key=(self.match.get("id"),phase,self.choice)
+        key=(self.match.get("id"),phase,self.choice,self.match.get("local"),self.match.get("player"),self.transfer_selection)
         if not force and self.key==key:self.render();return
-        self.key=key;self.board=None;self.state_text=None;self.error_text=None;self.countdown=None;self.promo_box=None
+        self.key=key;self.board=None;self.second_board=None;self.state_text=None;self.error_text=None;self.countdown=None;self.promo_box=None
         self.selected=-1;self.promotion=[];self.lobby_generation+=1;self.waiting_for_peers=False
         root=self.c.section(GAMES.get(game or self.choice,"Games"),self.c.close)
         self.view=root
-        if phase in ("active","finished") and self.match.get("state"):
+        if self.transfer_selection is not None:
+            b=action("Cancel transfer");b.clicked.connect(self.cancel_transfer);root.addWidget(b)
+            self.peers_label=label("Finding screens…",22);root.addWidget(self.peers_label)
+            scroll=QScrollArea();scroll.setWidgetResizable(True);child=QWidget()
+            self.peers_layout=QGridLayout(child);self.peers_layout.setAlignment(Qt.AlignTop|Qt.AlignHCenter)
+            scroll.setWidget(child);root.addWidget(scroll,1)
+            b=action("Refresh");b.clicked.connect(self.scan);root.addWidget(b)
+        elif phase in ("active","finished") and self.match.get("state") and self.match.get("local"):
+            self.choice=None
+            row=QHBoxLayout();root.addLayout(row,1)
+            width=max(320,self.c.surface.width() or self.w.width())
+            height=max(240,self.c.surface.height() or self.w.height())
+            dual=width>=780 and height>=380
+            self.board=Board(game,0,lambda i:self.tap(i,0 if self.second_board else None))
+            left=QVBoxLayout();left.addWidget(label("Player 1" if dual else "Shared board",18,"white",True),0,Qt.AlignCenter)
+            left.addWidget(self.board,0,Qt.AlignCenter);row.addLayout(left,1)
+            if dual:
+                self.second_board=Board(game,1,lambda i:self.tap(i,1))
+                right=QVBoxLayout();right.addWidget(label("Player 2",18,"white",True),0,Qt.AlignCenter)
+                right.addWidget(self.second_board,0,Qt.AlignCenter);row.addLayout(right,1)
+            self.state_text=label("",20,"#92d4b5",True);self.state_text.setAlignment(Qt.AlignCenter);root.addWidget(self.state_text)
+            self.error_text=label("",15,"#ffbb81");self.error_text.setAlignment(Qt.AlignCenter);root.addWidget(self.error_text)
+            self.promo_box=QWidget();prom=QHBoxLayout(self.promo_box);prom.setContentsMargins(0,0,0,0)
+            for ch,title in zip("qrbn",("Queen","Rook","Bishop","Knight")):
+                b=action(title);b.clicked.connect(lambda _,p=ch:self.promote(p));prom.addWidget(b)
+            root.addWidget(self.promo_box);self.promo_box.hide()
+            controls=QHBoxLayout();root.addLayout(controls)
+            for title,selection in (("Transfer both","both"),("Move P1",0),("Move P2",1)):
+                b=action(title);b.clicked.connect(lambda _,sel=selection:self.choose_transfer(sel));controls.addWidget(b)
+            b=action("End game","#bf3d46");b.clicked.connect(lambda:self.send("end"));controls.addWidget(b)
+            self.abandon=None
+            if self.match.get("remote"):
+                self.abandon=action("Leave disconnected game");self.abandon.clicked.connect(lambda:self.send("forget"));root.addWidget(self.abandon);self.abandon.hide()
+        elif phase in ("active","finished") and self.match.get("state"):
             self.choice=None;state=self.match["state"];row=QHBoxLayout();root.addLayout(row,1)
             self.board=Board(game,self.match["player"],self.tap)
-            self.board.resize_to(max(160,int(self.w.width()*.63)),max(160,self.w.height()-106))
+            self.board.resize_to(max(160,int((self.c.surface.width() or self.w.width())*.60)),max(160,(self.c.surface.height() or self.w.height())-132))
             row.addWidget(self.board,0,Qt.AlignVCenter)
             side=QVBoxLayout();side.setSpacing(12);row.addLayout(side,1)
             side.addWidget(label("Playing "+self.match["room"],24,"white",True))
@@ -412,6 +474,7 @@ class GameCenter:
             side.addWidget(label("You play "+color,19))
             self.state_text=label("",24,"#92d4b5",True);side.addWidget(self.state_text)
             self.error_text=label("",16,"#ffbb81");side.addWidget(self.error_text)
+            transfer=action("Transfer screen");transfer.clicked.connect(lambda:self.choose_transfer(self.match.get("player",0)));side.addWidget(transfer)
             if phase=="active":
                 resign=action("Resign","#bf3d46");resign.setFixedSize(84,84)
                 resign.setAccessibleName("Resign")
@@ -424,7 +487,7 @@ class GameCenter:
             if phase=="finished":
                 b=action("New game","#287a59");b.clicked.connect(lambda:self.send("end",new_game=True));side.addWidget(b)
                 b=action("End game","#8f3f43");b.clicked.connect(lambda:self.send("end"));side.addWidget(b)
-            if self.match["player"]==1:
+            if self.match.get("remote",self.match["player"]==1):
                 self.abandon=action("Leave disconnected game");self.abandon.clicked.connect(lambda:self.send("forget"));side.addWidget(self.abandon);self.abandon.hide()
             else:self.abandon=None
         elif phase in ("waiting","incoming"):
@@ -440,7 +503,9 @@ class GameCenter:
             b=action("New game");b.clicked.connect(lambda:self.send("forget"));root.addWidget(b);root.addStretch()
         elif self.choice:
             b=action("Choose a different game");b.clicked.connect(self.back_to_lobby);root.addWidget(b)
-            self.peers_label=label("Finding rooms…",22);root.addWidget(self.peers_label)
+            b=action("Two players on this screen","#287a59")
+            b.clicked.connect(lambda:self.command("/api/apps/games/local",{"game":self.choice}));root.addWidget(b)
+            self.peers_label=label("Play on two screens — choose opponent",22);root.addWidget(self.peers_label)
             scroll=QScrollArea();scroll.setWidgetResizable(True)
             scroll.setStyleSheet("QScrollArea{border:0;background:#121d2d;}")
             child=QWidget();self.peers_layout=QGridLayout(child);self.peers_layout.setSpacing(14)
@@ -473,7 +538,11 @@ class GameCenter:
         s=self.match.get("state") or {};phase=self.match.get("phase");player=self.match.get("player")
         if not s:return
         result=s.get("result")
-        if result:message="Draw" if result=="draw" else "You won!" if result==str(player) else self.match["room"]+" won"
+        local=self.match.get("local")
+        if local:player=s.get("turn",0)
+        if local:
+            message=("Draw" if result=="draw" else "Player "+str(int(result)+1)+" won!" if result else "Player "+str(player+1)+"'s turn"+(" — check!" if s.get("check") else ""))
+        elif result:message="Draw" if result=="draw" else "You won!" if result==str(player) else self.match["room"]+" won"
         elif s["turn"]==player:message="Your turn"+(" — check!" if s.get("check") else "")
         else:message="Waiting for "+self.match["room"]
         self.state_text.setText(message)
@@ -481,15 +550,27 @@ class GameCenter:
         if getattr(self,"abandon",None):self.abandon.setVisible(self.disconnect)
         if s.get("forced",-1)>=0 and s["turn"]==player:self.selected=s["forced"]
         targets={m[1] for m in s["legal"] if m[0]==self.selected} if self.selected>=0 and s["turn"]==player else set()
-        self.board.resize_to(max(160,int(self.w.width()*.63)),max(160,self.w.height()-106))
+        width=self.c.surface.width() or self.w.width();height=self.c.surface.height() or self.w.height()
+        if local:
+            board_width=(width-60)//2 if self.second_board else width-50
+            board_height=height-250-(52 if self.promotion else 0)
+            self.board.resize_to(max(160,board_width),max(160,board_height))
+            if self.second_board:self.second_board.resize_to(max(160,board_width),max(160,board_height))
+        else:self.board.resize_to(max(160,int(width*.60)),max(160,height-132))
         pending=self.pending_move[2] if self.pending_move and self.pending_move[:2]==(self.match.get("id"),s.get("revision")) else None
-        self.board.set_position(s,self.selected,targets,pending)
+        self.board.set_position(s,self.selected if not self.second_board or player==0 else -1,
+                                targets if not self.second_board or player==0 else set(),pending)
+        if self.second_board:
+            self.second_board.set_position(s,self.selected if player==1 else -1,targets if player==1 else set(),pending)
         self.promo_box.setVisible(bool(self.promotion))
 
-    def tap(self,i):
+    def tap(self,i,seat=None):
         if self.inflight:return
         s=self.match.get("state",{})
-        if s.get("result") or s.get("turn")!=self.match.get("player") or not s:return
+        if not s or s.get("result"):return
+        if self.match.get("local"):
+            if seat is not None and s.get("turn")!=seat:return
+        elif s.get("turn")!=self.match.get("player"):return
         moves=s["legal"]
         if s["game"] in ("tic","four"):
             j=i%7 if s["game"]=="four" else i

@@ -1,0 +1,17 @@
+Smart Thermostat 17.67 — January 1, 2027
+Cross-Screen Apps: Motorized Screen 1.0.182 companion release
+
+Changes
+- Apps-only automatic LAN discovery (UDP 45820), with existing House discovery retained for older thermostats; motorized screens are never enrolled as House thermostat devices.
+- Draw Pad sends to all discovered compatible screens, including motorized screens reporting verified F exposure. Existing volatile 60-second presentation and 10-item thermostat gallery remain unchanged.
+- Games (Chess, Checkers, Connect Four, Tic-Tac-Toe) offer two players on one screen or a remote screen invitation. Shared play enforces the current turn; larger displays have side-by-side player-oriented boards; smaller surfaces use one shared board.
+- Transfer screen / Transfer both / Move P1 / Move P2 preserve the running rule engine, move revision and history. Players can merge on a single screen or split across screens. The original backend remains authoritative in RAM; no HA integration or external service required. The original backend must stay online until the match ends (a reboot loses volatile match state).
+- Existing settings PIN and encrypted session and match capability protocol are retained. Motorized screen must be linked once from its F-mode Apps page using the same four-digit thermostat Settings PIN. No PIN is embedded in this patch.
+- Existing thermostat app locks, camera/assistant/photo priority, thermal protection, and settings remain in force.
+
+Deployment
+- Extract this changed-files-only ZIP into the root of the existing Smart-Thermostat Development repository, keeping paths, commit and deploy through the normal update flow. Install the companion Motorized Screen update on that device. Update all participating thermostats for full transfer support. Same-screen play requires no remote peer.
+- On networks filtering lateral traffic, permit the existing device HTTP port and UDP 45820 on the trusted local network only. Do not expose these services to the Internet.
+
+Verification
+- Existing Games (13 tests), Draw Pad (13 tests), and new shared handoff tests (5) passed in the development environment; offscreen native UI check and real encrypted HTTP cross-project integration passed. The actual Raspberry Pi panels, hardware movement, and physical LAN multicast/broadcast conditions were not available for testing.

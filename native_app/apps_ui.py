@@ -1073,7 +1073,7 @@ class AppsController(QObject):
             self.delivery_seen = delivery.get("id")
             if self.window.current_name == "Apps" or delivery.get("id") == self.last_sent_id:
                 if not delivery.get("total"):
-                    self.pending_notice = "Drawing displayed locally. No other thermostats found."
+                    self.pending_notice = "Drawing displayed locally. No other screens found."
                 elif delivery.get("delivered") != delivery.get("total"):
                     self.pending_notice = f"Drawing sent to {delivery.get('delivered', 0)} of {delivery.get('total', 0)} peers."
         self.reconcile()
