@@ -28,7 +28,7 @@ import subprocess
 import threading
 import time
 import traceback
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import request, error
@@ -2967,6 +2967,19 @@ def _family_center_chores_payload() -> dict:
         if (upstream.get("ok") is not True or type(upstream.get("enabled")) is not bool or
                 not isinstance(upstream.get("date"), str) or not isinstance(upstream.get("kids"), list)):
             return {"ok": False, "kids": [], "error": "Invalid chores response from Family Center."}
+        # Family Center supplies its own local calendar day (not the panel's
+        # clock/timezone). Match the one-day carryover used for chore device
+        # gating: after yesterday, an assignment no longer belongs on the
+        # thermostat's daily board, even if it still exists in Kids history.
+        try:
+            board_day = date.fromisoformat(upstream["date"])
+            if board_day.isoformat() != upstream["date"]:
+                raise ValueError("Noncanonical board date")
+        except ValueError:
+            return {"ok": False, "kids": [], "error": "Invalid chores date from Family Center."}
+        visible_days = {board_day.isoformat()}
+        if board_day > date.min:
+            visible_days.add((board_day - timedelta(days=1)).isoformat())
         kids = []
         for kid in upstream["kids"]:
             if not isinstance(kid, dict) or not isinstance(kid.get("assignments"), list):
@@ -2975,6 +2988,9 @@ def _family_center_chores_payload() -> dict:
             for item in kid["assignments"]:
                 if not isinstance(item, dict) or item.get("state") not in ("completed", "pending", "awaiting_approval", "waived"):
                     return {"ok": False, "kids": [], "error": "Invalid chore status from Family Center."}
+                scheduled_date = item.get("scheduled_date")
+                if not isinstance(scheduled_date, str) or scheduled_date not in visible_days:
+                    continue  # Hide expired, future, or undated assignments.
                 assignments.append({
                     "id": item.get("id"), "name": str(item.get("name") or "Chore")[:250],
                     "start_time": str(item.get("start_time") or "")[:16],
@@ -2986,7 +3002,7 @@ def _family_center_chores_payload() -> dict:
             kids.append({"id": kid.get("id"), "display_name": str(kid.get("display_name") or "Kid")[:100],
                          "nickname": str(kid.get("nickname") or "")[:100], "assignments": assignments})
         return {"ok": True, "configured": True, "enabled": upstream["enabled"],
-                "date": upstream["date"], "kids": kids}
+                "date": board_day.isoformat(), "kids": kids}
     finally:
         _FAMILY_CENTER_CHORES_FETCH_LOCK.release()
 

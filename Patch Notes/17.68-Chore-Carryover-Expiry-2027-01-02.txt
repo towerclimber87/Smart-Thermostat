@@ -1,0 +1,29 @@
+Smart Thermostat 17.68 — January 2, 2027
+Base: Smart Thermostat 17.67
+
+FIX: Apps > Chores — stale overdue assignments
+- The thermostat's read-only Family Center chore proxy now includes only
+  assignments scheduled for today's or yesterday's Family Center calendar date.
+  An unfinished chore can carry forward for one day; older assignments are
+  omitted from the thermostat regardless of completion/approval status.
+- Today's and yesterday's Done, Not done, Waiting for approval and N/A states
+  retain their existing presentation, ordering, time grouping and child columns.
+  Expired, future and undated entries are excluded from the daily board.
+- Uses the Family Center API's date rather than the thermostat system clock;
+  the next successful ordinary refresh updates the board after midnight.
+- Kids' chore-board API and dashboards can intentionally return older unresolved
+  history, whereas its device gating stops enforcement after one carryover day.
+  This patch adopts that one-day window for the thermostat display only. No
+  Kids records are marked Done/N/A, skipped, deleted, or changed; Kids planner,
+  approvals, points, and device gating are not modified.
+- Existing local-only endpoint authorization, lock checks, polling, and offline
+  messaging are retained. No Kids server update or configuration change needed.
+
+Deployment: Extract this changed-files-only ZIP into the existing Smart
+Thermostat Development repository root, preserving paths. Commit and deploy
+the usual update to each thermostat. VERSION increases from 17.67 to 17.68.
+
+Verification: six chore-proxy backend checks, both isolated offscreen Qt board
+and launcher checks, twelve Family Center recovery checks and thirteen Draw Pad
+regression checks passed. Physical Raspberry Pi deployment and live Kids server
+were not available for testing.

@@ -63,6 +63,46 @@ class BackendTests(unittest.TestCase):
         self.assertNotIn("apiKey",payload)
         self.fetch.assert_called_once_with(CFG["url"], CFG["apiKey"], "/api/v1/chores/today")
 
+    def test_only_today_and_yesterday_show_using_family_center_date(self):
+        # The API date is authoritative, including across a year boundary.
+        payload = copy.deepcopy(PAYLOAD)
+        payload["date"] = "2027-01-02"
+        items = []
+        states = ("pending", "completed", "waived", "awaiting_approval")
+        for day in ("2027-01-02", "2027-01-01", "2026-12-31", "2026-12-29", "2027-01-03", ""):
+            for state in states:
+                items.append({"id": len(items) + 1, "name": "Chore", "scheduled_date": day,
+                              "state": state, "pending_kind": "skip" if state == "awaiting_approval" else "",
+                              "carried_over": day < payload["date"], "overdue": day < payload["date"]})
+        payload["kids"][0]["assignments"] = items
+        payload["kids"][1]["assignments"] = [items[12]]  # Old-only child remains on board.
+        self.fetch.return_value = payload
+        local = handler(client="127.0.0.1")
+        server._draw_get(local, "/api/apps/chores", {})
+        result = json.loads(local.wfile.getvalue())
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["date"], "2027-01-02")
+        self.assertEqual([a["id"] for a in result["kids"][0]["assignments"]], list(range(1,9)))
+        self.assertEqual([a["state"] for a in result["kids"][0]["assignments"]], list(states)*2)
+        self.assertEqual(result["kids"][0]["assignments"][7]["pending_kind"], "skip")
+        self.assertEqual(result["kids"][1]["assignments"], [])
+        self.assertEqual(len(payload["kids"][0]["assignments"]), 24)  # Read-only.
+        # An open board refresh after midnight naturally drops yesterday's
+        # carryover and can show the newly current occurrence.
+        payload["date"] = "2027-01-03"
+        result = server._family_center_chores_payload()
+        self.assertEqual([a["id"] for a in result["kids"][0]["assignments"]], [1,2,3,4,17,18,19,20])
+
+    def test_invalid_family_center_date_fails_without_using_panel_clock(self):
+        for invalid in ("", "2027-02-30", "20270102", "2027-W01-1"):
+            with self.subTest(invalid=invalid):
+                payload = copy.deepcopy(PAYLOAD)
+                payload["date"] = invalid
+                self.fetch.return_value = payload
+                result = server._family_center_chores_payload()
+                self.assertFalse(result["ok"])
+                self.assertIn("Invalid chores date", result["error"])
+
     def test_locks_and_unconfigured(self):
         self.lock.return_value={"chores":True}
         self.assertTrue(server._family_center_chores_payload()["locked"])
