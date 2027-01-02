@@ -364,6 +364,24 @@ def normalize_schedule_person_names(value: Any, entity_ids: Any = None) -> dict[
     return names
 
 
+def schedule_outcome_text(schedule: dict) -> str:
+    """Compact, readable automatic-execution diagnostics in the schedule list."""
+    if not schedule.get("enabled", True):
+        return "Disabled"
+    outcome = schedule.get("lastOutcome") or {}
+    if isinstance(outcome, dict) and outcome.get("event") and outcome.get("reason"):
+        try:
+            due = datetime.fromisoformat(str(outcome["event"]))
+            when = datetime.fromtimestamp(float(outcome["at"]) / 1000)
+            fmt = lambda dt: dt.strftime("%m/%d %I:%M %p").replace(" 0", " ")
+            return f"Due {fmt(due)} · {fmt(when)}: {outcome['reason']}"
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            pass
+    if schedule.get("lastTriggeredDate"):
+        return f"Last automatic run: {schedule['lastTriggeredDate']}"
+    return "No automatic run recorded yet"
+
+
 def schedule_person_names(schedule: dict, thermostat: dict | None = None) -> list[str]:
     entity_ids = [str(x or "").strip() for x in (schedule.get("personEntityIds") or []) if str(x or "").strip()]
     if not entity_ids:
@@ -4084,7 +4102,8 @@ class ScheduleManagerDialog(QDialog):
             people_text = f"Person condition: ANY one home — {', '.join(selected_names)}"
         day_text = schedule_days_text(sched.get("days"))
         time_text = format_schedule_time_12h(sched.get('time') or '07:00')
-        text = QLabel(f"<b>{sched.get('name') or 'Schedule'}</b><br>{day_text} at {time_text} • Cool {sched.get('coolSetpoint')}° • Heat {sched.get('heatSetpoint')}°<br>{people_text}")
+        outcome_text = html.escape(schedule_outcome_text(sched))
+        text = QLabel(f"<b>{html.escape(str(sched.get('name') or 'Schedule'))}</b><br>{day_text} at {time_text} • Cool {sched.get('coolSetpoint')}° • Heat {sched.get('heatSetpoint')}°<br>{html.escape(people_text)}<br><span style='color:#b9d0df'>{outcome_text}</span>")
         text.setTextFormat(Qt.RichText)
         text.setWordWrap(True)
         text.setFont(font(11, QFont.Black))

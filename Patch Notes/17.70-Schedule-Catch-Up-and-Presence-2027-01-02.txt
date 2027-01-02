@@ -1,0 +1,56 @@
+Smart Thermostat 17.70 — January 2, 2027
+Base: 17.69 (cumulative patch also includes all 17.69 changes for a 17.68 installation).
+
+Automatic schedule catch-up
+- A timed schedule is eligible from its selected local weekday and time through
+  exactly 120 minutes after its due time. It expires after the two-hour cutoff.
+- Any ONE of the selected Home Assistant persons being confirmed home satisfies
+  the condition. No selection means no presence condition. Missing/unavailable
+  or persisted stale presence cannot authorize automatic scheduling.
+- Midnight catch-up uses the original scheduled weekday and date. A schedule
+  is applied once per occurrence, including across a backend service restart
+  with intact thermostat-state data.
+- Newest eligible due schedule takes priority. If a newer occurrence has
+  already run, an older occurrence cannot run afterward, even if the newer
+  schedule's selected person leaves. Equal-time ties use existing last-in-list
+  precedence.
+- An explicit manual setpoint change made at or after the occurrence's scheduled
+  time takes precedence and cancels pending catch-up. A later scheduled time is
+  still eligible. The existing recent-touch protection remains in place.
+- Existing Away and Intimacy Hold overrides remain authoritative. A schedule
+  may catch up when normal comfort resumes inside the two-hour window. A
+  door-triggered comfort pause retains its temporary setpoint and updates the
+  stored comfort target for when the door closes.
+- A schedule is evaluated against the currently active HVAC mode. It does
+  not turn on an Off thermostat or bypass equipment/safety lockouts.
+
+Reliability
+- Finalize the pre-Away target restoration before scheduling the new temperature,
+  rather than restoring the old target again after a successful schedule.
+- A slow Home Assistant status/presence refresh only updates person-state fields
+  in the current backend record. It no longer overwrites the scheduled target
+  or its execution marker using an outdated thermostat snapshot.
+- Protect server-owned execution markers from stale schedule editor saves and
+  concurrent runtime passes. Preserve schedule definitions in existing backups.
+- Record the latest automatic outcome per schedule (waiting, applied, expired,
+  superseded, or manual override); show the original due time, recorded time,
+  and reason in the touchscreen schedule manager. Journal outcome transitions
+  only when they change, rather than recording the same result every control tick.
+- Retain existing user configurations; no schedule recreation required.
+
+Validation
+- 17 new focused backend tests pass, including either-person presence, 90-minute
+  catch-up, exact 120-minute boundary and rejection one second later, midnight
+  rollover, precedence, Away-to-Home restoration, manual overrides, stale
+  status refresh, persisted run markers, Intimacy Hold and door pause.
+- Full offscreen Python/PyQt suite: 334 tests, 14 skipped, zero failures/errors.
+- Verified schedule row rendering in an offscreen Qt dialog, including 9:30 PM
+  catch-up and ANY-person label.
+- Live thermostat hardware and Home Assistant presence timing have not been
+  exercised; monitor the schedule outcome on the first real arrival.
+
+Install
+- Extract over the Development repository root (paths preserved).
+- Commit and push through the existing update workflow. Includes only changed
+  files relative to the supplied 17.68 archive, including 17.69 changes to
+  prevent reverting the separate Apps/Chores update.

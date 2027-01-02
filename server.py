@@ -439,6 +439,7 @@ DEFAULT_THERMOSTAT = {
     "temperatureDifferential": 0,
     "lastPanelTargetTemp": 0,
     "lastPanelTargetRequestAt": 0,
+    "lastScheduleOverrideAt": 0,
     "lastPanelModeRequestMode": "",
     "lastPanelModeRequestAt": 0,
     # Monotonic revisions let the touchscreen and Home Assistant distinguish a
@@ -961,6 +962,9 @@ def _normalize_schedule_person_names(value: object, entity_ids: list[str]) -> di
     return names
 
 
+SCHEDULE_CATCH_UP_SECONDS = 2 * 60 * 60
+SCHEDULE_WAITING_STATUSES = {"waiting_presence", "waiting_away", "waiting_hold", "waiting_manual"}
+SCHEDULE_TERMINAL_STATUSES = {"applied", "expired", "superseded", "manual_override"}
 SCHEDULE_DAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 SCHEDULE_DAY_ALIASES = {
     "0": "mon", "1": "mon", "m": "mon", "mon": "mon", "monday": "mon",
@@ -1017,6 +1021,17 @@ def _normalize_schedule_days(value: object) -> list[str]:
     return [key for key in SCHEDULE_DAY_KEYS if key in selected]
 
 
+def _normalize_schedule_outcome(value: object) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    event = str(value.get("event") or "")
+    status = str(value.get("status") or "")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", event) or status not in SCHEDULE_WAITING_STATUSES | SCHEDULE_TERMINAL_STATUSES:
+        return {}
+    return {"event": event, "status": status, "at": int(_number(value.get("at"), 0, 0, 10**15)),
+            "reason": str(value.get("reason") or "")[:140]}
+
+
 def _normalize_schedule_entries(value: object) -> list[dict]:
     if not isinstance(value, list):
         return []
@@ -1042,6 +1057,7 @@ def _normalize_schedule_entries(value: object) -> list[dict]:
             "personEntityIds": person_entity_ids,
             "personNames": _normalize_schedule_person_names(item.get("personNames", item.get("person_names", [])), person_entity_ids),
             "lastTriggeredDate": str(item.get("lastTriggeredDate") or item.get("lastRunDate") or "").strip()[:16],
+            "lastOutcome": _normalize_schedule_outcome(item.get("lastOutcome")),
         })
     return schedules
 
@@ -1673,6 +1689,7 @@ def _merge_thermostat_state(existing: dict | None = None, incoming: dict | None 
             ("lastComfortTarget", base["lastComfortTarget"], 40, 100),
             ("lastPanelTargetTemp", base.get("lastPanelTargetTemp", 0), 0, 130),
             ("lastPanelTargetRequestAt", base.get("lastPanelTargetRequestAt", 0), 0, None),
+            ("lastScheduleOverrideAt", base.get("lastScheduleOverrideAt", 0), 0, None),
             ("lastPanelModeRequestAt", base.get("lastPanelModeRequestAt", 0), 0, None),
             ("targetRevision", base.get("targetRevision", 0), 0, None),
             ("modeRevision", base.get("modeRevision", 0), 0, None),
@@ -1873,6 +1890,7 @@ THERMOSTAT_PERSIST_KEYS = (
     "targetRevision",
     "lastTargetChangeSource",
     "lastTargetChangeAt",
+    "lastScheduleOverrideAt",
     "mode",
     "modeRevision",
     "lastModeChangeSource",
@@ -7763,12 +7781,12 @@ def _configured_home_assistant_door_entry() -> dict | None:
         return None
 
 
-def _person_states_for_schedule(entity_ids: list[str], thermostat: dict) -> dict[str, str]:
+def _person_states_for_schedule(entity_ids: list[str], thermostat: dict, *, require_live: bool = False) -> dict[str, str]:
     wanted = {str(entity_id or "").strip() for entity_id in entity_ids if str(entity_id or "").strip()}
     if not wanted:
         return {}
     states: dict[str, str] = {}
-    for group_key in ("people", "autoAwayPeople"):
+    for group_key in (() if require_live else ("people", "autoAwayPeople")):
         for person in thermostat.get(group_key) or []:
             if not isinstance(person, dict):
                 continue
@@ -7827,21 +7845,27 @@ def _refresh_person_tracking_states(thermostat: dict) -> dict:
     states = _person_states_for_schedule(wanted, thermostat)
     if not states:
         return thermostat
-    updated = dict(thermostat)
-    updated["people"] = _refresh_people_entry_states(tracking_people, states)
-    updated["autoAwayPeople"] = _refresh_people_entry_states(away_people, states)
+    # The HA fetch can finish after the scheduler or a manual command has
+    # committed a new setpoint. Merge only presence fields into the latest
+    # record, never write the stale full status snapshot back.
     try:
-        _write_thermostat_record(updated, persist=False)
+        with _THERMOSTAT_RECORD_LOCK:
+            updated = _read_thermostat_record().get("thermostat") or {}
+            updated["people"] = _refresh_people_entry_states(updated.get("people") or [], states)
+            updated["autoAwayPeople"] = _refresh_people_entry_states(updated.get("autoAwayPeople") or [], states)
+            _write_thermostat_record(updated, persist=False)
+        return updated
     except Exception as exc:
         print(f"Person tracking refresh could not update runtime state: {exc}", flush=True)
-    return updated
+        return _read_thermostat_record().get("thermostat") or thermostat
 
 
-def _schedule_people_are_home(schedule: dict, thermostat: dict) -> bool:
+def _schedule_people_are_home(schedule: dict, thermostat: dict, *, states: dict[str, str] | None = None) -> bool:
     entity_ids = _normalize_schedule_person_ids(schedule.get("personEntityIds") or [])
     if not entity_ids:
         return True
-    states = _person_states_for_schedule(entity_ids, thermostat)
+    if states is None:
+        states = _person_states_for_schedule(entity_ids, thermostat, require_live=True)
     # Schedule people are an ANY/OR condition: one selected person being home
     # is enough for the schedule to run. Unknown/unavailable people do not
     # satisfy the condition, but they also do not block another person at home.
@@ -7908,57 +7932,147 @@ def _schedule_target_for_current_mode(thermostat: dict, schedule: dict) -> int:
     return _intish(schedule.get("coolSetpoint"), thermostat.get("targetTemp", 70), 45, 95)
 
 
-def _apply_thermostat_schedules(thermostat: dict) -> dict:
-    if _intimacy_hold_is_active(thermostat):
-        return thermostat
+def _latest_schedule_occurrence(schedule: dict, now: datetime) -> datetime | None:
+    """Most recent selected weekday/time, using the panel's local clock."""
+    hour, minute = map(int, schedule["time"].split(":"))
+    days = _normalize_schedule_days(schedule.get("days"))
+    for offset in range(8):
+        due = (now - timedelta(days=offset)).replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if due <= now and SCHEDULE_DAY_KEYS[due.weekday()] in days:
+            return due
+    return None
+
+
+def _schedule_set_outcome(schedule: dict, due: datetime, status: str, reason: str, now: datetime) -> None:
+    event = due.isoformat(timespec="minutes")
+    previous = schedule.get("lastOutcome") or {}
+    if (previous.get("event"), previous.get("status"), previous.get("reason")) == (event, status, reason):
+        return  # Do not rewrite SD or repeat diagnostics every control tick.
+    schedule["lastOutcome"] = {
+        "event": event, "status": status, "reason": reason,
+        "at": int(now.timestamp() * 1000),
+    }
+
+
+def _apply_thermostat_schedules(thermostat: dict, *, now: datetime | None = None) -> dict:
+    """Execute a due schedule once, with a bounded late-arrival window."""
     schedules = _normalize_schedule_entries(thermostat.get("schedules") or [])
     if not schedules:
         return thermostat
-    if _panel_target_guard_active(thermostat):
-        # A schedule due in the same minute as a wall-panel setpoint tap should
-        # not immediately undo the user. The schedule will naturally be skipped
-        # once the minute rolls over, leaving the manual panel target in charge.
-        return thermostat
-    now = datetime.now()
-    time_key = now.strftime("%H:%M")
-    date_key = now.strftime("%Y-%m-%d")
-    day_key = SCHEDULE_DAY_KEYS[now.weekday()]
-    changed = False
-    updated_schedules: list[dict] = []
+    fixed_clock = now is not None
+    now = now or datetime.now()
+    now_ts = now.timestamp()
+    events = []
+    for index, sched in enumerate(schedules):
+        if not sched["enabled"]:
+            continue
+        due = _latest_schedule_occurrence(sched, now)
+        if due is not None:
+            # Do not invent missed history for a newly created schedule whose
+            # previous selected weekday is already long past. Pending events
+            # observed before midnight still receive their final expiry status.
+            previous = sched.get("lastOutcome") or {}
+            if (due.date() != now.date() and now_ts - due.timestamp() > SCHEDULE_CATCH_UP_SECONDS
+                    and previous.get("event") != due.isoformat(timespec="minutes")
+                    and sched.get("lastTriggeredDate") != due.date().isoformat()):
+                continue
+            events.append((due, index, sched))
+    # Latest eligible schedule wins, independent of editor/list order. At the
+    # same scheduled minute preserve the existing last-in-list precedence.
+    events.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    held = _intimacy_hold_is_active(thermostat, now_ms=int(now_ts * 1000))
+    away = bool(thermostat.get("away"))
+    manual_at = max(_number(thermostat.get("lastScheduleOverrideAt"), 0),
+                    _number(thermostat.get("lastPanelTargetRequestAt"), 0))
+    # Preserve a relevant last explicit command across upgrade from old builds.
+    source = str(thermostat.get("lastTargetChangeSource") or "")
+    if _source_is_panel_guard_exempt(source) or source == "home-assistant-schedule":
+        manual_at = max(manual_at, _number(thermostat.get("lastTargetChangeAt"), 0))
+    states = None
     updated = dict(thermostat)
-    for schedule in schedules:
-        sched = dict(schedule)
-        should_run = (
-            bool(sched.get("enabled", True))
-            and str(sched.get("time") or "") == time_key
-            and day_key in _normalize_schedule_days(sched.get("days"))
-            and str(sched.get("lastTriggeredDate") or "") != date_key
-            and _schedule_people_are_home(sched, updated)
-        )
-        if should_run:
+    winner = False
+    for due, index, sched in events:
+        event = due.isoformat(timespec="minutes")
+        date_key = due.date().isoformat()
+        outcome = sched.get("lastOutcome") or {}
+        existing_status = outcome.get("status") if outcome.get("event") == event else ""
+        # A recorded newer application still supersedes earlier events even
+        # when its own person has since left. Honor legacy lastTriggeredDate.
+        if sched.get("lastTriggeredDate") == date_key or existing_status == "applied":
+            winner = True
+            continue
+        if existing_status in SCHEDULE_TERMINAL_STATUSES:
+            continue
+        current = now if fixed_clock else datetime.now()
+        age = current.timestamp() - due.timestamp()
+        if age < 0:
+            continue
+        if winner:
+            _schedule_set_outcome(sched, due, "superseded", "Newer schedule already applied", current)
+        elif age > SCHEDULE_CATCH_UP_SECONDS:
+            previous_reason = outcome.get("reason") if existing_status in SCHEDULE_WAITING_STATUSES else ""
+            reason = "Two-hour window expired" + (f" ({previous_reason})" if previous_reason else "")
+            _schedule_set_outcome(sched, due, "expired", reason, current)
+        elif manual_at and manual_at >= int(due.timestamp() * 1000):
+            _schedule_set_outcome(sched, due, "manual_override", "Manual setpoint changed after due time", current)
+        elif held:
+            _schedule_set_outcome(sched, due, "waiting_hold", "Intimacy Hold active", current)
+        elif away:
+            _schedule_set_outcome(sched, due, "waiting_away", "Away preset active", current)
+        elif _panel_target_guard_active(thermostat, now_ms=int(current.timestamp() * 1000)):
+            _schedule_set_outcome(sched, due, "waiting_manual", "Recent manual adjustment", current)
+        else:
+            if sched["personEntityIds"] and states is None:
+                # A single HA snapshot per scheduling pass. Unknown or stale
+                # stored person states never authorize a conditioned schedule.
+                ids = list({entity_id for _, _, item in events for entity_id in item["personEntityIds"]})
+                states = _person_states_for_schedule(ids, thermostat, require_live=True)
+            current = now if fixed_clock else datetime.now()
+            age = current.timestamp() - due.timestamp()
+            if age > SCHEDULE_CATCH_UP_SECONDS:
+                _schedule_set_outcome(sched, due, "expired", "Two-hour window expired during presence check", current)
+                continue
+            if not _schedule_people_are_home(sched, thermostat, states=states):
+                _schedule_set_outcome(sched, due, "waiting_presence", "No selected person confirmed home", current)
+                continue
             target = _schedule_target_for_current_mode(updated, sched)
             pause = _normalize_pause_function(updated.get("pauseFunction"))
             if pause.get("active"):
-                # A schedule may become due while an open door has temporarily
-                # moved the thermostat to its away setpoint. Keep that temporary
-                # setpoint in force, but replace the comfort target saved by the
-                # pause so closing the door resumes at the newly scheduled
-                # temperature instead of the stale pre-pause temperature.
+                # Preserve the door safety pause; replace its saved comfort
+                # target so Resume/door-close uses the new scheduled setting.
                 pause["previousTargetTemp"] = target
                 pause["previousLastComfortTarget"] = target
                 updated["lastComfortTarget"] = target
                 updated["pauseFunction"] = pause
+                reason = f"{target}°F queued until door pause ends"
             else:
                 updated["targetTemp"] = target
                 updated["lastComfortTarget"] = target
+                reason = f"{target}°F applied"
+            if age >= 60:
+                reason += " (catch-up)"
             sched["lastTriggeredDate"] = date_key
-            changed = True
-        updated_schedules.append(sched)
-    if changed:
-        updated["schedules"] = updated_schedules
+            _schedule_set_outcome(sched, due, "applied", reason, current)
+            winner = True
+    if schedules != _normalize_schedule_entries(thermostat.get("schedules")):
+        updated["schedules"] = schedules
         return _merge_thermostat_state(updated)
     return thermostat
 
+
+def _reconcile_schedule_edit(existing: object, incoming: object) -> list[dict]:
+    """Keep server-owned execution metadata when a stale editor saves settings."""
+    previous = {item["id"]: item for item in _normalize_schedule_entries(existing)}
+    result = _normalize_schedule_entries(incoming)
+    for sched in result:
+        old = previous.get(sched["id"])
+        sched["lastTriggeredDate"] = ""
+        sched["lastOutcome"] = {}
+        if old is not None and old["time"] == sched["time"]:
+            sched["lastTriggeredDate"] = old["lastTriggeredDate"]
+            if all(old.get(k) == sched.get(k) for k in ("enabled", "days", "heatSetpoint", "coolSetpoint", "personEntityIds")):
+                sched["lastOutcome"] = old["lastOutcome"]
+    return result
 
 
 def _person_entity_ids_from_entries(entries: object) -> list[str]:
@@ -8458,15 +8572,21 @@ def _calculate_runtime_thermostat_logic(record: dict, *, notify: bool = True) ->
     if intimacy_active:
         # Keep temperature sensors and hardware safety alive, but do not let any
         # comfort automation mutate the held setpoint while this override is on.
-        return thermostat, intimacy_changed
+        held = _apply_thermostat_schedules(thermostat)
+        return held, intimacy_changed or held != thermostat
 
     updated = _apply_presence_away_logic(thermostat)
+    # Complete the pre-Away restoration BEFORE scheduling. A second restore
+    # after the schedule used to undo a successfully applied setpoint while
+    # still marking that schedule as triggered for the day.
+    updated = _apply_away_setpoint_logic(updated, was_away=was_away, finalize_restore=True)
     updated = _apply_door_pause_logic(updated)
-    updated = _apply_away_setpoint_logic(updated, was_away=was_away)
     updated = _apply_comfort_auto_switch_logic(updated, notify=notify)
     scheduled = _apply_thermostat_schedules(updated)
-    scheduled = _apply_away_setpoint_logic(scheduled, was_away=was_away, finalize_restore=True)
-    return scheduled, intimacy_changed or scheduled != updated
+    scheduled = _apply_away_setpoint_logic(scheduled, finalize_restore=True)
+    return scheduled, (intimacy_changed or scheduled != updated
+                       or was_away != bool(scheduled.get("away"))
+                       or thermostat.get("preAwayTargetTemp") != scheduled.get("preAwayTargetTemp"))
 
 
 def _apply_runtime_thermostat_logic(record: dict | None = None, *, notify: bool = True) -> dict:
@@ -8495,8 +8615,21 @@ def _apply_runtime_thermostat_logic(record: dict | None = None, *, notify: bool 
         with _THERMOSTAT_RECORD_LOCK:
             if generation != _THERMOSTAT_CONTROL_GENERATION:
                 continue
+            current = _read_thermostat_record().get("thermostat") or {}
+            # Another runtime caller can commit a schedule without changing the
+            # explicit-control generation. Retry rather than replay or erase it.
+            if any(current.get(key) != original.get(key) for key in (
+                "schedules", "targetRevision", "modeRevision", "away", "preAwayTargetTemp"
+            )):
+                continue
             if updated != original:
-                _write_thermostat_record(updated, persist=persist)
+                saved = _write_thermostat_record(updated, persist=persist)
+                updated = saved.get("thermostat") or updated
+                previous_outcomes = {item["id"]: item.get("lastOutcome") for item in _normalize_schedule_entries(original.get("schedules"))}
+                for item in _normalize_schedule_entries(updated.get("schedules")):
+                    outcome = item.get("lastOutcome")
+                    if outcome and outcome != previous_outcomes.get(item["id"]):
+                        print(f"Schedule {item['name']!r} [{outcome['event']}]: {outcome['status']} — {outcome['reason']}", flush=True)
             return updated
 
     # Rapid consecutive commands are more important than this background pass.
@@ -9179,7 +9312,12 @@ def _handle_thermostat_update_locked(payload: dict) -> tuple[dict, dict, dict]:
     incoming = payload.get("thermostat", payload) if isinstance(payload, dict) else {}
     if not isinstance(incoming, dict):
         incoming = {}
+    incoming = dict(incoming)
+    incoming.pop("lastScheduleOverrideAt", None)  # Server-owned command watermark.
     incoming_has_schedules = "schedules" in incoming
+    if incoming_has_schedules:
+        incoming = dict(incoming)
+        incoming["schedules"] = _reconcile_schedule_edit(existing.get("schedules"), incoming.get("schedules"))
     intimacy_action = str(
         incoming.get("intimacyHoldAction", incoming.get("intimacy_hold_action", "")) or ""
     ).strip().lower()
@@ -9554,6 +9692,13 @@ def _handle_thermostat_update_locked(payload: dict) -> tuple[dict, dict, dict]:
     if _source_is_panel(mode_change_source) and requested_mode in {"off", "heat", "cool"}:
         merged["lastPanelModeRequestMode"] = requested_mode
         merged["lastPanelModeRequestAt"] = now_ms
+    if accepted_target is not None and (
+        _source_is_panel_guard_exempt(target_change_source)
+        or target_change_source == "home-assistant-schedule"
+        or (not target_change_source and abs(accepted_target - _number(existing.get("targetTemp"), 70)) >= 0.001)
+    ):
+        merged["lastScheduleOverrideAt"] = now_ms
+
     if _source_is_panel(target_change_source):
         panel_target = _target_value_from_incoming(incoming)
         if panel_target is not None:
@@ -9671,7 +9816,7 @@ def _handle_thermostat_update_locked(payload: dict) -> tuple[dict, dict, dict]:
     command_result["targetRevision"] = int(_number(merged.get("targetRevision"), 0, 0, None) or 0)
     command_result["modeRevision"] = int(_number(merged.get("modeRevision"), 0, 0, None) or 0)
     if incoming_has_schedules:
-        saved_schedules = _normalize_schedule_entries(incoming.get("schedules"))
+        saved_schedules = _normalize_schedule_entries(merged.get("schedules"))
         # Schedules have their own authoritative file and independent backup.
         # Never rewrite panel-config.json from a schedule action because that
         # file also contains security PINs, HA credentials, and hardware setup.
