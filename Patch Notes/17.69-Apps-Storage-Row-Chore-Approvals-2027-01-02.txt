@@ -1,0 +1,52 @@
+Smart Thermostat 17.69 — January 2, 2027
+Base: Smart Thermostat 17.68 (includes the one-day chore carryover limit)
+
+Apps launcher
+- Draw Pad, Games, and Chores remain on the top row in that order.
+- Storage moves to the second row, aligned under Draw Pad.
+- Launcher tiles are compact (158x126) to fit both rows below the existing
+  header on an 800x480 panel. Game and Storage submenus keep their original
+  full-size tiles and artwork. Existing app taps and two-second PIN locks
+  remain unchanged. Camera remains its own navigation page.
+
+Chores
+- Confirmed Done stays green; Not done stays red; pending approval is blue
+  (both Done and N/A requests); approved N/A stays gray.
+- Blue rows include compact inline Done or N/A and Back buttons. Back sends
+  the request back to the child, restoring Not done, as in Family Center.
+  These controls fit alongside the existing two text lines; a very long
+  pending chore title/status is elided with its full text available in the
+  tooltip/accessibility label. No extra approval row or list is added.
+- Parent actions require the thermostat Settings PIN and a Family Center
+  Read/Write API key. Only existing pending requests can be decided. The
+  thermostat checks the fresh daily board and the parent-approval list, then
+  uses Family Center's existing authenticated approval/rejection endpoint.
+  Stale, expired, changed, delegated (babysitter), already-handled, incorrect
+  PIN, locked screen/app, thermal protection, and duplicate local actions
+  are guarded. No approvals are written merely by loading the board.
+- The selected row changes only after a successful server acknowledgement,
+  and the board refreshes immediately. Offline snapshots cannot be edited;
+  an uncertain result prompts a refresh rather than silently retrying.
+  Passive polling is still unchanged; the extra lookups occur only when
+  a parent actually makes a decision. The prior 17.68 date filter remains.
+- The normal Family Center approval history and device-control sync are used;
+  no Kids source, database, mobile app, or approval policy changes required.
+  Existing read-only API keys can still view chores but cannot approve them.
+
+Deployment
+- Extract this changed-files-only patch into the existing thermostat
+  Development repository root, preserving paths. Commit and deploy normally.
+  VERSION increases from 17.68 to 17.69.
+- Confirm the Family Center integration API key has Read/Write permission if
+  approving chores; the normal read-only chore board works with a Read key.
+
+Validation
+- Eleven chore backend/transport checks and three isolated Qt checks passed,
+  including actual launcher handling, row height, blue status, approve/skip/
+  reject, remote/PIN/lock guards, stale/mismatched requests and errors.
+- Fourteen Draw Pad/launcher tests, thirteen Family Games tests and twelve
+  Family Center recovery tests passed. Seven existing isolated Kids API
+  tests also passed against the supplied Kids source without modifications.
+- Offscreen launcher and board render checked at 800x480 (launcher area
+  800x378); compact PIN keypad fits within the smaller screen. Actual live
+  Kids server and physical Raspberry Pi touchscreen were not exercised.

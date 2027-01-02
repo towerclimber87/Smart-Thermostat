@@ -2888,15 +2888,19 @@ def _family_center_config(config: dict | None = None) -> dict:
     }
 
 
-def _family_center_http_json(base_url: str, api_key: str, path: str) -> dict:
+def _family_center_http_json(base_url: str, api_key: str, path: str, *, payload: dict | None = None) -> dict:
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "IHA-Smart-Thermostat-Family-Center/1.0",
+    }
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
     req = request.Request(
         base_url.rstrip("/") + path,
-        headers={
-            "Accept": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": "IHA-Smart-Thermostat-Family-Center/1.0",
-        },
-        method="GET",
+        headers=headers,
+        data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+        method="POST" if payload is not None else "GET",
     )
     try:
         with request.urlopen(req, timeout=_FAMILY_CENTER_REQUEST_TIMEOUT_SECONDS) as resp:
@@ -3005,6 +3009,124 @@ def _family_center_chores_payload() -> dict:
                 "date": board_day.isoformat(), "kids": kids}
     finally:
         _FAMILY_CENTER_CHORES_FETCH_LOCK.release()
+
+
+_FAMILY_CENTER_CHORE_DECISION_LOCK = threading.Lock()
+
+
+def _family_center_chore_decision(body) -> dict:
+    """Resolve a parent-owned pending request via the existing Family Center API.
+
+    The daily board has assignment IDs, not request IDs. Resolve the exact
+    pending request on demand (no extra traffic during passive polling). Never
+    approve an arbitrary request ID supplied by the panel or the browser.
+    """
+    def failure(message, *, locked=False):
+        return {"ok": False, "error": message, "locked": locked}
+
+    if not isinstance(body, dict):
+        return failure("Invalid chore decision.")
+    aid, kid_id = body.get("assignment_id"), body.get("kid_id")
+    kind, decision, scheduled = body.get("pending_kind"), body.get("decision"), body.get("scheduled_date")
+    if (type(aid) is not int or aid <= 0 or type(kid_id) is not int or kid_id <= 0 or
+            kind not in ("done", "skip") or decision not in ("approve", "reject") or
+            not isinstance(scheduled, str)):
+        return failure("Invalid chore decision.")
+    try:
+        due = date.fromisoformat(scheduled)
+        if due.isoformat() != scheduled:
+            raise ValueError("Invalid date")
+    except ValueError:
+        return failure("Invalid chore date.")
+
+    def allowed():
+        return not (_draw_locks()["chores"] or _screen_lock_status_payload()["locked"]
+                    or _thermal_protection_status().get("active"))
+
+    if not _FAMILY_CENTER_CHORE_DECISION_LOCK.acquire(blocking=False):
+        return failure("A chore decision is already being saved.")
+    try:
+        if not allowed():
+            return failure("Chores is locked or unavailable.", locked=True)
+        if _verify_settings_pin(body).get("valid") is not True:
+            return failure("Incorrect Settings PIN.")
+        cfg = _family_center_config()
+        url = _normalize_family_center_url(cfg.get("url"), allow_blank=False)
+        key = _normalize_family_center_api_key(cfg.get("apiKey"), allow_blank=False)
+        # Validate against the live daily board before resolving the request.
+        # A newer occurrence, feature disable, or another panel decision may
+        # have made an old blue row ineligible since it was displayed.
+        board = _family_center_http_json(url, key, "/api/v1/chores/today")
+        if board.get("ok") is not True or board.get("enabled") is not True:
+            return failure("Chores are disabled or unavailable in Family Center.")
+        try:
+            today = date.fromisoformat(board["date"])
+            if today.isoformat() != board["date"] or not 0 <= (today - due).days <= 1:
+                return failure("That chore is no longer on the daily board.")
+        except (KeyError, TypeError, ValueError):
+            return failure("Family Center chore date is unavailable.")
+        present = any(isinstance(kid, dict) and kid.get("id") == kid_id and
+                      isinstance(kid.get("assignments"), list) and
+                      any(isinstance(item, dict) and item.get("id") == aid and
+                          item.get("scheduled_date") == scheduled and
+                          item.get("state") == "awaiting_approval" and item.get("pending_kind") == kind
+                          for item in kid["assignments"])
+                      for kid in (board.get("kids") or []))
+        if not present:
+            return failure("That request changed or is no longer pending. Refreshing chores.")
+        upstream = _family_center_http_json(url, key, "/api/v1/home-assistant/state")
+        if upstream.get("ok") is not True or not isinstance(upstream.get("kids"), list):
+            return failure("Family Center approval status is unavailable.")
+        try:
+            approval_day = datetime.fromisoformat(upstream["generated_at"]).date()
+        except (KeyError, TypeError, ValueError):
+            return failure("Family Center approval date is unavailable.")
+        if approval_day != today:
+            return failure("The Family Center day changed. Refreshing chores.")
+        matches = []
+        for kid in upstream["kids"]:
+            if not isinstance(kid, dict) or kid.get("id") != kid_id:
+                continue
+            pending = kid.get("pending_chore_approvals")
+            if not isinstance(pending, list):
+                continue
+            for item in pending:
+                if (isinstance(item, dict) and item.get("assignment_id") == aid and
+                        item.get("kid_id") == kid_id and item.get("scheduled_date") == scheduled and
+                        item.get("request_kind") == kind and type(item.get("id")) is int and item["id"] > 0):
+                    matches.append(item["id"])
+        if len(matches) != 1:
+            return failure("That request changed, was already handled, or is delegated to a babysitter. Refreshing chores.")
+        # Recheck persisted credentials, PIN and locks immediately before
+        # performing a write, after the potentially slow network lookup.
+        if _family_center_config() != cfg:
+            return failure("Family Center configuration changed. Try again.")
+        if not allowed():
+            return failure("Chores is locked or unavailable.", locked=True)
+        if _verify_settings_pin(body).get("valid") is not True:
+            return failure("Settings PIN changed. Try again.")
+        result = _family_center_http_json(url, key, f"/api/v1/home-assistant/chores/{matches[0]}",
+                                          payload={"decision": decision})
+        if result.get("ok") is not True:
+            return failure("Family Center could not save the chore decision.")
+        if result.get("already_handled"):
+            return failure("That request was already handled. Refreshing chores.")
+        if (result.get("assignment_id") != aid or result.get("kid_id") != kid_id or
+                result.get("request_kind") != kind or result.get("decision") != decision):
+            return failure("Could not confirm the result. Refreshing chores.")
+        state = "pending" if decision == "reject" else "completed" if kind == "done" else "waived"
+        return {"ok": True, "assignment_id": aid, "kid_id": kid_id, "state": state}
+    except Exception as exc:
+        code = getattr(exc.__cause__ or exc, "code", None)
+        if code == 403:
+            return failure("Family Center rejected approval. Use a Read/Write API key; delegated requests must be handled by their reviewer.")
+        if code == 409:
+            return failure("That request changed or is delegated to a babysitter. Refreshing chores.")
+        if code == 401:
+            return failure("Family Center rejected the API key.")
+        return failure("Could not confirm the chore decision. Refreshing chores; check the connection.")
+    finally:
+        _FAMILY_CENTER_CHORE_DECISION_LOCK.release()
 
 
 def _family_center_available_privileges(kid: dict, privileges: list[dict]) -> list[dict]:
@@ -18461,6 +18583,8 @@ def _draw_post(handler, path):
                 if _screen_lock_status_payload()["locked"]:
                     return _json(handler, 403, {"ok": False, "error": "Screen is locked."})
                 return _json(handler, 200, _draw_change_lock(body))
+            if path == "/api/apps/chores/decision":
+                return _json(handler, 200, _family_center_chore_decision(body))
             if path == "/api/apps/send":
                 if _draw_locks()["drawPad"] or _screen_lock_status_payload()["locked"]:
                     return _json(handler, 403, {"ok": False, "error": "Draw Pad is locked."})

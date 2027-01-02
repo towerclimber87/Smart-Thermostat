@@ -108,6 +108,11 @@ class ApiClient:
     def family_center_chores(self) -> dict[str, Any]:
         return self.get("/api/apps/chores", timeout=self.family_center_timeout)
 
+    def family_center_chore_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
+        # Two on-demand reads and one write upstream; preserve normal polling timeouts.
+        return self.post("/api/apps/chores/decision", payload,
+                         timeout=max(self.family_center_timeout * 2, 15.0))
+
     def thermostat_update(self, changes: dict[str, Any]) -> dict[str, Any]:
         return self.post("/api/thermostat/control", {"thermostat": changes}, timeout=self.control_timeout)
 

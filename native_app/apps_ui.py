@@ -77,10 +77,10 @@ def app_icon(key, locked=False):
     return pix
 
 
-def style_app_tile(tile, name):
+def style_app_tile(tile, name, *, compact=False):
     """Use the same icon tile appearance on launcher and Storage screens."""
-    tile.setFixedSize(158, 155)
-    tile.setIconSize(QSize(100, 100))
+    tile.setFixedSize(158, 126 if compact else 155)
+    tile.setIconSize(QSize(94, 94) if compact else QSize(100, 100))
     tile.setStyleSheet("QPushButton {background:rgba(120,150,185,25);color:white;"
                        "border:1px solid rgba(180,200,230,65);border-radius:22px;"
                        "font-size:20px;font-weight:700;padding:10px;}"
@@ -108,28 +108,34 @@ class AppsPage(QWidget):
         super().__init__()
         self.tiles = {}
         self._rendered_locks = {}
-        row = QHBoxLayout()
-        row.setSpacing(16)
-        row.addStretch()
-        for key, name in NAMES.items():
+        # A compact two-row grid fits the 378px content area of the
+        # 800x480 wall panel, even when the locked captions wrap.
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(10)
+        grid.setAlignment(Qt.AlignCenter)
+        for key, row, column in (("drawPad", 0, 0), ("games", 0, 1),
+                                 ("chores", 0, 2), ("storage", 1, 0)):
+            name = NAMES[key]
             tile = hold_button(name, hold_ms=2000)
-            style_app_tile(tile, name)
+            style_app_tile(tile, name, compact=True)
             tile.setToolTip(name + " — hold for two seconds to manage lock")
             tile.clicked.connect(lambda _=False, k=key: self.opened.emit(k))
             tile.held.connect(lambda k=key: self.held.emit(k))
             col = QVBoxLayout()
+            col.setSpacing(3)
             col.addWidget(tile, 0, Qt.AlignHCenter)
             label = app_tile_label(name)
-            label.setFixedWidth(158)
+            label.setStyleSheet("color:white;font-size:18px;font-weight:700;")
+            label.setFixedSize(158, 44)
             label.setWordWrap(True)
-            col.addWidget(label, 0, Qt.AlignHCenter | Qt.AlignTop)
-            row.addLayout(col)
+            label.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+            col.addWidget(label, 0, Qt.AlignHCenter)
+            grid.addLayout(col, row, column)
             self.tiles[key] = (tile, label)
-        row.addStretch()
         root = QVBoxLayout(self)
-        root.addStretch(1)
-        root.addLayout(row)
-        root.addStretch(2)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.addLayout(grid)
         self.set_locks({})
     
     def set_locks(self, locks):
@@ -526,6 +532,7 @@ class AppsController(QObject):
         self.gallery_message = None
         self.chores_board = None
         self._chores_next_poll = 0.0
+        self._chores_read_revision = 0
         self._gallery_retry_at = 0.0
         self.expiry = QTimer(self)
         self.expiry.setSingleShot(True)
@@ -648,6 +655,8 @@ class AppsController(QObject):
     def close(self):
         if self.mode == "games":
             self.games.closed()
+        if self.mode == "chores" and self.dialog is not None:
+            self.dialog.reject()
         self.mode = ""
         if self.canvas:
             self.canvas.reset()
@@ -822,7 +831,7 @@ class AppsController(QObject):
         self.mode = "chores"
         self.clear_surface()
         self.layout.setContentsMargins(12, 12, 12, 12)
-        self.chores_board = ChoresBoard(self.close)
+        self.chores_board = ChoresBoard(self.close, self.decide_chore)
         self.layout.addWidget(self.chores_board)
         self.window.position_sleep_controls()
         self.reconcile()
@@ -833,12 +842,14 @@ class AppsController(QObject):
         # asleep, thermally protected, or covered by a priority overlay.
         if (self.mode != "chores" or self.chores_board is None or
                 not self.surface.isVisible() or "chores" in self.busy or
+                "chore-decision" in self.busy or self.dialog is not None or
                 getattr(self.window, "_display_sleeping", False) or
                 getattr(self.window, "_thermal_protection_active", False) or
                 self.window.camera_trigger_active() or
                 time.monotonic() < self._chores_next_poll):
             return
         generation = self.generation
+        revision = self._chores_read_revision
         self._chores_next_poll = time.monotonic() + 15.0
 
         def current():
@@ -852,13 +863,97 @@ class AppsController(QObject):
                 self.refresh_locks()
                 self.notify("Chores is locked.")
                 return
-            self.chores_board.apply(payload)
+            if (revision == self._chores_read_revision and "chore-decision" not in self.busy
+                    and self.dialog is None):
+                self.chores_board.apply(payload)
 
         def failed(_error):
-            if current():
+            if (current() and revision == self._chores_read_revision and
+                    "chore-decision" not in self.busy and self.dialog is None):
                 self.chores_board.failed("Family Center unavailable. Reconnecting…")
 
         self.submit("chores", self.api.family_center_chores, done, failed)
+
+    def decide_chore(self, kid_id, item, decision):
+        # A shared wall panel must not let a child confirm their own request.
+        # Collect the existing settings PIN; only the backend verifies it and
+        # submits the authenticated parent decision. No upstream calls on cancel.
+        if (self.mode != "chores" or self.chores_board is None or self.dialog is not None or
+                "chore-decision" in self.busy or not self.surface.isVisible() or
+                self.window.navigation_locked or self.window.camera_trigger_active() or
+                getattr(self.window, "_display_sleeping", False) or
+                getattr(self.window, "_thermal_protection_active", False)):
+            return
+        generation = self.generation
+        board = self.chores_board
+
+        def current():
+            return self.mode == "chores" and self.generation == generation and self.chores_board is board
+
+        board.set_action_busy(True)
+        title = ("Send Chore Back" if decision == "reject" else
+                 "Confirm N/A" if item.get("pending_kind") == "skip" else "Confirm Done")
+        dlg = self.keypad(title, "Enter Settings Code", parent=self.window)
+        # The existing full-size keypad is 560px tall. Fit this approval
+        # prompt on the 480px panel without changing any other PIN dialog.
+        if self.window.height() < 560:
+            dlg.code_display.setFixedHeight(105)
+            dlg.layout().setContentsMargins(16, 12, 16, 12)
+            dlg.layout().setSpacing(8)
+            dlg.setFixedHeight(min(470, self.window.height() - 8))
+        self.dialog = dlg
+        code = ""
+        try:
+            if dlg.exec_() == QDialog.Accepted:
+                code = dlg.result_code
+        finally:
+            self.dialog = None
+            dlg.deleteLater()
+        if not current():
+            return
+        if (not code or not self.surface.isVisible() or self.window.navigation_locked or
+                self.window.camera_trigger_active() or getattr(self.window, "_display_sleeping", False) or
+                getattr(self.window, "_thermal_protection_active", False)):
+            board.set_action_busy(False)
+            self._chores_next_poll = 0.0
+            self.refresh_chores()
+            return
+        # Ignore any passive poll started before this mutation, even if
+        # it finishes just after the acknowledgement.
+        self._chores_read_revision += 1
+        payload = {"kid_id": kid_id, "assignment_id": item.get("id"), "pending_kind": item.get("pending_kind"),
+                   "scheduled_date": item.get("scheduled_date"), "decision": decision, "code": code}
+        def refresh_after():
+            if current():
+                board.set_action_busy(False)
+                self._chores_next_poll = 0.0
+                self.refresh_chores()
+
+        def done(reply):
+            if not current():
+                return
+            if isinstance(reply, dict) and reply.get("locked"):
+                self.close()
+                self.refresh_locks()
+                self.notify(reply.get("error") or "Chores is locked.")
+                return
+            if (isinstance(reply, dict) and reply.get("ok") is True and
+                    reply.get("assignment_id") == item.get("id") and reply.get("kid_id") == kid_id and
+                    reply.get("state") in ("completed", "pending", "waived")):
+                state = reply["state"]
+                board.apply_decision(kid_id, item["id"], state)
+                self.notify("Sent back" if state == "pending" else "N/A confirmed" if state == "waived" else "Done confirmed")
+            else:
+                self.notify(str((reply or {}).get("error") or "Could not confirm the chore decision.")[:180]
+                            if isinstance(reply, dict) else "Could not confirm the chore decision.")
+            refresh_after()
+
+        def failed(_):
+            if current():
+                self.notify("Could not confirm the chore decision. Refreshing chores.")
+                refresh_after()
+        if not self.submit("chore-decision", lambda: self.api.family_center_chore_decision(payload), done, failed):
+            refresh_after()
 
     def open_storage(self):
         self.mode = "storage"
@@ -1215,6 +1310,8 @@ class AppsController(QObject):
                             and not w.camera_trigger_active() and not w.photo_frame_interrupted()
                             and not w.assistant_overlay.is_active())
         was_surface = self.surface.isVisible()
+        if not show_surface and self.mode == "chores" and self.dialog is not None:
+            self.dialog.reject()
         if not show_surface and self.canvas is not None:
             self.canvas.end_stroke()
         if self.surface.isHidden() == show_surface:

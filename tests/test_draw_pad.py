@@ -174,6 +174,38 @@ class DrawUiTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_apps_two_rows_storage_position_and_touch(self):
+        page = apps_ui.AppsPage(main.HoldRoundButton)
+        page.resize(800, 378); page.show()
+        try:
+            for locks in ({}, {name:True for name in page.tiles}):
+                page.set_locks(locks)
+                self.app.processEvents()
+                draw, games, chores, storage = (page.tiles[key][0] for key in
+                                                  ("drawPad", "games", "chores", "storage"))
+                self.assertEqual(draw.y(), games.y())
+                self.assertEqual(draw.y(), chores.y())
+                self.assertLess(draw.x(), games.x())
+                self.assertLess(games.x(), chores.x())
+                self.assertEqual(draw.x(), storage.x())
+                self.assertGreater(storage.y(), page.tiles["drawPad"][1].geometry().bottom())
+                self.assertEqual(page.height(), 378)
+                for tile, caption in page.tiles.values():
+                    self.assertTrue(page.rect().contains(tile.geometry()))
+                    self.assertTrue(page.rect().contains(caption.geometry()))
+                    self.assertLessEqual(caption.heightForWidth(caption.width()), caption.height())
+            held, opened = [], []
+            page.held.connect(held.append); page.opened.connect(opened.append)
+            QTest.mouseClick(storage, Qt.LeftButton)
+            self.assertEqual(opened, ["storage"])
+            QTest.mousePress(storage, Qt.LeftButton)
+            QTest.qWait(2100)
+            QTest.mouseRelease(storage, Qt.LeftButton)
+            self.assertEqual(held, ["storage"])
+            self.assertEqual(opened, ["storage"])
+        finally:
+            page.close()
+
     def test_long_press_and_canvas_discard(self):
         page = apps_ui.AppsPage(main.HoldRoundButton)
         page.resize(1000,620);page.show()
@@ -684,9 +716,11 @@ class DrawUiTests(unittest.TestCase):
                     tile = next(b for b in ui.surface.findChildren(QPushButton)
                                 if b.isVisible() and b.accessibleName()=="Draw Pad Storage")
                     launcher = ui.page.tiles["drawPad"][0]
-                    self.assertEqual(tile.size(), launcher.size())
-                    self.assertEqual(tile.iconSize(), launcher.iconSize())
-                    self.assertEqual(tile.icon().pixmap(tile.iconSize()).toImage(),
+                    # The submenu keeps the original full-size tile; the
+                    # two-row launcher uses compact tiles with the same artwork.
+                    self.assertEqual((tile.width(), tile.height()), (158,155))
+                    self.assertEqual((tile.iconSize().width(), tile.iconSize().height()), (100,100))
+                    self.assertEqual(tile.icon().pixmap(launcher.iconSize()).toImage(),
                                      launcher.icon().pixmap(launcher.iconSize()).toImage())
                     self.assertTrue(any(l.isVisible() and l.text()=="Draw Pad Storage"
                                         for l in ui.surface.findChildren(QLabel)))

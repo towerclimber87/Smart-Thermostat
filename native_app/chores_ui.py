@@ -1,4 +1,4 @@
-"""A passive, touch-friendly view of the Family Center daily chore board."""
+"""Compact daily Family Center board with inline parent approval actions."""
 from __future__ import annotations
 
 from datetime import date
@@ -11,7 +11,7 @@ from PyQt5.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QScrollAr
 STATES = {
     "completed": ("Done", "#86efac", "#183c2c"),
     "pending": ("Not done", "#fca5a5", "#482a32"),
-    "awaiting_approval": ("Waiting for approval", "#fcd34d", "#493a26"),
+    "awaiting_approval": ("Waiting for approval", "#93c5fd", "#233f68"),
     "waived": ("N/A", "#cbd5e1", "#303e50"),
 }
 
@@ -47,6 +47,38 @@ def label(text, size=16, color="#f0f5ff", bold=False):
     return w
 
 
+class CompactLabel(QLabel):
+    """Keep a pending row the same height even beside its action buttons."""
+    def __init__(self, text, size, color):
+        super().__init__()
+        self.full_text = str(text)
+        self.setTextFormat(Qt.PlainText)
+        self.setStyleSheet(f"QLabel {{background:transparent;color:{color};font-size:{size}px;font-weight:700;}}")
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+        self.setToolTip(self.full_text)
+        self.setAccessibleName(self.full_text)
+        self.setText(self.full_text)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.setText(self.fontMetrics().elidedText(self.full_text, Qt.ElideRight, max(0, self.width())))
+
+
+def approval_button(text, accessible, color, callback):
+    b = QPushButton(text)
+    b.setObjectName("choreDecision")
+    b.setFixedSize(66, 36)
+    b.setAccessibleName(accessible)
+    b.setToolTip(accessible)
+    b.setStyleSheet(f"QPushButton {{background:{color};color:white;border:0;border-radius:7px;"
+                    "font-size:13px;font-weight:700;padding:2px;}"
+                    "QPushButton:pressed {background:#5683b5;}"
+                    "QPushButton:disabled {background:#32465a;color:#8498ad;}")
+    b.clicked.connect(callback)
+    return b
+
+
 def friendly_day(value):
     try:
         parsed = date.fromisoformat(str(value))
@@ -56,8 +88,11 @@ def friendly_day(value):
 
 
 class ChoresBoard(QWidget):
-    def __init__(self, close):
+    def __init__(self, close, decide=None):
         super().__init__()
+        self._decide = decide
+        self._online = False
+        self._action_busy = False
         self.setObjectName("choresBoard")
         self.setStyleSheet("QWidget#choresBoard {background:#121d2d;}")
         self._snapshot = None
@@ -102,6 +137,8 @@ class ChoresBoard(QWidget):
         root.addWidget(self.scroll, 1)
 
     def failed(self, message):
+        self._online = False
+        self._sync_actions()
         # Preserve the last successful board only with an explicit offline label.
         self.message.setText(("Offline · Showing last available chores. " if self._has_data else "")
                              + str(message or "Could not load chores.")[:180])
@@ -120,6 +157,7 @@ class ChoresBoard(QWidget):
         snapshot = (configured, enabled, payload.get("date"), kids)
         self.date_label.setText(friendly_day(payload.get("date")))
         self._has_data = bool(configured and enabled)
+        self._online = self._has_data
         if not configured:
             self.message.setText("Configure the Family Center URL and API key in Settings.")
         elif not enabled:
@@ -130,6 +168,7 @@ class ChoresBoard(QWidget):
             self.message.setText("")
         self.message.setVisible(bool(self.message.text()))
         if snapshot == self._snapshot:
+            self._sync_actions()
             return  # Keep scroll position and avoid routine widget churn.
         self._snapshot = deepcopy(snapshot)
         x, y = self.scroll.horizontalScrollBar().value(), self.scroll.verticalScrollBar().value()
@@ -143,8 +182,34 @@ class ChoresBoard(QWidget):
                 if isinstance(kid, dict):
                     self.columns.addWidget(self.child_column(kid), 1)
         self.columns.activate()
+        self._sync_actions()
         self.scroll.horizontalScrollBar().setValue(x)
         self.scroll.verticalScrollBar().setValue(y)
+
+    def set_action_busy(self, busy):
+        self._action_busy = bool(busy)
+        self._sync_actions()
+
+    def _sync_actions(self):
+        for b in self.findChildren(QPushButton, "choreDecision"):
+            b.setEnabled(self._online and not self._action_busy)
+
+    def apply_decision(self, kid_id, assignment_id, state):
+        # The server has acknowledged this exact decision. Update only the
+        # matching row; the controller will still refresh the authoritative board.
+        if not self._snapshot or state not in ("completed", "waived", "pending"):
+            return
+        configured, enabled, day, kids = deepcopy(self._snapshot)
+        for kid in kids:
+            if kid.get("id") != kid_id:
+                continue
+            for item in kid["assignments"]:
+                if item.get("id") == assignment_id:
+                    item["state"] = state
+                    item["pending_kind"] = ""
+                    item["overdue"] = bool(item.get("carried_over") and state == "pending")
+                    self.apply({"ok": True, "configured": configured, "enabled": enabled, "date": day, "kids": kids})
+                    return
 
     def child_column(self, kid):
         card = QFrame()
@@ -169,23 +234,43 @@ class ChoresBoard(QWidget):
         for (_, time_text), items in groups:
             layout.addWidget(label(time_text, 17, "#a4c6ec", True))
             for item in items:
-                layout.addWidget(self.chore_row(item))
+                layout.addWidget(self.chore_row(item, kid.get("id")))
         layout.addStretch(1)
         return card
 
-    def chore_row(self, item):
+    def chore_row(self, item, kid_id=None):
         status, fg, bg = STATES.get(item.get("state"), STATES["pending"])
         if item.get("state") == "awaiting_approval" and item.get("pending_kind") == "skip":
             status = "N/A awaiting approval"
-        row = QFrame()
-        row.setObjectName("choreStatus")
-        row.setStyleSheet(f"QFrame#choreStatus {{background:{bg};border-radius:9px;border-left:4px solid {fg};}}")
-        layout = QVBoxLayout(row)
-        layout.setContentsMargins(10, 6, 8, 7)
-        layout.setSpacing(1)
-        layout.addWidget(label(item.get("name") or "Chore", 17, "#ffffff", True))
         if item.get("carried_over"):
             due = friendly_day(item.get("scheduled_date"))
             status += (" · Overdue" if item.get("overdue") else " · Carried over") + (f" from {due}" if due else "")
-        layout.addWidget(label(status, 14, fg, True))
+        row = QFrame()
+        row.setObjectName("choreStatus")
+        row.setStyleSheet(f"QFrame#choreStatus {{background:{bg};border-radius:9px;border-left:4px solid {fg};}}")
+        name = item.get("name") or "Chore"
+        actionable = (self._decide is not None and item.get("state") == "awaiting_approval"
+                      and item.get("pending_kind") in ("done", "skip")
+                      and type(kid_id) is int and type(item.get("id")) is int)
+        if actionable:
+            line = QHBoxLayout(row)
+            line.setContentsMargins(10, 6, 8, 7)
+            line.setSpacing(5)
+            text = QVBoxLayout()
+            text.setSpacing(1)
+            text.addWidget(CompactLabel(name, 17, "#ffffff"))
+            text.addWidget(CompactLabel(status, 14, fg))
+            line.addLayout(text, 1)
+            skip = item.get("pending_kind") == "skip"
+            line.addWidget(approval_button("✓ N/A" if skip else "✓ Done",
+                                          "Confirm N/A" if skip else "Confirm Done", "#20754e",
+                                          lambda: self._decide(kid_id, dict(item), "approve")))
+            line.addWidget(approval_button("↶ Back", "Send Back", "#9a414a",
+                                          lambda: self._decide(kid_id, dict(item), "reject")))
+        else:
+            layout = QVBoxLayout(row)
+            layout.setContentsMargins(10, 6, 8, 7)
+            layout.setSpacing(1)
+            layout.addWidget(label(name, 17, "#ffffff", True))
+            layout.addWidget(label(status, 14, fg, True))
         return row

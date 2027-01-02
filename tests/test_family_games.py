@@ -282,7 +282,7 @@ class GamesUITests(unittest.TestCase):
                 tiles=[b for b in c.surface.findChildren(QPushButton) if b.isVisible() and b.accessibleName() in rules.GAMES.values()]
                 self.assertEqual(len(tiles),4)
                 self.assertEqual(len({b.icon().cacheKey() for b in tiles}),4)
-                self.assertTrue(all(not b.icon().isNull() and b.size()==c.page.tiles["games"][0].size() for b in tiles))
+                self.assertTrue(all(not b.icon().isNull() and (b.width(), b.height())==(158,155) for b in tiles))
                 self.assertTrue(all(b.mapTo(c.surface,b.rect().bottomRight()).x()<w.width() for b in tiles))
                 if os.environ.get("GAME_LOBBY_SCREENSHOT"):w.grab().save(os.environ["GAME_LOBBY_SCREENSHOT"])
                 def room_scan(name,work,done,failed=None):
